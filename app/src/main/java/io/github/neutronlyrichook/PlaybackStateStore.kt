@@ -296,8 +296,10 @@ object PlaybackStateStore {
                 val previousKey = LyricSettingsStore.trackOffsetKey(previous.guid, previous.title, previous.artist)
                 if (previousKey.isNotBlank()) {
                     val previousOffset = LyricSettingsStore(appCtx).getTrackOffsetMs(previousKey)
-                    if (previousOffset != 0) {
-                        LyricOffsetBaker.bakeOnTrackChange(appCtx, previous, previousOffset)
+                    val hasAiTranslation = previous.lyrics.hasAiTranslation &&
+                        previous.lyrics.lines.any { !it.translation.isNullOrBlank() }
+                    if (previousOffset != 0 || hasAiTranslation) {
+                        LyricOffsetBaker.bakeOnTrackChange(appCtx, previous, previousOffset, hasAiTranslation)
                     }
                 }
             }

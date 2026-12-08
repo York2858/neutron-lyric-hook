@@ -55,6 +55,19 @@ object LyricTimelineShifter {
         return bom + shifted
     }
 
+    fun isTtml(raw: String): Boolean = looksLikeTtml(raw.removePrefix("\uFEFF"))
+
+    fun formatLrcTimestamp(timeMs: Long): String {
+        val safe = timeMs.coerceAtLeast(0L)
+        val totalSeconds = safe / 1000L
+        val minutes = totalSeconds / 60L
+        val seconds = totalSeconds % 60L
+        val millis = safe % 1000L
+        return String.format(Locale.US, "[%02d:%02d.%03d]", minutes, seconds, millis)
+    }
+
+    fun formatTtmlClock(timeMs: Long): String = formatClock(timeMs.coerceAtLeast(0L), "00:00:00")
+
     private fun looksLikeTtml(text: String): Boolean {
         val trimmed = text.trimStart()
         if (!trimmed.startsWith("<")) return false

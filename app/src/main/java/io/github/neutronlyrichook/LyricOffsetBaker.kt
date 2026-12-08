@@ -10,37 +10,52 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 
 /**
- * Bakes a per-track lyric offset into the actual lyric payload when playback moves to another
- * track. The offset is written to:
+ * Bakes per-track lyric state into the actual lyric payload when playback moves to another
+ * track. It can persist:
+ *  - a pending timeline offset, and
+ *  - AI translations (`LyricLine.translation`) when the lyrics carry an AI translation.
+ *
+ * The result is written to:
  *  - the sidecar lyric file that produced the displayed lyrics (LRC / TTML / YRC / QRC / KRC / LYS), and
  *  - the audio file's embedded lyrics tag when the container supports it.
  *
- * After a successful bake the SharedPreferences offset is reset to zero so the shift is not
- * applied twice. No `.bak` copies are left behind.
+ * After a successful offset bake the SharedPreferences offset is reset to zero so the shift is
+ * not applied twice. No `.bak` copies are left behind.
  */
 object LyricOffsetBaker {
     private const val TAG = "NeutronLyricHook"
     private val executor = Executors.newSingleThreadExecutor()
 
-    fun bakeOnTrackChange(context: Context?, previous: PlaybackSnapshot, offsetMs: Int) {
-        if (context == null || offsetMs == 0) return
+    fun bakeOnTrackChange(
+        context: Context?,
+        previous: PlaybackSnapshot,
+        offsetMs: Int,
+        includeTranslation: Boolean = false
+    ) {
+        if (context == null) return
+        if (offsetMs == 0 && !includeTranslation) return
         if (previous.guid == 0L && previous.title.isBlank()) return
         val appCtx = context.applicationContext ?: context
         executor.execute {
             try {
-                bake(appCtx, previous, offsetMs)
+                bake(appCtx, previous, offsetMs, includeTranslation)
             } catch (t: Throwable) {
                 XposedBridge.log("$TAG: lyric offset bake failed: ${t.message}")
             }
         }
     }
 
-    private fun bake(context: Context, snapshot: PlaybackSnapshot, offsetMs: Int) {
+    private fun bake(
+        context: Context,
+        snapshot: PlaybackSnapshot,
+        offsetMs: Int,
+        includeTranslation: Boolean
+    ) {
         val key = LyricSettingsStore.trackOffsetKey(snapshot.guid, snapshot.title, snapshot.artist)
         if (key.isBlank()) return
         val store = LyricSettingsStore(context)
         // The user may have changed the offset again after the switch was observed.
-        if (store.getTrackOffsetMs(key) != offsetMs) return
+        if (offsetMs != 0 && store.getTrackOffsetMs(key) != offsetMs) return
 
         var lyrics = snapshot.lyrics
         if (lyrics.lines.isEmpty() && snapshot.title.isNotBlank()) {
@@ -62,10 +77,15 @@ object LyricOffsetBaker {
                 XposedBridge.log("$TAG: offset bake skipped, unsupported encoding: ${sourceFile.name}")
                 return
             }
-            val shifted = LyricTimelineShifter.shift(payload.text, offsetMs, sourceFile.extension)
+            val translated = if (includeTranslation) {
+                LyricTranslationWriter.apply(payload.text, lyrics, sourceFile.extension)
+            } else {
+                payload.text
+            }
+            val shifted = LyricTimelineShifter.shift(translated, offsetMs, sourceFile.extension)
             if (shifted == payload.text) {
-                // Nothing time-based in the file; do not clear the offset silently.
-                XposedBridge.log("$TAG: offset bake skipped, no timestamps in ${sourceFile.name}")
+                // Nothing time-based or translatable in the file; do not clear the offset silently.
+                XposedBridge.log("$TAG: offset bake skipped, no writable change in ${sourceFile.name}")
                 return
             }
             if (!writeText(sourceFile, shifted, payload.charset, payload.bom)) {
@@ -78,9 +98,9 @@ object LyricOffsetBaker {
             if (tagOk) {
                 audioFile?.let { scan(context, it) }
             }
-            store.setTrackOffsetMs(key, 0)
+            if (offsetMs != 0) store.setTrackOffsetMs(key, 0)
             XposedBridge.log(
-                "$TAG: offset baked ${offsetMs}ms into ${sourceFile.name} (tag=$tagOk)"
+                "$TAG: baked offset=${offsetMs}ms translation=$includeTranslation into ${sourceFile.name} (tag=$tagOk)"
             )
             return
         }
@@ -91,15 +111,20 @@ object LyricOffsetBaker {
                 XposedBridge.log("$TAG: offset bake skipped, embedded lyrics missing: ${audioFile.name}")
                 return
             }
-            val shifted = LyricTimelineShifter.shift(raw, offsetMs, audioFile.extension)
+            val translated = if (includeTranslation) {
+                LyricTranslationWriter.apply(raw, lyrics, audioFile.extension)
+            } else {
+                raw
+            }
+            val shifted = LyricTimelineShifter.shift(translated, offsetMs, audioFile.extension)
             if (shifted == raw) {
-                XposedBridge.log("$TAG: offset bake skipped, no timestamps in embedded lyrics")
+                XposedBridge.log("$TAG: offset bake skipped, no writable change in embedded lyrics")
                 return
             }
             if (AudioTagWriter.writeLyricsToFile(audioFile, shifted)) {
                 scan(context, audioFile)
-                store.setTrackOffsetMs(key, 0)
-                XposedBridge.log("$TAG: offset baked ${offsetMs}ms into embedded lyrics of ${audioFile.name}")
+                if (offsetMs != 0) store.setTrackOffsetMs(key, 0)
+                XposedBridge.log("$TAG: baked offset=${offsetMs}ms translation=$includeTranslation into embedded lyrics of ${audioFile.name}")
             } else {
                 XposedBridge.log("$TAG: offset bake failed writing tags of ${audioFile.name}")
             }
