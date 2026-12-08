@@ -1,12 +1,19 @@
+#include <algorithm>
 #include <android/log.h>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <dlfcn.h>
 #include <jni.h>
 #include <link.h>
+#include <pthread.h>
+#include <random>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #define TAG "NeutronLyricHookNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -181,15 +188,167 @@ struct OffsetSet {
     uintptr_t lyrics_btn;
     uintptr_t engine_ptr_off;
     uintptr_t active_plist_off;
+    uintptr_t global_mutex_off;
 };
 
 static constexpr OffsetSet kKnownVersions[] = {
-    {"2.30.1", 0x4bb508, 0x4c91f0, 0x4c9268, 0x4d38a0, 0x0, 0x0},
-    {"2.28.2", 0x4a4700, 0x4b13e8, 0x4b1460, 0x4bba98, 0x22a38f8, 0x25b0},
+    {"2.30.1", 0x4bb508, 0x4c91f0, 0x4c9268, 0x4d38a0, 0x194bde0, 0x25c0, 0x194b700},
+    {"2.28.2", 0x4a4700, 0x4b13e8, 0x4b1460, 0x4bba98, 0x22a38f8, 0x25b0, 0x22a3210},
 };
 
 std::atomic<uintptr_t> g_lib_base{0};
 const OffsetSet* g_matched_offsets = nullptr;
+
+struct ListNode {
+    ListNode* next;
+    ListNode* prev;
+    void* value;
+};
+
+struct SubgroupHashEntry {
+    int64_t guid;
+    ListNode* subgroup_node;
+    ListNode* track_node;
+    SubgroupHashEntry* next;
+};
+
+static constexpr size_t kMaxListWalk = 200000;
+
+class NeutronMutexGuard {
+public:
+    NeutronMutexGuard(uintptr_t base, const OffsetSet* offs) {
+        if (!base || !offs || !offs->global_mutex_off) return;
+        uintptr_t wrapper = base + offs->global_mutex_off;
+        pthread_mutex_t* mtx = *reinterpret_cast<pthread_mutex_t* const*>(wrapper + 0x8);
+        if (!mtx) return;
+        if (pthread_mutex_lock(mtx) == 0) {
+            mtx_ = mtx;
+        }
+    }
+
+    ~NeutronMutexGuard() {
+        if (mtx_) {
+            pthread_mutex_unlock(mtx_);
+        }
+    }
+
+    bool locked() const { return mtx_ != nullptr; }
+
+    NeutronMutexGuard(const NeutronMutexGuard&) = delete;
+    NeutronMutexGuard& operator=(const NeutronMutexGuard&) = delete;
+
+private:
+    pthread_mutex_t* mtx_ = nullptr;
+};
+
+uintptr_t getActivePlaylistPtr() {
+    const OffsetSet* offs = g_matched_offsets;
+    uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    if (!offs || !base || !offs->engine_ptr_off || !offs->active_plist_off) return 0;
+    uintptr_t engine = *reinterpret_cast<const uintptr_t*>(base + offs->engine_ptr_off);
+    if (!engine) return 0;
+    return *reinterpret_cast<const uintptr_t*>(engine + offs->active_plist_off);
+}
+
+int64_t trackGuid(const void* track) {
+    if (!track) return 0;
+    return *reinterpret_cast<const int64_t*>(reinterpret_cast<const uint8_t*>(track) + 0x10);
+}
+
+void unlinkNode(ListNode* n) {
+    if (!n || !n->prev || !n->next) return;
+    n->prev->next = n->next;
+    n->next->prev = n->prev;
+    n->next = n;
+    n->prev = n;
+}
+
+void insertBefore(ListNode* pos, ListNode* n) {
+    if (!pos || !n || pos == n) return;
+    ListNode* prev = pos->prev;
+    n->next = pos;
+    n->prev = prev;
+    prev->next = n;
+    pos->prev = n;
+}
+
+void insertAfter(ListNode* pos, ListNode* n) {
+    if (!pos || !n || pos == n) return;
+    ListNode* next = pos->next;
+    n->prev = pos;
+    n->next = next;
+    next->prev = n;
+    pos->next = n;
+}
+
+std::mt19937_64 makeSeededRng() {
+    struct timespec mono{};
+    struct timespec real{};
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    clock_gettime(CLOCK_REALTIME, &real);
+    uint64_t seed = (static_cast<uint64_t>(mono.tv_nsec) << 32) ^
+        static_cast<uint64_t>(mono.tv_sec) ^
+        (static_cast<uint64_t>(real.tv_nsec) * 0x9e3779b97f4a7c15ULL);
+    return std::mt19937_64(seed);
+}
+
+template <typename Fn>
+void walkListNodes(ListNode* sentinel, Fn&& cb) {
+    if (!sentinel) return;
+    ListNode* cur = sentinel->next;
+    size_t count = 0;
+    while (cur && cur != sentinel && count < kMaxListWalk) {
+        ListNode* next = cur->next;
+        cb(cur);
+        cur = next;
+        ++count;
+    }
+}
+
+void spliceUnplayedIntoShuffleList(uintptr_t plist, bool shuffleUnplayed) {
+    ListNode* poolSent = reinterpret_cast<ListNode*>(plist + 0x98);
+    ListNode* shufSent = reinterpret_cast<ListNode*>(plist + 0x138);
+    if (poolSent->next == poolSent) return;
+
+    std::unordered_set<void*> seenTracks;
+    walkListNodes(shufSent, [&](ListNode* n) {
+        if (n->value) seenTracks.insert(n->value);
+    });
+
+    std::vector<ListNode*> toAppend;
+    walkListNodes(poolSent, [&](ListNode* n) {
+        if (!n->value) return;
+        if (seenTracks.insert(n->value).second) {
+            unlinkNode(n);
+            toAppend.push_back(n);
+        }
+    });
+
+    if (shuffleUnplayed && toAppend.size() > 1) {
+        auto rng = makeSeededRng();
+        std::shuffle(toAppend.begin(), toAppend.end(), rng);
+    }
+
+    for (ListNode* n : toAppend) {
+        insertBefore(shufSent, n);
+    }
+
+    ListNode* curIter = *reinterpret_cast<ListNode**>(plist + 0x148);
+    if (!curIter || curIter == shufSent) {
+        void* curTrack = *reinterpret_cast<void**>(plist + 0xb0);
+        if (!curTrack) curTrack = *reinterpret_cast<void**>(plist + 0xa8);
+        ListNode* found = nullptr;
+        walkListNodes(shufSent, [&](ListNode* n) {
+            if (!found && curTrack && n->value == curTrack) {
+                found = n;
+            }
+        });
+        if (!found && shufSent->next != shufSent) {
+            found = shufSent->next;
+        }
+        *reinterpret_cast<ListNode**>(plist + 0x148) = found;
+    }
+}
 
 } // namespace
 
@@ -277,14 +436,10 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInstall(JNIEnv* env, jclass claz
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_neutronlyrichook_HookEntry_nativeGetActiveContainer(JNIEnv* env, jclass, jlongArray out_arr) {
     if (!out_arr || env->GetArrayLength(out_arr) < 3) return JNI_FALSE;
-    const OffsetSet* offs = g_matched_offsets;
     uintptr_t base = g_lib_base.load(std::memory_order_acquire);
-    if (!offs || !base || !offs->engine_ptr_off || !offs->active_plist_off) {
-        return JNI_FALSE;
-    }
-    uintptr_t engine = *reinterpret_cast<const uintptr_t*>(base + offs->engine_ptr_off);
-    if (!engine) return JNI_FALSE;
-    uintptr_t plist = *reinterpret_cast<const uintptr_t*>(engine + offs->active_plist_off);
+    NeutronMutexGuard lock(base, g_matched_offsets);
+    if (!lock.locked()) return JNI_FALSE;
+    uintptr_t plist = getActivePlaylistPtr();
     if (!plist) return JNI_FALSE;
 
     int64_t pguid = *reinterpret_cast<const int64_t*>(plist + 0x28);
@@ -298,5 +453,306 @@ Java_io_github_neutronlyrichook_HookEntry_nativeGetActiveContainer(JNIEnv* env, 
         static_cast<jlong>(shuffled ? 1 : 0)
     };
     env->SetLongArrayRegion(out_arr, 0, 3, vals);
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeIsLyricsWidgetOpen(JNIEnv*, jclass) {
+    return g_active_widget.load(std::memory_order_acquire) != nullptr ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeGetActiveQueueGuids(JNIEnv* env, jclass, jlongArray out_meta) {
+    if (!out_meta || env->GetArrayLength(out_meta) < 5) return nullptr;
+    uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    NeutronMutexGuard lock(base, g_matched_offsets);
+    if (!lock.locked()) return nullptr;
+    uintptr_t plist = getActivePlaylistPtr();
+    if (!plist) return nullptr;
+
+    int64_t pguid = *reinterpret_cast<const int64_t*>(plist + 0x28);
+    int32_t ptype = *reinterpret_cast<const int32_t*>(plist + 0x38);
+    uint8_t shuffled = *reinterpret_cast<const uint8_t*>(plist + 0x91);
+    if (ptype <= 0 || ptype > 64) return nullptr;
+
+    std::vector<jlong> guids;
+    int64_t curIndex = -1;
+    bool effectiveShuffled = (shuffled != 0);
+    void* curTrack = effectiveShuffled
+        ? *reinterpret_cast<void* const*>(plist + 0xb0)
+        : *reinterpret_cast<void* const*>(plist + 0xa8);
+    if (!curTrack) curTrack = *reinterpret_cast<void* const*>(plist + 0xa8);
+    int64_t curGuid = trackGuid(curTrack);
+
+    auto walkSubgroups = [&]() {
+        ListNode* sgSent = reinterpret_cast<ListNode*>(plist + 0x70);
+        ListNode* curTrIter = *reinterpret_cast<ListNode* const*>(plist + 0x88);
+        walkListNodes(sgSent, [&](ListNode* sgNode) {
+            uintptr_t sg = reinterpret_cast<uintptr_t>(sgNode->value);
+            if (!sg) return;
+            ListNode* trSent = reinterpret_cast<ListNode*>(sg + 0x20);
+            walkListNodes(trSent, [&](ListNode* trNode) {
+                int64_t g = trackGuid(trNode->value);
+                if (g != 0) {
+                    if (trNode == curTrIter || (curIndex < 0 && curGuid != 0 && g == curGuid)) {
+                        curIndex = static_cast<int64_t>(guids.size());
+                    }
+                    guids.push_back(static_cast<jlong>(g));
+                }
+            });
+        });
+    };
+
+    if (effectiveShuffled) {
+        spliceUnplayedIntoShuffleList(plist, true);
+        ListNode* shufSent = reinterpret_cast<ListNode*>(plist + 0x138);
+        ListNode* curIter = *reinterpret_cast<ListNode* const*>(plist + 0x148);
+        walkListNodes(shufSent, [&](ListNode* n) {
+            int64_t g = trackGuid(n->value);
+            if (g != 0) {
+                if (n == curIter || (curIndex < 0 && curGuid != 0 && g == curGuid)) {
+                    curIndex = static_cast<int64_t>(guids.size());
+                }
+                guids.push_back(static_cast<jlong>(g));
+            }
+        });
+        if (guids.empty()) {
+            effectiveShuffled = false;
+            curTrack = *reinterpret_cast<void* const*>(plist + 0xa8);
+            curGuid = trackGuid(curTrack);
+            curIndex = -1;
+            walkSubgroups();
+        }
+    } else {
+        walkSubgroups();
+    }
+
+    if (guids.empty()) return nullptr;
+
+    jlong meta[5] = {
+        static_cast<jlong>(pguid),
+        static_cast<jlong>(ptype),
+        static_cast<jlong>(effectiveShuffled ? 1 : 0),
+        static_cast<jlong>(curGuid),
+        static_cast<jlong>(curIndex)
+    };
+    env->SetLongArrayRegion(out_meta, 0, 5, meta);
+
+    jlongArray arr = env->NewLongArray(static_cast<jsize>(guids.size()));
+    if (arr) {
+        env->SetLongArrayRegion(arr, 0, static_cast<jsize>(guids.size()), guids.data());
+    }
+    return arr;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeApplyShuffleOrder(
+    JNIEnv* env,
+    jclass,
+    jlongArray ordered_guids,
+    jlong current_guid,
+    jboolean force_fresh_shuffle
+) {
+    uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    NeutronMutexGuard lock(base, g_matched_offsets);
+    if (!lock.locked()) return JNI_FALSE;
+    uintptr_t plist = getActivePlaylistPtr();
+    if (!plist) return JNI_FALSE;
+    uint8_t shuffled = *reinterpret_cast<const uint8_t*>(plist + 0x91);
+    if (!shuffled) return JNI_FALSE;
+
+    ListNode* poolSent = reinterpret_cast<ListNode*>(plist + 0x98);
+    ListNode* shufSent = reinterpret_cast<ListNode*>(plist + 0x138);
+    ListNode* curIter = *reinterpret_cast<ListNode**>(plist + 0x148);
+    void* curTrackPtr = *reinterpret_cast<void* const*>(plist + 0xb0);
+    if (!curTrackPtr) curTrackPtr = *reinterpret_cast<void* const*>(plist + 0xa8);
+    int64_t targetCurGuid = current_guid != 0 ? static_cast<int64_t>(current_guid) : trackGuid(curTrackPtr);
+
+    std::unordered_set<void*> seenTracks;
+    std::vector<ListNode*> allUnique;
+    auto collectFrom = [&](ListNode* sent) {
+        walkListNodes(sent, [&](ListNode* n) {
+            if (!n->value) return;
+            if (seenTracks.insert(n->value).second) {
+                unlinkNode(n);
+                allUnique.push_back(n);
+            }
+        });
+    };
+    collectFrom(shufSent);
+    collectFrom(poolSent);
+    if (allUnique.empty()) return JNI_FALSE;
+
+    if (force_fresh_shuffle) {
+        ListNode* curNode = nullptr;
+        std::vector<ListNode*> rest;
+        rest.reserve(allUnique.size());
+        for (ListNode* n : allUnique) {
+            if (!curNode && (n == curIter ||
+                (curTrackPtr && n->value == curTrackPtr) ||
+                (targetCurGuid != 0 && trackGuid(n->value) == targetCurGuid))) {
+                curNode = n;
+            } else {
+                rest.push_back(n);
+            }
+        }
+        if (rest.size() > 1) {
+            auto rng = makeSeededRng();
+            std::shuffle(rest.begin(), rest.end(), rng);
+        }
+        if (curNode) {
+            insertBefore(shufSent, curNode);
+        }
+        for (ListNode* n : rest) {
+            insertBefore(shufSent, n);
+        }
+        *reinterpret_cast<ListNode**>(plist + 0x148) = curNode ? curNode : shufSent->next;
+        return JNI_TRUE;
+    }
+
+    if (!ordered_guids) {
+        spliceUnplayedIntoShuffleList(plist, true);
+        return JNI_TRUE;
+    }
+
+    jsize len = env->GetArrayLength(ordered_guids);
+    std::vector<jlong> desired(static_cast<size_t>(len));
+    if (len > 0) {
+        env->GetLongArrayRegion(ordered_guids, 0, len, desired.data());
+    }
+
+    std::unordered_map<int64_t, std::vector<ListNode*>> byGuid;
+    byGuid.reserve(allUnique.size());
+    for (ListNode* n : allUnique) {
+        byGuid[trackGuid(n->value)].push_back(n);
+    }
+
+    ListNode* resolvedCur = nullptr;
+    auto checkCur = [&](ListNode* n) {
+        if (!resolvedCur &&
+            ((targetCurGuid != 0 && trackGuid(n->value) == targetCurGuid) ||
+             (curTrackPtr && n->value == curTrackPtr) ||
+             n == curIter)) {
+            resolvedCur = n;
+        }
+    };
+
+    std::unordered_set<ListNode*> placed;
+    placed.reserve(allUnique.size());
+    for (jlong g : desired) {
+        auto it = byGuid.find(static_cast<int64_t>(g));
+        if (it == byGuid.end()) continue;
+        for (ListNode* n : it->second) {
+            if (placed.insert(n).second) {
+                insertBefore(shufSent, n);
+                checkCur(n);
+                break;
+            }
+        }
+    }
+    for (ListNode* n : allUnique) {
+        if (placed.insert(n).second) {
+            insertBefore(shufSent, n);
+            checkCur(n);
+        }
+    }
+    *reinterpret_cast<ListNode**>(plist + 0x148) =
+        resolvedCur ? resolvedCur : (shufSent->next != shufSent ? shufSent->next : nullptr);
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeMoveActiveQueueTrack(
+    JNIEnv*,
+    jclass,
+    jlong from_guid,
+    jlong to_guid,
+    jboolean place_after
+) {
+    if (from_guid == 0 || to_guid == 0 || from_guid == to_guid) return JNI_FALSE;
+    uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    NeutronMutexGuard lock(base, g_matched_offsets);
+    if (!lock.locked()) return JNI_FALSE;
+    uintptr_t plist = getActivePlaylistPtr();
+    if (!plist) return JNI_FALSE;
+
+    uint8_t shuffled = *reinterpret_cast<const uint8_t*>(plist + 0x91);
+    int64_t fGuid = static_cast<int64_t>(from_guid);
+    int64_t tGuid = static_cast<int64_t>(to_guid);
+
+    if (shuffled) {
+        spliceUnplayedIntoShuffleList(plist, true);
+        ListNode* shufSent = reinterpret_cast<ListNode*>(plist + 0x138);
+        ListNode* src = nullptr;
+        ListNode* dst = nullptr;
+        walkListNodes(shufSent, [&](ListNode* n) {
+            int64_t g = trackGuid(n->value);
+            if (!src && g == fGuid) src = n;
+            if (!dst && g == tGuid) dst = n;
+        });
+        if (!src || !dst || src == dst) return JNI_FALSE;
+        unlinkNode(src);
+        if (place_after) insertAfter(dst, src); else insertBefore(dst, src);
+        return JNI_TRUE;
+    }
+
+    ListNode* sgSent = reinterpret_cast<ListNode*>(plist + 0x70);
+    ListNode* srcSgNode = nullptr;
+    ListNode* srcNode = nullptr;
+    ListNode* dstSgNode = nullptr;
+    ListNode* dstNode = nullptr;
+    walkListNodes(sgSent, [&](ListNode* sgNode) {
+        uintptr_t sg = reinterpret_cast<uintptr_t>(sgNode->value);
+        if (!sg) return;
+        ListNode* trSent = reinterpret_cast<ListNode*>(sg + 0x20);
+        walkListNodes(trSent, [&](ListNode* trNode) {
+            int64_t g = trackGuid(trNode->value);
+            if (!srcNode && g == fGuid) {
+                srcSgNode = sgNode;
+                srcNode = trNode;
+            }
+            if (!dstNode && g == tGuid) {
+                dstSgNode = sgNode;
+                dstNode = trNode;
+            }
+        });
+    });
+
+    if (!srcNode || !dstNode || srcNode == dstNode) return JNI_FALSE;
+    if (srcSgNode == dstSgNode) {
+        unlinkNode(srcNode);
+        if (place_after) insertAfter(dstNode, srcNode); else insertBefore(dstNode, srcNode);
+        return JNI_TRUE;
+    }
+
+    uintptr_t srcSg = reinterpret_cast<uintptr_t>(srcSgNode->value);
+    ListNode* srcTrSent = reinterpret_cast<ListNode*>(srcSg + 0x20);
+    bool srcHasMultiple = srcTrSent->next != srcTrSent && srcTrSent->next->next != srcTrSent;
+    if (srcHasMultiple) {
+        unlinkNode(srcNode);
+        if (place_after) insertAfter(dstNode, srcNode); else insertBefore(dstNode, srcNode);
+
+        SubgroupHashEntry** buckets = *reinterpret_cast<SubgroupHashEntry** const*>(plist + 0xf0);
+        size_t bucketCount = *reinterpret_cast<const size_t*>(plist + 0xf8);
+        if (buckets && bucketCount > 0) {
+            size_t bIdx = static_cast<uint64_t>(fGuid) % bucketCount;
+            SubgroupHashEntry* e = buckets[bIdx];
+            size_t safety = 0;
+            while (e && safety++ < 256) {
+                if (e->guid == fGuid && e->track_node == srcNode) {
+                    e->subgroup_node = dstSgNode;
+                    break;
+                }
+                e = e->next;
+            }
+        }
+        if (*reinterpret_cast<ListNode* const*>(plist + 0x88) == srcNode) {
+            *reinterpret_cast<ListNode**>(plist + 0x80) = dstSgNode;
+        }
+    } else {
+        // Keep subgroup non-empty by moving the single-track subgroup node alongside dstSgNode.
+        unlinkNode(srcSgNode);
+        if (place_after) insertAfter(dstSgNode, srcSgNode); else insertBefore(dstSgNode, srcSgNode);
+    }
     return JNI_TRUE;
 }

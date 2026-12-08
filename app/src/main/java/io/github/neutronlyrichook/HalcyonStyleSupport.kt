@@ -30,6 +30,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
+import android.util.SparseArray
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -70,6 +71,20 @@ class HalcyonModuleAssets(hostContext: Context) {
     val sfSemibold: Typeface = buildSystemTypeface(600, sfMedium)
     val sfBold: Typeface = buildSystemTypeface(700, Typeface.DEFAULT_BOLD)
     val miSansBold: Typeface get() = sfBold
+
+    private val weightCache = SparseArray<Typeface>()
+
+    fun getSystemTypefaceForWeight(weight: Int): Typeface {
+        val snapped = ((weight.coerceIn(100, 900) + 25) / 50 * 50).coerceIn(100, 900)
+        weightCache.get(snapped)?.let { return it }
+        val built = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { Typeface.create(Typeface.DEFAULT, snapped, false) }.getOrNull() ?: sfBold
+        } else {
+            if (snapped >= 600) sfBold else if (snapped >= 500) sfMedium else sfRegular
+        }
+        weightCache.put(snapped, built)
+        return built
+    }
 
     private val drawableIdCache = HashMap<String, Int>()
 
@@ -285,6 +300,26 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
     private var dynPixels = IntArray(0)
     private var dynTemp = IntArray(0)
 
+    // Backdrop mode & settings aligned with lyricon-source
+    private var backgroundMode: Int = 0 // 0=AppleFlow, 1=BeautifulLyrics, 2=CoverBlur, 3=CoverGradient
+    private var flowEnabled: Boolean = true
+    private var appleFlowSpeed: Int = 10
+    private var appleFlowBlur: Int = 60
+    private var beautifulSpeed: Int = 25
+    private var beautifulBlur: Int = 32
+    private var beautifulBrightness: Int = 70
+    private var playbackPosMs: Long = 0L
+    private var beautifulColors: IntArray = intArrayOf()
+    private var beautifulColorsDirty: Boolean = true
+    private var staticBlurCover: Bitmap? = null
+    private var staticBlurSourceRef: Bitmap? = null
+    private var gradCacheH: Int = -1
+    private var gradCacheMode: Int = -1
+    private var gradCachePalette: HalcyonPalette? = null
+    private val beautifulGradPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val beautifulBlobPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val beautifulOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
     private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         isFilterBitmap = true
         colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(2.5f) })
@@ -293,8 +328,82 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
     private val frameScheduler = object : Runnable {
         override fun run() {
             if (!isActive || !isPlaying) return
-            requestFrameRender()
-            mainHandler.postDelayed(this, 42L)
+            when (backgroundMode) {
+                0 -> if (flowEnabled) requestFrameRender() else return
+                1 -> invalidate()
+                else -> return
+            }
+            mainHandler.postDelayed(this, 32L)
+        }
+    }
+
+    fun applySettings(
+        mode: Int,
+        flow: Boolean,
+        appleSpeed: Int,
+        appleBlur: Int,
+        bSpeed: Int,
+        bBlur: Int,
+        bBrightness: Int
+    ) {
+        val m = mode.coerceIn(0, 3)
+        val aSpd = appleSpeed.coerceIn(5, 60)
+        val aBlr = appleBlur.coerceIn(30, 100)
+        val bSpd = bSpeed.coerceIn(5, 60)
+        val bBlr = bBlur.coerceIn(0, 80)
+        val bBrt = bBrightness.coerceIn(30, 120)
+        val changed = backgroundMode != m || flowEnabled != flow ||
+            appleFlowSpeed != aSpd || appleFlowBlur != aBlr ||
+            beautifulSpeed != bSpd || beautifulBlur != bBlr || beautifulBrightness != bBrt
+        backgroundMode = m
+        flowEnabled = flow
+        appleFlowSpeed = aSpd
+        appleFlowBlur = aBlr
+        beautifulSpeed = bSpd
+        beautifulBlur = bBlr
+        beautifulBrightness = bBrt
+        if (!changed) return
+
+        gradCacheH = -1
+        updateBackdropRenderEffect()
+        mainHandler.removeCallbacks(frameScheduler)
+        if (isActive) {
+            if (backgroundMode == 0) {
+                requestFrameRender()
+                if (isPlaying && flowEnabled) mainHandler.postDelayed(frameScheduler, 32L)
+            } else if (backgroundMode == 1) {
+                invalidate()
+                if (isPlaying) mainHandler.postDelayed(frameScheduler, 32L)
+            } else {
+                invalidate()
+            }
+        } else {
+            invalidate()
+        }
+    }
+
+    fun updatePlaybackPosition(posMs: Long) {
+        if (playbackPosMs != posMs) {
+            playbackPosMs = posMs
+            if (backgroundMode == 1 && isActive && isPlaying) {
+                invalidate()
+            }
+        }
+    }
+
+    private fun updateBackdropRenderEffect() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val blurDp = when (backgroundMode) {
+                1 -> beautifulBlur.coerceIn(0, 80).toFloat()
+                2 -> 48f
+                else -> 0f
+            }
+            if (blurDp > 0.5f) {
+                val rPx = blurDp * resources.displayMetrics.density
+                setRenderEffect(RenderEffect.createBlurEffect(rPx, rPx, Shader.TileMode.CLAMP))
+            } else {
+                setRenderEffect(null)
+            }
         }
     }
 
@@ -319,7 +428,13 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
                 )
             }
         }
-        requestFrameRender()
+        beautifulColorsDirty = true
+        staticBlurSourceRef = null
+        staticBlurCover = null
+        gradCacheH = -1
+        if (backgroundMode == 0) {
+            requestFrameRender()
+        }
         invalidate()
     }
 
@@ -334,9 +449,16 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         isPlaying = playing
         mainHandler.removeCallbacks(frameScheduler)
         if (isActive) {
-            requestFrameRender()
-            if (isPlaying) {
-                mainHandler.postDelayed(frameScheduler, 42L)
+            when (backgroundMode) {
+                0 -> {
+                    requestFrameRender()
+                    if (isPlaying && flowEnabled) mainHandler.postDelayed(frameScheduler, 32L)
+                }
+                1 -> {
+                    invalidate()
+                    if (isPlaying) mainHandler.postDelayed(frameScheduler, 32L)
+                }
+                else -> invalidate()
             }
         }
     }
@@ -344,7 +466,8 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         scrimHeight = -1
-        if (w > 0 && h > 0) requestFrameRender()
+        gradCacheH = -1
+        if (w > 0 && h > 0 && backgroundMode == 0) requestFrameRender()
     }
 
     override fun onDetachedFromWindow() {
@@ -354,7 +477,7 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
 
     private fun requestFrameRender() {
         val cover = sourceCover ?: return
-        if (width <= 0 || height <= 0 || cover.isRecycled) return
+        if (backgroundMode != 0 || width <= 0 || height <= 0 || cover.isRecycled) return
         if (renderInFlight) {
             pendingRender = true
             return
@@ -363,18 +486,19 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         val vw = width
         val vh = height
         val bg = palette.middle
-        val elapsedMs = if (isActive && isPlaying) {
+        val elapsedMs = if (isActive && isPlaying && flowEnabled) {
             pausedPhaseMs + (SystemClock.uptimeMillis() - phaseStartMs)
         } else {
             pausedPhaseMs
         }
-        val scaledTimeMs = elapsedMs.coerceAtLeast(0L) * 25L / 10L
+        val scaledTimeMs = elapsedMs.coerceAtLeast(0L) * appleFlowSpeed.coerceIn(5, 60).toLong() / 10L
+        val blurR = (((appleFlowBlur.coerceIn(30, 100) - 30f) / 70f) * 17f + 8f).roundToInt().coerceIn(8, 25)
         val washPrimary = HalcyonPalette.withAlpha(HalcyonPalette.blendColors(bg, Color.BLACK, 0.28f), 0.34f)
         val washSecondary = 0x2E000000
 
         worker.execute {
             val bmp = runCatching {
-                createAppleFlowFrameBitmap(cover, vw, vh, scaledTimeMs, washPrimary, washSecondary)
+                createAppleFlowFrameBitmap(cover, vw, vh, scaledTimeMs, blurR, washPrimary, washSecondary)
             }.getOrNull()
             mainHandler.post {
                 renderInFlight = false
@@ -397,6 +521,7 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         viewportW: Int,
         viewportH: Int,
         timeMs: Long,
+        blurRadius: Int,
         washPrimaryArgb: Int,
         washSecondaryArgb: Int
     ): Bitmap {
@@ -435,7 +560,7 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         canvas.drawColor(washPrimaryArgb)
         canvas.drawColor(washSecondaryArgb)
 
-        val blurred = blurBitmapFast(frame, 15)
+        val blurred = blurBitmapFast(frame, blurRadius)
         val cropW = (blurred.width / 1.3f).roundToInt().coerceIn(1, blurred.width)
         val cropH = (blurred.height / 1.3f).roundToInt().coerceIn(1, blurred.height)
         val result = Bitmap.createBitmap(
@@ -548,6 +673,21 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        when (backgroundMode) {
+            1 -> {
+                drawBeautifulLyricsMode(canvas, w, h)
+                return
+            }
+            2 -> {
+                drawCoverBlurMode(canvas, w, h)
+                return
+            }
+            3 -> {
+                drawCoverGradientMode(canvas, w, h)
+                return
+            }
+        }
+
         canvas.drawColor(palette.middle)
         dstRect.set(0f, 0f, w, h)
 
@@ -580,6 +720,180 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
             )
         }
         canvas.drawRect(0f, 0f, w, h, scrimPaint)
+    }
+
+    private fun drawCoverGradientMode(canvas: Canvas, w: Float, h: Float) {
+        if (gradCacheH != height || gradCacheMode != 3 || gradCachePalette != palette) {
+            gradCacheH = height
+            gradCacheMode = 3
+            gradCachePalette = palette
+            beautifulGradPaint.shader = LinearGradient(
+                0f, 0f, 0f, h,
+                intArrayOf(palette.top, palette.middle, palette.bottom),
+                null,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, w, h, beautifulGradPaint)
+    }
+
+    private fun drawCoverBlurMode(canvas: Canvas, w: Float, h: Float) {
+        canvas.drawColor(palette.middle)
+        val cover = sourceCover
+        if (cover != null && !cover.isRecycled) {
+            val toDraw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                cover
+            } else {
+                if (staticBlurSourceRef !== cover || staticBlurCover == null) {
+                    staticBlurSourceRef = cover
+                    val small = Bitmap.createScaledBitmap(cover, 64, 64, true)
+                    staticBlurCover = blurBitmapFast(small, 12)
+                    if (staticBlurCover !== small) small.recycle()
+                }
+                staticBlurCover ?: cover
+            }
+            val scale = max(w / toDraw.width, h / toDraw.height) * 2.9f
+            val dw = toDraw.width * scale
+            val dh = toDraw.height * scale
+            dstRect.set((w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f)
+            framePaint.alpha = (0.78f * 255f).roundToInt()
+            canvas.drawBitmap(toDraw, null, dstRect, framePaint)
+            framePaint.alpha = 255
+        }
+        if (gradCacheH != height || gradCacheMode != 2 || gradCachePalette != palette) {
+            gradCacheH = height
+            gradCacheMode = 2
+            gradCachePalette = palette
+            beautifulGradPaint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(
+                    HalcyonPalette.withAlpha(palette.accent, 0.28f),
+                    HalcyonPalette.withAlpha(palette.top, 0.42f),
+                    HalcyonPalette.withAlpha(Color.BLACK, 0.34f)
+                ),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            beautifulOverlayPaint.shader = LinearGradient(
+                0f, 0f, 0f, h,
+                intArrayOf(0x0FFFFFFF, Color.TRANSPARENT, 0x52000000),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, w, h, beautifulGradPaint)
+        canvas.drawRect(0f, 0f, w, h, beautifulOverlayPaint)
+    }
+
+    private fun drawBeautifulLyricsMode(canvas: Canvas, w: Float, h: Float) {
+        if (beautifulColorsDirty || beautifulColors.size < 7) {
+            beautifulColorsDirty = false
+            beautifulColors = sampleBeautifulLyricsColors(sourceCover, palette)
+        }
+        val durationMs = (960_000L / beautifulSpeed.coerceIn(5, 60)).coerceIn(16_000L, 192_000L)
+        val elapsedMs = if (isActive && isPlaying) {
+            pausedPhaseMs + (SystemClock.uptimeMillis() - phaseStartMs)
+        } else {
+            pausedPhaseMs
+        }
+        val drift = if (isActive && isPlaying) {
+            ((elapsedMs % durationMs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0.42f
+        }
+        val pulse = if (isPlaying) {
+            0.5f + 0.5f * kotlin.math.sin(playbackPosMs / 760.0).toFloat()
+        } else {
+            0.36f
+        }
+        val brightness = (beautifulBrightness.coerceIn(30, 120) / 100f).coerceIn(0.3f, 1.2f)
+        val sc = beautifulColors
+
+        canvas.save()
+        canvas.scale(1.08f, 1.08f, w * 0.5f, h * 0.5f)
+        canvas.drawColor(palette.middle)
+
+        beautifulGradPaint.shader = LinearGradient(
+            0f, 0f, w, h,
+            intArrayOf(
+                sc[0],
+                HalcyonPalette.withAlpha(sc[1], (0.92f * brightness).coerceIn(0.55f, 1f)),
+                sc[2]
+            ),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, w, h, beautifulGradPaint)
+
+        val t = drift * kotlin.math.PI.toFloat() * 2f
+        val cx = floatArrayOf(
+            0.12f + 0.42f * kotlin.math.sin(t),
+            0.86f + 0.36f * kotlin.math.cos(t * 2f + 0.35f),
+            0.44f + 0.46f * kotlin.math.sin(t * 2f + 1.4f),
+            0.72f + 0.42f * kotlin.math.cos(t + 2.1f)
+        )
+        val cy = floatArrayOf(
+            0.18f + 0.34f * kotlin.math.cos(t),
+            0.26f + 0.36f * kotlin.math.sin(t + 0.8f),
+            0.58f + 0.32f * kotlin.math.cos(t * 3f + 0.25f),
+            0.84f + 0.28f * kotlin.math.sin(t * 2f + 1.1f)
+        )
+        val alphas = floatArrayOf(
+            ((0.70f + pulse * 0.18f) * brightness).coerceIn(0f, 1f),
+            (0.66f * brightness).coerceIn(0f, 1f),
+            (0.58f * brightness).coerceIn(0f, 1f),
+            (0.72f * brightness).coerceIn(0f, 1f)
+        )
+        val rads = floatArrayOf(0.70f, 0.62f, 0.58f, 0.72f)
+        val maxDim = max(w, h)
+        for (i in 0 until 4) {
+            val bx = cx[i] * w
+            val by = cy[i] * h
+            val r = (maxDim * rads[i]).coerceAtLeast(1f)
+            val blobColor = HalcyonPalette.withAlpha(sc[3 + i], alphas[i])
+            beautifulBlobPaint.shader = android.graphics.RadialGradient(
+                bx, by, r,
+                blobColor, Color.TRANSPARENT, Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(bx, by, r, beautifulBlobPaint)
+        }
+        canvas.restore()
+
+        beautifulOverlayPaint.shader = LinearGradient(
+            0f, h * 0.68f, 0f, h,
+            Color.TRANSPARENT, 0x24000000, Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, h * 0.68f, w, h, beautifulOverlayPaint)
+    }
+
+    private fun sampleBeautifulLyricsColors(bmp: Bitmap?, p: HalcyonPalette): IntArray {
+        if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) {
+            return intArrayOf(p.top, p.accent, p.bottom, p.accent, p.top, Color.WHITE, p.bottom)
+        }
+        val coords = arrayOf(
+            0.18f to 0.18f,
+            0.78f to 0.20f,
+            0.52f to 0.50f,
+            0.22f to 0.78f,
+            0.82f to 0.72f,
+            0.50f to 0.28f,
+            0.64f to 0.88f
+        )
+        val hsv = FloatArray(3)
+        return IntArray(coords.size) { idx ->
+            val (fx, fy) = coords[idx]
+            val px = (bmp.width * fx).toInt().coerceIn(0, bmp.width - 1)
+            val py = (bmp.height * fy).toInt().coerceIn(0, bmp.height - 1)
+            val c = bmp.getPixel(px, py)
+            Color.colorToHSV(c, hsv)
+            if (hsv[1] < 0.08f) {
+                c
+            } else {
+                hsv[1] = (hsv[1] * 1.55f).coerceIn(0.42f, 1f)
+                hsv[2] = (hsv[2] * 1.18f).coerceIn(0.50f, 1f)
+                Color.HSVToColor(hsv)
+            }
+        }
     }
 }
 

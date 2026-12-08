@@ -1,5 +1,6 @@
 package io.github.neutronlyrichook
 
+import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Handler
@@ -18,6 +19,7 @@ object PlaybackStateStore {
     interface Listener {
         fun onSnapshotChanged(snapshot: PlaybackSnapshot)
         fun onLyricsScreenStateChanged(open: Boolean)
+        fun onQueueInvalidated() {}
     }
 
     private val listeners = CopyOnWriteArraySet<Listener>()
@@ -71,6 +73,16 @@ object PlaybackStateStore {
 
     @Volatile
     private var shuffleSessionSeed: Long = SystemClock.elapsedRealtimeNanos()
+
+    private val shuffleLock = Any()
+    private var lockedShuffleContainerKey: String = ""
+    private var lockedShuffleGuids: MutableList<Long> = mutableListOf()
+
+    @Volatile
+    private var pendingFreshShuffle: Boolean = false
+
+    @Volatile
+    private var lastKnownShuffleEnabled: Boolean = false
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -199,6 +211,7 @@ object PlaybackStateStore {
                 }
             }
         }
+        onShuffleTransition(lastKnownShuffleEnabled, modes.first)
         val updated = previous.copy(
             guid = guid,
             title = title,
@@ -219,6 +232,13 @@ object PlaybackStateStore {
         }
         snapshot = updated
         notifyListeners(updated)
+
+        if (trackChanged && modes.first) {
+            queueExecutor.execute {
+                val live = HookEntry.getLiveActiveQueue() ?: return@execute
+                syncNativeShuffleInternal(live, guid, forceFreshHint = false)
+            }
+        }
 
         if (trackChanged || (guid != 0L && guid != lastResolvedGuid) || title != lastResolvedTitle) {
             lastResolvedGuid = guid
@@ -396,6 +416,18 @@ object PlaybackStateStore {
         }
     }
 
+    fun seekAndPlay(targetMs: Long) {
+        seekTo(targetMs)
+        val service = serviceRef?.get() ?: return
+        if (!snapshot.isPlaying) {
+            runCatching {
+                XposedHelpers.callStaticMethod(service.javaClass, "E", service, 1)
+            }.onFailure {
+                XposedBridge.log("$TAG: seekAndPlay resume failed: ${it.message}")
+            }
+        }
+    }
+
     fun togglePlayPause() {
         val service = serviceRef?.get() ?: return
         val action = if (snapshot.isPlaying) 0 else 1
@@ -486,10 +518,95 @@ object PlaybackStateStore {
         return shuffleOn to repeatMode
     }
 
+    private fun onShuffleTransition(prev: Boolean, next: Boolean) {
+        if (prev == next) return
+        lastKnownShuffleEnabled = next
+        if (!prev && next) {
+            shuffleSessionSeed = SystemClock.elapsedRealtimeNanos()
+            synchronized(shuffleLock) {
+                pendingFreshShuffle = true
+                lockedShuffleGuids.clear()
+            }
+            mainHandler.postDelayed({ scheduleShuffleSync(forceFresh = true, retriesLeft = 3) }, 120L)
+        } else {
+            synchronized(shuffleLock) {
+                pendingFreshShuffle = false
+                lockedShuffleGuids.clear()
+                lockedShuffleContainerKey = ""
+            }
+            mainHandler.postDelayed({ scheduleUnshuffleSync(retriesLeft = 5) }, 120L)
+        }
+    }
+
+    private fun scheduleShuffleSync(forceFresh: Boolean, retriesLeft: Int) {
+        queueExecutor.execute {
+            val live = HookEntry.getLiveActiveQueue()
+            if (live == null || !live.isShuffled) {
+                if (snapshot.shuffleEnabled && retriesLeft > 0) {
+                    mainHandler.postDelayed({ scheduleShuffleSync(forceFresh, retriesLeft - 1) }, 140L)
+                }
+                return@execute
+            }
+            val curGuid = snapshot.guid.takeIf { it != 0L } ?: live.currentGuid
+            syncNativeShuffleInternal(live, curGuid, forceFresh)
+            notifyQueueInvalidated()
+        }
+    }
+
+    private fun scheduleUnshuffleSync(retriesLeft: Int) {
+        queueExecutor.execute {
+            if (snapshot.shuffleEnabled) return@execute
+            val live = HookEntry.getLiveActiveQueue()
+            if (live == null || live.isShuffled) {
+                if (!snapshot.shuffleEnabled && retriesLeft > 0) {
+                    mainHandler.postDelayed({ scheduleUnshuffleSync(retriesLeft - 1) }, 120L)
+                }
+                return@execute
+            }
+            notifyQueueInvalidated()
+        }
+    }
+
+    private fun notifyQueueInvalidated() {
+        for (l in listeners) {
+            l.onQueueInvalidated()
+        }
+    }
+
+    private fun syncNativeShuffleInternal(
+        initialLive: LiveActiveQueue,
+        curGuidHint: Long,
+        forceFreshHint: Boolean
+    ): LiveActiveQueue {
+        synchronized(shuffleLock) {
+            if (!initialLive.isShuffled) return initialLive
+            val key = "${initialLive.pType}:${initialLive.pGuid}"
+            val targetCur = curGuidHint.takeIf { it != 0L } ?: initialLive.currentGuid
+            val needFresh = forceFreshHint || pendingFreshShuffle
+            val needInitLock = needFresh || key != lockedShuffleContainerKey || lockedShuffleGuids.isEmpty()
+
+            if (needInitLock) {
+                HookEntry.applyDeterministicShuffleOrder(null, targetCur, needFresh)
+                val updated = HookEntry.getLiveActiveQueue()?.takeIf { it.guids.isNotEmpty() } ?: initialLive
+                lockedShuffleContainerKey = key
+                lockedShuffleGuids = updated.guids.toMutableList()
+                pendingFreshShuffle = false
+                return updated
+            }
+
+            if (initialLive.guids != lockedShuffleGuids) {
+                HookEntry.applyDeterministicShuffleOrder(lockedShuffleGuids.toLongArray(), targetCur, false)
+                return HookEntry.getLiveActiveQueue()?.takeIf { it.guids.isNotEmpty() } ?: initialLive
+            }
+            return initialLive
+        }
+    }
+
     fun refreshModes(service: Any? = serviceRef?.get(), force: Boolean = false) {
         val target = service ?: return
         if (!force && SystemClock.elapsedRealtime() < ignoreModeRefreshUntilMs) return
         val (shuffleOn, repeatMode) = readModesFromService(target)
+        onShuffleTransition(lastKnownShuffleEnabled, shuffleOn)
         val current = snapshot
         if (current.shuffleEnabled != shuffleOn || current.repeatMode != repeatMode) {
             val updated = current.copy(shuffleEnabled = shuffleOn, repeatMode = repeatMode)
@@ -501,11 +618,10 @@ object PlaybackStateStore {
     fun toggleShuffle() {
         val service = serviceRef?.get() ?: return
         val cl = service.javaClass.classLoader
-        val next = !snapshot.shuffleEnabled
+        val prev = snapshot.shuffleEnabled
+        val next = !prev
         ignoreModeRefreshUntilMs = SystemClock.elapsedRealtime() + 400L
-        if (next) {
-            shuffleSessionSeed = SystemClock.elapsedRealtimeNanos()
-        }
+        onShuffleTransition(prev, next)
         val block = Runnable {
             try {
                 // T4(boolean) already sets NeutronMPService.G and calls z4("Shuffle", "1"/"0", true) -> APPSettingSet.
@@ -592,25 +708,182 @@ object PlaybackStateStore {
         }
         val memHistory = synchronized(historyLock) { sessionHistory.toList() }
         queueExecutor.execute {
-            val (queueItems, historyItems) = LyricResolver.resolveQueueAndHistory(
-                context = ctx,
-                currentGuid = currentGuid,
-                livePType = livePType,
-                livePGuid = livePGuid,
-                plistPosRaw = null,
-                shuffleEnabled = shuffleEnabled,
-                shuffleSeed = seed,
-                memHistory = memHistory
-            )
-            if (activeContainerType == 0) {
-                updateActiveContainerFromMediaId(queueItems.firstOrNull()?.mediaId)
+            val liveRaw = HookEntry.getLiveActiveQueue()
+            val nativeItems: List<QueueTrackItem> = if (liveRaw != null &&
+                liveRaw.guids.isNotEmpty() &&
+                liveRaw.isShuffled == shuffleEnabled
+            ) {
+                val synced = if (shuffleEnabled && liveRaw.isShuffled) {
+                    syncNativeShuffleInternal(liveRaw, currentGuid, forceFreshHint = false)
+                } else {
+                    liveRaw
+                }
+                if (synced.pType > 0 && (synced.pGuid != 0L || synced.pType in setOf(6, 19, 20, 27))) {
+                    activeContainerType = synced.pType
+                    activeContainerGuid = synced.pGuid
+                }
+                val curPos = synced.currentIndex.takeIf { it in synced.guids.indices }
+                    ?: if (currentGuid != 0L) synced.guids.indexOf(currentGuid) else -1
+                val rotatedGuids = if (curPos >= 0 && synced.guids.size > 1) {
+                    val rotated = ArrayList<Long>(synced.guids.size)
+                    for (i in 1 until synced.guids.size) {
+                        rotated.add(synced.guids[(curPos + i) % synced.guids.size])
+                    }
+                    rotated.add(synced.guids[curPos])
+                    rotated
+                } else {
+                    synced.guids
+                }
+                LyricResolver.enrichOrderedGuids(
+                    context = ctx,
+                    guids = rotatedGuids,
+                    currentGuid = currentGuid,
+                    pType = synced.pType,
+                    pGuid = synced.pGuid
+                )
+            } else {
+                emptyList()
             }
+            val queueItems: List<QueueTrackItem> = nativeItems.ifEmpty {
+                LyricResolver.resolveQueueAndHistory(
+                    context = ctx,
+                    currentGuid = currentGuid,
+                    livePType = livePType,
+                    livePGuid = livePGuid,
+                    plistPosRaw = null,
+                    shuffleEnabled = shuffleEnabled,
+                    shuffleSeed = seed,
+                    memHistory = memHistory
+                ).first.also { items ->
+                    if (activeContainerType == 0) {
+                        updateActiveContainerFromMediaId(items.firstOrNull()?.mediaId)
+                    }
+                }
+            }
+            val historyItems = LyricResolver.queryHistoryMerged(ctx, currentGuid, memHistory)
             onLoaded(queueItems, historyItems)
         }
     }
 
     fun loadQueueAsync(onLoaded: (List<QueueTrackItem>) -> Unit) {
         loadQueueAndHistoryAsync { queue, _ -> onLoaded(queue) }
+    }
+
+    fun browseLibraryAsync(
+        tab: QueueTab,
+        path: String?,
+        onLoaded: (List<LibraryBrowseItem>) -> Unit
+    ) {
+        val service = serviceRef?.get()
+        val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
+        val mpCls = findNeutronMPClass(service?.javaClass?.classLoader)
+        val curGuid = snapshot.guid
+        queueExecutor.execute {
+            if (mpCls == null) {
+                onLoaded(emptyList())
+                return@execute
+            }
+            val items = if (path == null) {
+                LyricResolver.browseTabRoot(mpCls, ctx, tab, curGuid)
+            } else {
+                LyricResolver.browseMlibPath(mpCls, ctx, path, curGuid)
+            }
+            onLoaded(items)
+        }
+    }
+
+    fun playLibraryTrack(item: LibraryBrowseItem) {
+        val service = serviceRef?.get() ?: return
+        val mpCls = findNeutronMPClass(service.javaClass.classLoader) ?: return
+        val mediaId = item.playMediaId.takeIf { it.isNotBlank() } ?: return
+        val newPType = LyricResolver.PTYPE_REGEX.find(mediaId)?.groupValues?.get(1)?.toIntOrNull()
+            ?: item.containerType
+        val newPGuid = LyricResolver.PGUID_REGEX.find(mediaId)?.groupValues?.get(1)?.toLongOrNull()
+            ?: item.containerGuid
+        val newKey = if (newPType > 0) "$newPType:$newPGuid" else ""
+        synchronized(shuffleLock) {
+            if (newKey.isNotEmpty() && newKey != lockedShuffleContainerKey) {
+                lockedShuffleGuids.clear()
+                lockedShuffleContainerKey = ""
+            }
+        }
+        updateActiveContainerFromMediaId(mediaId)
+        val block = Runnable {
+            runCatching {
+                XposedHelpers.callStaticMethod(mpCls, "APPMlibTreeLeaf", mediaId, "play")
+            }.onFailure {
+                XposedBridge.log("$TAG: playLibraryTrack failed for $mediaId: ${it.message}")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
+    }
+
+    fun reorderActiveQueueTrack(
+        fromGuid: Long,
+        toGuid: Long,
+        placeAfter: Boolean,
+        updatedDisplayOrderGuids: List<Long>,
+        pTypeOverride: Int = 0,
+        pGuidOverride: Long = 0L
+    ) {
+        val service = serviceRef?.get()
+        val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
+        queueExecutor.execute {
+            val moved = HookEntry.moveLiveActiveQueueTrack(fromGuid, toGuid, placeAfter)
+            val live = HookEntry.getLiveActiveQueue()
+            if (live != null && live.isShuffled) {
+                synchronized(shuffleLock) {
+                    lockedShuffleContainerKey = "${live.pType}:${live.pGuid}"
+                    lockedShuffleGuids = live.guids.toMutableList()
+                }
+            }
+            val effType = if (live != null && live.pType > 0) live.pType else pTypeOverride
+            val effGuid = if (live != null && live.pGuid != 0L) live.pGuid else pGuidOverride
+            if ((effType == 2 || effType == 7) && effGuid != 0L && updatedDisplayOrderGuids.isNotEmpty()) {
+                val persistGuids = if (live != null && !live.isShuffled && live.guids.isNotEmpty()) {
+                    live.guids
+                } else {
+                    updatedDisplayOrderGuids
+                }
+                LyricResolver.persistPlaylistTrackOrder(ctx, effType, effGuid, persistGuids)
+            }
+            XposedBridge.log("$TAG: reorderActiveQueueTrack from=$fromGuid to=$toGuid after=$placeAfter moved=$moved")
+        }
+    }
+
+    fun closeNativeLyricsIfOpen(activity: Activity) {
+        if (!HookEntry.isNativeLyricsWidgetOpen() && !isNativeLyricsOpen) return
+        val mpCls = findNeutronMPClass(activity.classLoader ?: serviceRef?.get()?.javaClass?.classLoader) ?: return
+        val renderMgr = runCatching { XposedHelpers.getObjectField(activity, "a") }.getOrNull() ?: return
+        val glView = findGlSurfaceViewField(renderMgr) ?: return
+        val action = Runnable {
+            if (HookEntry.isNativeLyricsWidgetOpen()) {
+                runCatching { XposedHelpers.callStaticMethod(mpCls, "UIOnBackButton") }
+            }
+        }
+        val posted = runCatching { XposedHelpers.callMethod(glView, "p", action) }.isSuccess
+        if (!posted) {
+            runCatching { XposedHelpers.callMethod(glView, "queueEvent", action) }
+        }
+    }
+
+    private fun findGlSurfaceViewField(renderMgr: Any): Any? {
+        runCatching { XposedHelpers.getObjectField(renderMgr, "g") }.getOrNull()?.let { candidate ->
+            if (candidate.javaClass.methods.any { it.name == "p" && it.parameterCount == 1 }) {
+                return candidate
+            }
+        }
+        for (f in renderMgr.javaClass.declaredFields) {
+            f.isAccessible = true
+            val v = runCatching { f.get(renderMgr) }.getOrNull() ?: continue
+            val name = v.javaClass.name
+            if (name.contains("GLSurfaceView") ||
+                v.javaClass.superclass?.name?.contains("GLSurfaceView") == true
+            ) {
+                return v
+            }
+        }
+        return null
     }
 
     fun playQueueTrack(item: QueueTrackItem, queueList: List<QueueTrackItem>) {
@@ -629,6 +902,9 @@ object PlaybackStateStore {
             if (mpCls != null && !mediaId.isNullOrBlank()) {
                 try {
                     XposedHelpers.callStaticMethod(mpCls, "APPMlibTreeLeaf", mediaId, "play")
+                    if (snapshot.shuffleEnabled) {
+                        mainHandler.postDelayed({ scheduleShuffleSync(forceFresh = false, retriesLeft = 2) }, 140L)
+                    }
                     return@Runnable
                 } catch (t: Throwable) {
                     XposedBridge.log("$TAG: APPMlibTreeLeaf play failed for $mediaId: ${t.message}")

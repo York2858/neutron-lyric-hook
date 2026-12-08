@@ -13,7 +13,12 @@ data class LyricLine(
     val text: String,
     val translation: String? = null,
     val endTimeMs: Long = -1L,
-    val words: List<LyricWordSpan> = emptyList()
+    val words: List<LyricWordSpan> = emptyList(),
+    val pronunciation: String? = null,
+    val backgroundText: String? = null,
+    val backgroundWords: List<LyricWordSpan> = emptyList(),
+    val backgroundTranslation: String? = null,
+    val agent: String? = null
 )
 
 data class ParsedLyrics(
@@ -37,6 +42,16 @@ enum class RepeatMode {
     ONE
 }
 
+enum class QueueTab(val label: String) {
+    UP_NEXT("继续播放"),
+    HISTORY("历史记录"),
+    PLAYLISTS("歌单"),
+    RATINGS("评分"),
+    ARTISTS("艺术家"),
+    GENRES("流派"),
+    ALBUMS("专辑")
+}
+
 data class QueueTrackItem(
     val guid: Long,
     val title: String,
@@ -47,6 +62,38 @@ data class QueueTrackItem(
     val mediaId: String? = null,
     val isCurrent: Boolean = false,
     val isHistory: Boolean = false
+)
+
+data class LibraryBrowseItem(
+    val isGroup: Boolean,
+    val title: String,
+    val subtitle: String = "",
+    val browsePath: String = "",
+    val playMediaId: String = "",
+    val guid: Long = 0L,
+    val containerType: Int = 0,
+    val containerGuid: Long = 0L,
+    val iconPath: String? = null,
+    val filePath: String? = null,
+    val coverPath: String? = null,
+    val isCurrent: Boolean = false
+)
+
+data class LiveActiveQueue(
+    val pGuid: Long,
+    val pType: Int,
+    val isShuffled: Boolean,
+    val currentGuid: Long,
+    val currentIndex: Int,
+    val guids: List<Long>
+)
+
+data class BrowseLevel(
+    val title: String,
+    val path: String?,
+    val items: List<LibraryBrowseItem> = emptyList(),
+    val scrollIndex: Int = 0,
+    val scrollTop: Int = 0
 )
 
 data class PlaybackSnapshot(

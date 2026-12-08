@@ -34,6 +34,26 @@ class HookEntry : IXposedHookLoadPackage {
         @JvmStatic
         external fun nativeGetActiveContainer(outGuidTypeShuffle: LongArray): Boolean
 
+        @JvmStatic
+        external fun nativeIsLyricsWidgetOpen(): Boolean
+
+        @JvmStatic
+        external fun nativeGetActiveQueueGuids(outMeta: LongArray): LongArray?
+
+        @JvmStatic
+        external fun nativeApplyShuffleOrder(
+            orderedGuids: LongArray?,
+            currentGuid: Long,
+            forceFreshShuffle: Boolean
+        ): Boolean
+
+        @JvmStatic
+        external fun nativeMoveActiveQueueTrack(
+            fromGuid: Long,
+            toGuid: Long,
+            placeAfter: Boolean
+        ): Boolean
+
         fun getLiveActiveContainer(): Triple<Long, Int, Boolean>? {
             if (!nativeHooked) return null
             return runCatching {
@@ -42,6 +62,46 @@ class HookEntry : IXposedHookLoadPackage {
                     Triple(out[0], out[1].toInt(), out[2] != 0L)
                 } else null
             }.getOrNull()
+        }
+
+        fun isNativeLyricsWidgetOpen(): Boolean {
+            if (!nativeHooked) return false
+            return runCatching { nativeIsLyricsWidgetOpen() }.getOrDefault(false)
+        }
+
+        fun getLiveActiveQueue(): LiveActiveQueue? {
+            if (!nativeHooked) return null
+            return runCatching {
+                val meta = LongArray(5)
+                val raw = nativeGetActiveQueueGuids(meta) ?: return null
+                if (raw.isEmpty()) return null
+                LiveActiveQueue(
+                    pGuid = meta[0],
+                    pType = meta[1].toInt(),
+                    isShuffled = meta[2] != 0L,
+                    currentGuid = meta[3],
+                    currentIndex = meta[4].toInt(),
+                    guids = raw.toList()
+                )
+            }.getOrNull()
+        }
+
+        fun applyDeterministicShuffleOrder(
+            orderedGuids: LongArray?,
+            currentGuid: Long,
+            forceFreshShuffle: Boolean
+        ): Boolean {
+            if (!nativeHooked) return false
+            return runCatching {
+                nativeApplyShuffleOrder(orderedGuids, currentGuid, forceFreshShuffle)
+            }.getOrDefault(false)
+        }
+
+        fun moveLiveActiveQueueTrack(fromGuid: Long, toGuid: Long, placeAfter: Boolean): Boolean {
+            if (!nativeHooked) return false
+            return runCatching {
+                nativeMoveActiveQueueTrack(fromGuid, toGuid, placeAfter)
+            }.getOrDefault(false)
         }
 
         @JvmStatic
