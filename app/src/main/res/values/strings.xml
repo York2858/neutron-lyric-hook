@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Neutron Lyric Hook</string>
+    <string name="xposed_description">为中子播放器 (Neutron) 添加悬浮歌词与全屏滚动歌词界面</string>
+</resources>

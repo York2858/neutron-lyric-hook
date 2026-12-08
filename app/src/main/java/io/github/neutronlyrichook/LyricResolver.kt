@@ -1,0 +1,1899 @@
+package io.github.neutronlyrichook
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Bundle
+import android.util.LruCache
+import de.robv.android.xposed.XposedBridge
+import org.json.JSONArray
+import org.json.JSONObject
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
+import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.math.max
+
+object LyricResolver {
+    private const val TAG = "NeutronLyricHook"
+    private const val NEUTRON_DB_PATH = "/storage/emulated/0/NeutronMP/neutronmp.db"
+    private val LOCAL_PROVIDER_URIS = listOf(
+        Uri.parse("content://io.github.proify.lyricon.localprovider.state"),
+        Uri.parse("content://io.github.proify.lyricon.localprovider.XposedService")
+    )
+
+    private val coverCache = LruCache<Long, Bitmap>(96)
+    private val noCoverCache = LruCache<Long, Boolean>(2048)
+
+    private val queueCacheLock = Any()
+    private var cachedContainerKey: String = ""
+    private var cachedDbStamp: Long = -1L
+    private var cachedContainerTracks: List<QueueTrackItem> = emptyList()
+
+    private val TIME_TAG_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
+    private val OFFSET_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*]""", RegexOption.IGNORE_CASE)
+    private val META_TAG_REGEX = Regex("""^\[(?:ti|ar|al|au|by|offset|re|ve|length|id|kana):.*]$""", RegexOption.IGNORE_CASE)
+    private val INLINE_WORD_TIME_REGEX = Regex("""<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>""")
+    private val NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}]""")
+    internal val PGUID_REGEX = Regex("""PGUID:(-?\d+)""")
+    internal val PTYPE_REGEX = Regex("""PTYPE:(-?\d+)""")
+    internal val EGUID_REGEX = Regex("""EGUID:(-?\d+)""")
+
+    fun resolve(guid: Long, title: String, artist: String): ParsedLyrics =
+        resolve(null, guid, title, artist)
+
+    fun resolve(context: Context?, guid: Long, title: String, artist: String): ParsedLyrics {
+        val trackPath = findTrackPathInDb(context, guid)
+        val (qualityLabel, isLossless) = detectAudioQuality(trackPath)
+        val audioFile = trackPath?.let { File(it) }?.takeIf { it.exists() }
+
+        // 1. Collect matching files from same-folder sidecars and Neutron's preferred music directories.
+        // Prefer TTML / word-by-word LRC over plain line-by-line LRC when multiple files match the track.
+        var bestLocal: ParsedLyrics? = null
+        var bestLocalScore = -1
+
+        fun considerCandidate(candidate: ParsedLyrics?, basePriority: Int) {
+            if (candidate == null || candidate.lines.isEmpty()) return
+            val score = scoreLyricsRichness(candidate) + basePriority
+            if (bestLocal == null || score > bestLocalScore) {
+                bestLocal = candidate
+                bestLocalScore = score
+            }
+        }
+
+        val matchingFiles = collectCandidateLyricFiles(context, audioFile, title, artist)
+        for ((file, tierBonus) in matchingFiles) {
+            val parsed = parseLyricFile(file)
+            considerCandidate(parsed, tierBonus)
+        }
+
+        // 2. Embedded tags in the audio file & Neutron's sqlite plist_lyrics table
+        if (audioFile != null) {
+            extractEmbeddedLyrics(audioFile)?.let { embedded ->
+                considerCandidate(parseLyricText(embedded, source = "内嵌歌词"), basePriority = 40)
+            }
+        }
+        findDbLyrics(context, guid)?.let { dbRaw ->
+            considerCandidate(parseLyricText(dbRaw, source = "DB 歌词"), basePriority = 30)
+        }
+
+        // 3. Fallback (or upgrade to word-by-word if no local word-timed/TTML exists): 本地歌词支持
+        val currentBest = bestLocal
+        if (context != null && (currentBest == null || !currentBest.hasWordTiming)) {
+            queryLocalProvider(context, title, artist, trackPath)?.let { lp ->
+                val lpScore = scoreLyricsRichness(lp) + if (currentBest == null) 200 else 15
+                if (currentBest == null || (lp.hasWordTiming && !currentBest.hasWordTiming) || lpScore > bestLocalScore) {
+                    bestLocal = lp
+                    bestLocalScore = lpScore
+                }
+            }
+        }
+
+        return bestLocal?.copy(qualityLabel = qualityLabel, isLossless = isLossless)
+            ?: ParsedLyrics.EMPTY.copy(qualityLabel = qualityLabel, isLossless = isLossless)
+    }
+
+    private fun scoreLyricsRichness(lyrics: ParsedLyrics): Int {
+        val wordLineCount = lyrics.lines.count { it.words.size > 1 || (it.words.size == 1 && it.words[0].endMs > it.words[0].beginMs) }
+        val hasTrans = lyrics.lines.any { !it.translation.isNullOrBlank() }
+        var score = 0
+        if (lyrics.synced) score += 100
+        if (wordLineCount > 0) score += 300 + wordLineCount.coerceAtMost(100)
+        if (lyrics.source.contains("TTML", ignoreCase = true)) score += 60
+        if (hasTrans) score += 20
+        return score
+    }
+
+    private fun parseLyricFile(file: File): ParsedLyrics? {
+        return runCatching {
+            val raw = readTextAutoEncoding(file.readBytes())
+            if (file.extension.equals("ttml", ignoreCase = true)) {
+                parseTtml(raw, source = "TTML")
+            } else {
+                val parsed = parseLyricText(raw, source = "LRC")
+                if (parsed.hasWordTiming && parsed.source == "LRC") {
+                    parsed.copy(source = "逐字 LRC")
+                } else {
+                    parsed
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun resolveDbFile(context: Context?): File? {
+        val candidates = ArrayList<File>(3)
+        if (context != null) {
+            candidates.add(File(context.filesDir, "NeutronMP/neutronmp.db"))
+        }
+        candidates.add(File("/data/data/com.neutroncode.mp/files/NeutronMP/neutronmp.db"))
+        candidates.add(File(NEUTRON_DB_PATH))
+        return candidates.firstOrNull { it.isFile }
+    }
+
+    private fun detectAudioQuality(trackPath: String?): Pair<String, Boolean> {
+        if (trackPath.isNullOrBlank()) return "" to false
+        val file = File(trackPath)
+        val ext = file.extension.lowercase()
+        return when {
+            ext in setOf("flac", "wav", "ape", "wv", "dsf", "dff", "aiff", "aif", "alac") -> "无损" to true
+            ext == "m4a" || ext == "mp4" -> {
+                val isAlac = runCatching {
+                    val buf = ByteArray(16 * 1024)
+                    file.inputStream().use { ins ->
+                        val n = ins.read(buf)
+                        if (n > 0) String(buf, 0, n, StandardCharsets.ISO_8859_1).contains("alac") else false
+                    }
+                }.getOrDefault(false)
+                if (isAlac) "无损" to true else "AAC" to false
+            }
+            ext.isNotBlank() -> ext.uppercase() to false
+            else -> "" to false
+        }
+    }
+
+    private fun findTrackPathInDb(context: Context?, guid: Long): String? {
+        if (guid == 0L) return null
+        val dbFile = resolveDbFile(context) ?: return null
+        return try {
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                db.rawQuery(
+                    """
+                    SELECT d.path, m.filename
+                    FROM plist_music_details m
+                    JOIN plist_directory d ON m.loc = d.guid
+                    WHERE m.guid = ?
+                    LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(guid.toString())
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val dir = cursor.getString(0) ?: return null
+                        val name = cursor.getString(1) ?: return null
+                        File(dir, name).absolutePath
+                    } else null
+                }
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: DB track lookup failed for guid=$guid: ${t.message}")
+            null
+        }
+    }
+
+    private fun findDbLyrics(context: Context?, guid: Long): String? {
+        if (guid == 0L) return null
+        val dbFile = resolveDbFile(context) ?: return null
+        return try {
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                db.rawQuery(
+                    "SELECT data FROM plist_lyrics WHERE guid = ? LIMIT 1",
+                    arrayOf(guid.toString())
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun collectPreferredDirs(context: Context?, audioFile: File?): List<Pair<File, Int>> {
+        val seen = LinkedHashMap<String, Pair<File, Int>>()
+        fun addDir(path: String?, priority: Int) {
+            if (path.isNullOrBlank()) return
+            val f = File(path)
+            if (!f.isDirectory || f.name.equals(".thumbnails", ignoreCase = true)) return
+            val key = f.absolutePath
+            val prev = seen[key]
+            if (prev == null || priority > prev.second) {
+                seen[key] = f to priority
+            }
+        }
+
+        // Highest priority: same folder as audio file
+        audioFile?.parentFile?.let { addDir(it.absolutePath, 80) }
+
+        // Neutron configured top-level and indexed music directories
+        resolveDbFile(context)?.let { dbFile ->
+            runCatching {
+                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    db.rawQuery("SELECT path FROM plist_directory_top_level", null).use { c ->
+                        while (c.moveToNext()) addDir(c.getString(0), 65)
+                    }
+                    db.rawQuery("SELECT path FROM plist_directory", null).use { c ->
+                        while (c.moveToNext()) addDir(c.getString(0), 55)
+                    }
+                }
+            }
+        }
+
+        // LocalProvider shared lyric paths if present in Neutron prefs
+        if (context != null) {
+            runCatching {
+                val prefs = context.getSharedPreferences("lyric_paths", Context.MODE_PRIVATE)
+                val rawJson = prefs.getString("paths", null)
+                if (!rawJson.isNullOrBlank()) {
+                    val arr = JSONObject(rawJson).optJSONArray("paths")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            addDir(arr.optString(i), 50)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Standard Android lyric & music roots
+        addDir("/storage/emulated/0/Lyrics", 45)
+        addDir("/storage/emulated/0/Music", 40)
+        addDir("/storage/emulated/0/Download", 35)
+        addDir("/storage/emulated/0/Download/MiShare", 35)
+
+        return seen.values.toList()
+    }
+
+    private fun comparable(text: String?): String {
+        if (text.isNullOrBlank()) return ""
+        return NON_ALNUM_REGEX.replace(text.lowercase(), "")
+    }
+
+    private fun collectCandidateLyricFiles(
+        context: Context?,
+        audioFile: File?,
+        title: String,
+        artist: String
+    ): List<Pair<File, Int>> {
+        val baseName = audioFile?.nameWithoutExtension.orEmpty()
+        val normBase = comparable(baseName)
+        val normTitle = comparable(title)
+        val normArtist = comparable(artist)
+        val cleanedTitle = title.replace(Regex("""^\s*\d+[._\-\s]+"""), "").trim()
+        val normCleanTitle = comparable(cleanedTitle)
+
+        val seenPaths = HashSet<String>()
+        val results = ArrayList<Pair<File, Int>>()
+
+        fun matchScore(file: File, dirPriority: Int): Int? {
+            if (!file.isFile) return null
+            val ext = file.extension.lowercase()
+            if (ext != "ttml" && ext != "lrc") return null
+            val stem = file.nameWithoutExtension
+            val normStem = comparable(stem)
+            val extBonus = if (ext == "ttml") 25 else 0
+
+            if (baseName.isNotEmpty() && stem.equals(baseName, ignoreCase = true)) {
+                return dirPriority + 50 + extBonus
+            }
+            if (title.isNotBlank() && stem.equals(title.trim(), ignoreCase = true)) {
+                return dirPriority + 45 + extBonus
+            }
+            if (normBase.length >= 2 && normStem == normBase) {
+                return dirPriority + 40 + extBonus
+            }
+            if (normTitle.length >= 2 && normStem == normTitle) {
+                return dirPriority + 35 + extBonus
+            }
+            if (normCleanTitle.length >= 2 && normStem.startsWith(normCleanTitle)) {
+                val artistBonus = if (normArtist.length >= 2 && normStem.contains(normArtist)) 10 else 0
+                return dirPriority + 25 + artistBonus + extBonus
+            }
+            if (normTitle.length >= 3 && normStem.contains(normTitle)) {
+                if (normArtist.length >= 2 && normStem.contains(normArtist)) {
+                    return dirPriority + 25 + extBonus
+                }
+                // Match files named e.g. "WINDY SUMMER-中文-TTML-双语.ttml"
+                if (stem.startsWith(title.trim(), ignoreCase = true) ||
+                    (cleanedTitle.isNotBlank() && stem.startsWith(cleanedTitle, ignoreCase = true))
+                ) {
+                    return dirPriority + 22 + extBonus
+                }
+            }
+            return null
+        }
+
+        fun scanDir(dir: File, dirPriority: Int, depth: Int) {
+            val files = dir.listFiles() ?: return
+            for (f in files) {
+                if (f.isFile) {
+                    val s = matchScore(f, dirPriority)
+                    if (s != null && seenPaths.add(f.absolutePath)) {
+                        results.add(f to s)
+                    }
+                } else if (depth < 1 && f.isDirectory && !f.name.startsWith(".")) {
+                    scanDir(f, dirPriority - 5, depth + 1)
+                }
+            }
+        }
+
+        for ((dir, priority) in collectPreferredDirs(context, audioFile)) {
+            scanDir(dir, priority, 0)
+        }
+        return results
+    }
+
+    private fun queryLocalProvider(
+        context: Context,
+        title: String,
+        artist: String,
+        trackPath: String?
+    ): ParsedLyrics? {
+        if (title.isBlank() && trackPath.isNullOrBlank()) return null
+        return try {
+            val args = Bundle().apply {
+                if (title.isNotBlank()) putString("title", title)
+                if (artist.isNotBlank()) putString("artist", artist)
+                if (!trackPath.isNullOrBlank()) putString("path", trackPath)
+            }
+            var result: Bundle? = null
+            var lastError: Throwable? = null
+            for (uri in LOCAL_PROVIDER_URIS) {
+                try {
+                    result = context.contentResolver.call(uri, "find", null, args)
+                    if (result != null) break
+                } catch (t: Throwable) {
+                    lastError = t
+                }
+            }
+            if (result == null) {
+                if (lastError != null) {
+                    XposedBridge.log("$TAG: localprovider query skipped/failed: ${lastError.javaClass.simpleName}: ${lastError.message}")
+                }
+                return null
+            }
+            val rawTtml = result.getString("ttml")
+            if (!rawTtml.isNullOrBlank()) {
+                val parsed = parseTtml(rawTtml, source = "本地歌词支持 TTML")
+                if (parsed.lines.isNotEmpty()) return parsed
+            }
+            val songJson = result.getString("song")
+            if (!songJson.isNullOrBlank()) {
+                val parsed = parseLocalProviderSongJson(songJson, source = "本地歌词支持")
+                if (parsed.lines.isNotEmpty()) return parsed
+            }
+            null
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: localprovider query skipped/failed: ${t.javaClass.simpleName}: ${t.message}")
+            null
+        }
+    }
+
+    fun parseLocalProviderMetadataJson(rawJson: String): Pair<String, ParsedLyrics>? {
+        if (rawJson.isBlank()) return null
+        return try {
+            val obj = JSONObject(rawJson)
+            val songName = obj.optString("songName", "").trim()
+            if (obj.optBoolean("noLyric", false)) return null
+
+            val ttml = obj.optString("ttml", "").trim()
+            val rawLyric = obj.optString("rawLyric", "").trim()
+            val plainLyric = obj.optString("lyric", "").trim()
+            val transLyric = obj.optString("translationLyric", "").trim()
+
+            val parsedBase = when {
+                ttml.isNotEmpty() -> parseTtml(ttml, source = "本地歌词支持 TTML")
+                rawLyric.isNotEmpty() -> parseLyricText(rawLyric, source = "本地歌词支持")
+                plainLyric.isNotEmpty() -> parseLyricText(plainLyric, source = "本地歌词支持")
+                else -> ParsedLyrics.EMPTY
+            }
+            if (parsedBase.lines.isEmpty()) return null
+
+            val merged = if (transLyric.isNotEmpty() && parsedBase.lines.all { it.translation.isNullOrBlank() }) {
+                val transParsed = parseLyricText(transLyric, source = "trans")
+                if (transParsed.lines.isNotEmpty()) {
+                    val transMap = LinkedHashMap<Long, String>()
+                    for (tl in transParsed.lines) {
+                        if (tl.timeMs >= 0L && tl.text.isNotBlank()) {
+                            transMap[tl.timeMs] = tl.text
+                        }
+                    }
+                    val updatedLines = parsedBase.lines.map { line ->
+                        val exact = transMap[line.timeMs]
+                        val near = exact ?: transParsed.lines.firstOrNull {
+                            kotlin.math.abs(it.timeMs - line.timeMs) <= 180L
+                        }?.text
+                        if (!near.isNullOrBlank() && near != line.text) {
+                            line.copy(translation = near)
+                        } else {
+                            line
+                        }
+                    }
+                    parsedBase.copy(lines = updatedLines)
+                } else {
+                    parsedBase
+                }
+            } else {
+                parsedBase
+            }
+            songName to merged
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: parseLocalProviderMetadataJson failed: ${t.message}")
+            null
+        }
+    }
+
+    private fun parseLocalProviderSongJson(songJson: String, source: String): ParsedLyrics {
+        return try {
+            val obj = JSONObject(songJson)
+            val arr = obj.optJSONArray("lyrics") ?: JSONArray()
+            val lines = ArrayList<LyricLine>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val begin = item.optLong("begin", -1L)
+                val end = item.optLong("end", -1L)
+                val lineText = item.optString("text", "").trim()
+                val trans = item.optString("translation", "").trim().takeIf { it.isNotEmpty() }
+                    ?: item.optString("roma", "").trim().takeIf { it.isNotEmpty() }
+
+                val wordsArr = item.optJSONArray("words")
+                val words = if (wordsArr != null && wordsArr.length() > 0) {
+                    val list = ArrayList<LyricWordSpan>(wordsArr.length())
+                    for (w in 0 until wordsArr.length()) {
+                        val wObj = wordsArr.optJSONObject(w) ?: continue
+                        val wb = wObj.optLong("begin", begin.coerceAtLeast(0L))
+                        val we = wObj.optLong("end", max(wb + 1L, end))
+                        val wt = wObj.optString("text", "")
+                        if (wt.isNotEmpty()) {
+                            list.add(LyricWordSpan(wb, max(we, wb + 1L), wt))
+                        }
+                    }
+                    list
+                } else {
+                    emptyList()
+                }
+
+                val displayText = if (lineText.isNotEmpty()) lineText else words.joinToString("") { it.text }.trim()
+                if (displayText.isNotEmpty() && begin >= 0L) {
+                    lines.add(
+                        LyricLine(
+                            timeMs = begin,
+                            text = displayText,
+                            translation = trans,
+                            endTimeMs = end,
+                            words = words
+                        )
+                    )
+                }
+            }
+            if (lines.isEmpty()) ParsedLyrics.EMPTY else ParsedLyrics(lines = lines, synced = true, source = source)
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: Failed to parse localprovider song JSON: ${t.message}")
+            ParsedLyrics.EMPTY
+        }
+    }
+
+    fun parseTtml(rawXml: String, source: String = "TTML"): ParsedLyrics {
+        if (rawXml.isBlank()) return ParsedLyrics.EMPTY
+        return try {
+            val clean = rawXml.removePrefix("\uFEFF").trim()
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            }
+            val builder = factory.newDocumentBuilder()
+            val document = builder.parse(ByteArrayInputStream(clean.toByteArray(StandardCharsets.UTF_8)))
+            val translationMap = parseTtmlMetadataMap(document, "translations")
+            val transliterationMap = parseTtmlMetadataMap(document, "transliterations")
+            val body = findFirstElement(document.documentElement, "body") ?: return ParsedLyrics.EMPTY
+
+            val paragraphs = ArrayList<Element>()
+            collectElements(body, "p", paragraphs)
+            if (paragraphs.isEmpty()) return ParsedLyrics.EMPTY
+
+            val rawLines = ArrayList<LyricLine>(paragraphs.size)
+            var fallbackStart = 0L
+
+            for (p in paragraphs) {
+                val pKey = attr(p, "itunes:key") ?: attr(p, "key")
+                val pStart = parseTtmlTimestamp(attr(p, "begin")) ?: fallbackStart
+                val pEndCand = parseTtmlTimestamp(attr(p, "end"))
+                    ?: parseTtmlTimestamp(attr(p, "dur"))?.let { pStart + it }
+
+                var translation = extractInlineRoleText(p, "x-translation")
+                val romanization = extractInlineRoleText(p, "x-roman")
+
+                // Remove auxiliary translation/roman spans before extracting word spans
+                val allSpans = ArrayList<Element>()
+                collectElements(p, "span", allSpans)
+                for (sp in allSpans) {
+                    if (hasTtmlRole(sp, "x-translation") || hasTtmlRole(sp, "x-roman") ||
+                        attr(sp, "songPart")?.equals("Translation", ignoreCase = true) == true
+                    ) {
+                        if (translation.isNullOrBlank() && attr(sp, "songPart")?.equals("Translation", ignoreCase = true) == true) {
+                            translation = extractPlainText(sp).takeIf { it.isNotEmpty() }
+                        }
+                        sp.parentNode?.removeChild(sp)
+                    }
+                }
+
+                if (translation.isNullOrBlank() && !pKey.isNullOrBlank()) {
+                    translation = translationMap[pKey] ?: transliterationMap[pKey]
+                } else if (translation.isNullOrBlank() && !romanization.isNullOrBlank()) {
+                    translation = romanization
+                }
+
+                val words = extractTtmlWords(p, pStart, pEndCand)
+                val fullText = if (words.isNotEmpty()) {
+                    words.joinToString("") { it.text }.trim()
+                } else {
+                    extractPlainText(p)
+                }
+                if (fullText.isEmpty()) continue
+
+                val resolvedEnd = max(
+                    pEndCand ?: (words.lastOrNull()?.endMs ?: (pStart + 3000L)),
+                    pStart + 1L
+                )
+                rawLines.add(
+                    LyricLine(
+                        timeMs = pStart,
+                        text = fullText,
+                        translation = translation,
+                        endTimeMs = resolvedEnd,
+                        words = words
+                    )
+                )
+                fallbackStart = max(fallbackStart, resolvedEnd)
+            }
+
+            if (rawLines.isEmpty()) return ParsedLyrics.EMPTY
+            rawLines.sortBy { it.timeMs }
+            ParsedLyrics(lines = fillMissingEndTimes(rawLines), synced = true, source = source)
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: parseTtml failed: ${t.message}")
+            ParsedLyrics.EMPTY
+        }
+    }
+
+    private fun extractTtmlWords(
+        p: Element,
+        lineStart: Long,
+        lineEnd: Long?
+    ): List<LyricWordSpan> {
+        data class TempSpan(var begin: Long, var end: Long?, var text: String)
+        val temp = ArrayList<TempSpan>()
+        var cursor = lineStart
+
+        fun walk(node: Node, inheritedBegin: Long) {
+            if (node !is Element) return
+            val name = node.localName ?: node.nodeName.substringAfter(':')
+            if (!name.equals("span", ignoreCase = true)) {
+                val children = node.childNodes
+                for (i in 0 until children.length) {
+                    walk(children.item(i), cursor)
+                }
+                return
+            }
+            val children = node.childNodes
+            val hasElementChildren = (0 until children.length).any { children.item(it) is Element }
+            val selfBegin = parseTtmlTimestamp(attr(node, "begin")) ?: inheritedBegin
+            if (hasElementChildren) {
+                cursor = selfBegin
+                for (i in 0 until children.length) {
+                    walk(children.item(i), cursor)
+                }
+                return
+            }
+            val text = extractRawText(node)
+            if (text.isEmpty()) return
+            val selfEnd = parseTtmlTimestamp(attr(node, "end"))
+                ?: parseTtmlTimestamp(attr(node, "dur"))?.let { selfBegin + it }
+            temp.add(TempSpan(selfBegin, selfEnd, text))
+            cursor = selfEnd ?: selfBegin
+        }
+
+        val children = p.childNodes
+        for (i in 0 until children.length) {
+            val child = children.item(i)
+            val txt = child.nodeValue.orEmpty()
+            if ((child.nodeType == Node.TEXT_NODE || child.nodeType == Node.CDATA_SECTION_NODE) &&
+                txt.isNotEmpty() && txt.none { it == '\n' || it == '\r' || it == '\t' } &&
+                txt.any { it == ' ' || it == '\u00A0' } &&
+                temp.isNotEmpty() && !temp.last().text.endsWith(' ')
+            ) {
+                temp.last().text += " "
+            }
+            walk(child, cursor)
+        }
+
+        if (temp.isEmpty()) return emptyList()
+        temp.sortBy { it.begin }
+        val normalized = ArrayList<LyricWordSpan>(temp.size)
+        for (i in temp.indices) {
+            val cur = temp[i]
+            val nextStart = temp.getOrNull(i + 1)?.begin
+            val b = cur.begin.coerceAtLeast(lineStart)
+            val e = cur.end ?: nextStart ?: lineEnd ?: (b + 400L)
+            normalized.add(LyricWordSpan(b, max(e, b + 1L), cur.text))
+        }
+        return normalized
+    }
+
+    private fun parseTtmlMetadataMap(doc: org.w3c.dom.Document, groupTag: String): Map<String, String> {
+        val root = doc.documentElement ?: return emptyMap()
+        val groups = ArrayList<Element>()
+        collectElements(root, groupTag, groups)
+        if (groups.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        val texts = ArrayList<Element>()
+        for (g in groups) {
+            texts.clear()
+            collectElements(g, "text", texts)
+            for (t in texts) {
+                val key = attr(t, "for") ?: continue
+                val value = (attr(t, "text") ?: extractPlainText(t)).trim()
+                if (value.isNotEmpty()) map[key] = value
+            }
+        }
+        return map
+    }
+
+    private fun extractInlineRoleText(p: Element, role: String): String? {
+        val children = p.childNodes
+        for (i in 0 until children.length) {
+            val el = children.item(i) as? Element ?: continue
+            if (hasTtmlRole(el, role)) {
+                val t = extractPlainText(el)
+                if (t.isNotEmpty()) return t
+            }
+        }
+        return null
+    }
+
+    private fun hasTtmlRole(el: Element, role: String): Boolean {
+        val raw = attr(el, "ttm:role") ?: attr(el, "role") ?: return false
+        return raw.split(Regex("\\s+")).any { it.equals(role, ignoreCase = true) }
+    }
+
+    private fun findFirstElement(node: Node?, name: String): Element? {
+        if (node == null) return null
+        if (node is Element && (node.localName ?: node.nodeName.substringAfter(':')).equals(name, ignoreCase = true)) {
+            return node
+        }
+        val children = node.childNodes
+        for (i in 0 until children.length) {
+            val found = findFirstElement(children.item(i), name)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun collectElements(node: Node, name: String, out: MutableList<Element>) {
+        if (node is Element && (node.localName ?: node.nodeName.substringAfter(':')).equals(name, ignoreCase = true)) {
+            out.add(node)
+        }
+        val children = node.childNodes
+        for (i in 0 until children.length) {
+            collectElements(children.item(i), name, out)
+        }
+    }
+
+    private fun attr(el: Element, name: String): String? {
+        val direct = el.getAttribute(name).takeIf { it.isNotBlank() }
+        if (direct != null) return direct
+        val simple = name.substringAfter(':')
+        val fallback = el.getAttribute(simple).takeIf { it.isNotBlank() }
+        if (fallback != null) return fallback
+        val attrs = el.attributes ?: return null
+        for (i in 0 until attrs.length) {
+            val a = attrs.item(i)
+            if (a.nodeName.substringAfter(':').equals(simple, ignoreCase = true)) {
+                return a.nodeValue?.takeIf { it.isNotBlank() }
+            }
+        }
+        return null
+    }
+
+    private fun extractPlainText(node: Node): String {
+        val sb = StringBuilder()
+        appendRawText(node, sb)
+        return sb.toString().replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun extractRawText(node: Node): String {
+        val sb = StringBuilder()
+        appendRawText(node, sb)
+        return sb.toString().replace("\r", "").replace("\n", "")
+    }
+
+    private fun appendRawText(node: Node, sb: StringBuilder) {
+        if (node.nodeType == Node.TEXT_NODE || node.nodeType == Node.CDATA_SECTION_NODE) {
+            sb.append(node.nodeValue.orEmpty())
+        } else {
+            val children = node.childNodes
+            for (i in 0 until children.length) {
+                appendRawText(children.item(i), sb)
+            }
+        }
+    }
+
+    private fun parseTtmlTimestamp(raw: String?): Long? {
+        val v = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return when {
+            v.endsWith("ms", ignoreCase = true) -> v.dropLast(2).trim().toDoubleOrNull()?.toLong()
+            v.endsWith("s", ignoreCase = true) -> v.dropLast(1).trim().toDoubleOrNull()?.times(1000.0)?.toLong()
+            v.endsWith("m", ignoreCase = true) -> v.dropLast(1).trim().toDoubleOrNull()?.times(60_000.0)?.toLong()
+            v.endsWith("h", ignoreCase = true) -> v.dropLast(1).trim().toDoubleOrNull()?.times(3_600_000.0)?.toLong()
+            v.contains(":") -> {
+                val parts = v.split(":")
+                val sec = parts.lastOrNull()?.toDoubleOrNull() ?: return null
+                val min = if (parts.size >= 2) parts[parts.size - 2].toDoubleOrNull() ?: 0.0 else 0.0
+                val hr = if (parts.size >= 3) parts[parts.size - 3].toDoubleOrNull() ?: 0.0 else 0.0
+                ((hr * 3600.0 + min * 60.0 + sec) * 1000.0).toLong()
+            }
+            else -> v.toDoubleOrNull()?.times(1000.0)?.toLong()
+        }
+    }
+
+    fun parseLyricText(rawText: String, source: String): ParsedLyrics {
+        if (rawText.isBlank()) return ParsedLyrics.EMPTY
+        val cleanRaw = rawText.removePrefix("\uFEFF")
+        val trimmed = cleanRaw.trimStart()
+        if (trimmed.startsWith("<") &&
+            (trimmed.contains("<tt", ignoreCase = true) ||
+                (trimmed.contains("<p", ignoreCase = true) && trimmed.contains("begin=", ignoreCase = true)))
+        ) {
+            val ttmlParsed = parseTtml(cleanRaw, if (source == "内嵌歌词" || source == "DB 歌词") "$source · TTML" else "TTML")
+            if (ttmlParsed.lines.isNotEmpty()) return ttmlParsed
+        }
+
+        var offsetMs = 0L
+        data class LrcEntry(
+            val timeMs: Long,
+            val endTimeMs: Long,
+            val text: String,
+            val words: List<LyricWordSpan>
+        )
+        val entries = ArrayList<LrcEntry>()
+
+        for (rawLine in cleanRaw.lines()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+
+            val offsetMatch = OFFSET_REGEX.find(line)
+            if (offsetMatch != null) {
+                offsetMs = offsetMatch.groupValues[1].toLongOrNull() ?: 0L
+                continue
+            }
+            if (META_TAG_REGEX.matches(line)) continue
+
+            val matches = TIME_TAG_REGEX.findAll(line).toList()
+            if (matches.isEmpty()) continue
+
+            val leadingTimes = ArrayList<Long>()
+            var pos = 0
+            for (m in matches) {
+                if (m.range.first == pos) {
+                    leadingTimes.add(parseTimestampMs(m))
+                    pos = m.range.last + 1
+                } else {
+                    break
+                }
+            }
+            if (leadingTimes.isEmpty()) continue
+
+            var bodyRaw = line.substring(pos)
+            val trailingTags = TIME_TAG_REGEX.findAll(bodyRaw).toList()
+            val trailingEndMs = trailingTags.lastOrNull()?.let { (parseTimestampMs(it) - offsetMs).coerceAtLeast(0L) } ?: -1L
+            val inlineAngleTags = INLINE_WORD_TIME_REGEX.findAll(bodyRaw).toList()
+
+            // Support BOTH `<mm:ss.xxx>` inline word LRC AND `[mm:ss.xxx]` inline bracketed word LRC
+            // (e.g. `[00:39.109]光[00:39.957]の[00:40.086]し...`)
+            val bracketWordMode = inlineAngleTags.isEmpty() &&
+                leadingTimes.size == 1 &&
+                trailingTags.size >= 2
+            val inlineTags = if (inlineAngleTags.isNotEmpty()) inlineAngleTags else if (bracketWordMode) trailingTags else emptyList()
+
+            if (inlineTags.isNotEmpty() && leadingTimes.size == 1) {
+                val baseStart = (leadingTimes[0] - offsetMs).coerceAtLeast(0L)
+                val wordList = ArrayList<LyricWordSpan>(inlineTags.size + 1)
+                val prefixText = TIME_TAG_REGEX.replace(bodyRaw.substring(0, inlineTags[0].range.first), "")
+                val firstTagMs = (parseTimestampMs(inlineTags[0]) - offsetMs).coerceAtLeast(0L)
+                if (prefixText.isNotEmpty()) {
+                    wordList.add(LyricWordSpan(baseStart, max(firstTagMs, baseStart + 1L), prefixText))
+                }
+                for (i in inlineTags.indices) {
+                    val tag = inlineTags[i]
+                    val startMs = (parseTimestampMs(tag) - offsetMs).coerceAtLeast(0L)
+                    val segEndIdx = if (i + 1 < inlineTags.size) inlineTags[i + 1].range.first else bodyRaw.length
+                    val rawSeg = bodyRaw.substring(tag.range.last + 1, segEndIdx)
+                    val segText = TIME_TAG_REGEX.replace(INLINE_WORD_TIME_REGEX.replace(rawSeg, ""), "")
+                    val endMs = when {
+                        i + 1 < inlineTags.size -> (parseTimestampMs(inlineTags[i + 1]) - offsetMs).coerceAtLeast(startMs + 1L)
+                        !bracketWordMode && trailingEndMs > startMs -> trailingEndMs
+                        else -> startMs + 500L
+                    }
+                    if (segText.isNotEmpty()) {
+                        wordList.add(LyricWordSpan(startMs, max(endMs, startMs + 1L), segText))
+                    }
+                }
+                val plainText = wordList.joinToString("") { it.text }.trim()
+                if (plainText.isNotEmpty()) {
+                    val lineEnd = max(
+                        trailingEndMs,
+                        wordList.lastOrNull()?.endMs ?: (baseStart + 3000L)
+                    )
+                    entries.add(LrcEntry(baseStart, lineEnd, plainText, wordList))
+                }
+            } else {
+                bodyRaw = TIME_TAG_REGEX.replace(bodyRaw, "").trim()
+                if (bodyRaw.isEmpty()) continue
+                val plainText = INLINE_WORD_TIME_REGEX.replace(bodyRaw, "").trim()
+                if (plainText.isEmpty()) continue
+                for (t in leadingTimes) {
+                    val startMs = (t - offsetMs).coerceAtLeast(0L)
+                    val endMs = if (leadingTimes.size == 1 && trailingEndMs > startMs) trailingEndMs else -1L
+                    entries.add(LrcEntry(startMs, endMs, plainText, emptyList()))
+                }
+            }
+        }
+
+        if (entries.isNotEmpty()) {
+            entries.sortBy { it.timeMs }
+            val grouped = ArrayList<LyricLine>(entries.size)
+            var i = 0
+            while (i < entries.size) {
+                val first = entries[i]
+                var main = first
+                var trans: String? = null
+                if (i + 1 < entries.size && entries[i + 1].timeMs == first.timeMs) {
+                    val second = entries[i + 1]
+                    if (second.words.isNotEmpty() && first.words.isEmpty()) {
+                        main = second
+                        if (first.text != second.text) trans = first.text
+                    } else if (second.text != first.text) {
+                        trans = second.text
+                    }
+                    i += 2
+                    while (i < entries.size && entries[i].timeMs == first.timeMs) {
+                        i++
+                    }
+                } else {
+                    i++
+                }
+                grouped.add(
+                    LyricLine(
+                        timeMs = main.timeMs,
+                        text = main.text,
+                        translation = trans,
+                        endTimeMs = main.endTimeMs,
+                        words = main.words
+                    )
+                )
+            }
+            return ParsedLyrics(lines = fillMissingEndTimes(grouped), synced = true, source = source)
+        }
+
+        val plainLines = cleanRaw.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !META_TAG_REGEX.matches(it) }
+            .map { LyricLine(timeMs = -1L, text = it) }
+        return if (plainLines.isNotEmpty()) {
+            ParsedLyrics(lines = plainLines, synced = false, source = source)
+        } else {
+            ParsedLyrics.EMPTY
+        }
+    }
+
+    private fun fillMissingEndTimes(lines: List<LyricLine>): List<LyricLine> {
+        if (lines.isEmpty()) return lines
+        return lines.mapIndexed { idx, line ->
+            val nextStart = lines.getOrNull(idx + 1)?.timeMs
+            val resolvedEnd = when {
+                line.endTimeMs > line.timeMs -> line.endTimeMs
+                line.words.isNotEmpty() -> max(line.words.last().endMs, line.timeMs + 1L)
+                nextStart != null && nextStart > line.timeMs -> nextStart
+                else -> line.timeMs + 3500L
+            }
+            if (resolvedEnd != line.endTimeMs) line.copy(endTimeMs = resolvedEnd) else line
+        }
+    }
+
+    private fun parseTimestampMs(match: MatchResult): Long {
+        val min = match.groupValues[1].toLongOrNull() ?: 0L
+        val sec = match.groupValues[2].toLongOrNull() ?: 0L
+        val fracStr = match.groupValues[3]
+        val ms = when (fracStr.length) {
+            0 -> 0L
+            1 -> (fracStr.toLongOrNull() ?: 0L) * 100L
+            2 -> (fracStr.toLongOrNull() ?: 0L) * 10L
+            else -> fracStr.substring(0, 3).toLongOrNull() ?: 0L
+        }
+        return min * 60_000L + sec * 1_000L + ms
+    }
+
+    private fun readTextAutoEncoding(bytes: ByteArray): String {
+        if (bytes.size >= 2) {
+            if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+                return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16LE)
+            }
+            if (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+                return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
+            }
+        }
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, StandardCharsets.UTF_8)
+        }
+        val utf8 = String(bytes, StandardCharsets.UTF_8)
+        if (!utf8.contains('\uFFFD')) return utf8
+        return try {
+            String(bytes, Charset.forName("GB18030"))
+        } catch (_: Throwable) {
+            utf8
+        }
+    }
+
+    // --- Pure Kotlin Embedded Tag Readers (MP4/M4A, FLAC, ID3v2 MP3) ---
+
+    private fun extractEmbeddedLyrics(file: File): String? {
+        return try {
+            when (file.extension.lowercase()) {
+                "m4a", "mp4", "alac", "aac" -> readMp4Lyrics(file)
+                "flac" -> readFlacLyrics(file)
+                "mp3" -> readId3v2Lyrics(file)
+                else -> null
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: Embedded lyrics read failed for ${file.name}: ${t.message}")
+            null
+        }
+    }
+
+    private fun readMp4Lyrics(file: File): String? {
+        RandomAccessFile(file, "r").use { raf ->
+            val len = raf.length()
+            val moov = findMp4Atom(raf, 0L, len, "moov") ?: return null
+            val udta = findMp4Atom(raf, moov.contentStart, moov.end, "udta") ?: return null
+            val meta = findMp4Atom(raf, udta.contentStart, udta.end, "meta") ?: return null
+            // 'meta' is a fullbox: 4 bytes version+flags before children
+            val ilst = findMp4Atom(raf, meta.contentStart + 4, meta.end, "ilst") ?: return null
+            val lyr = findMp4Atom(raf, ilst.contentStart, ilst.end, "\u00A9lyr") ?: return null
+            val data = findMp4Atom(raf, lyr.contentStart, lyr.end, "data") ?: return null
+            // 'data' atom has 8-byte header (type/flags + locale) before UTF-8 payload
+            val payloadStart = data.contentStart + 8
+            val payloadLen = (data.end - payloadStart).toInt()
+            if (payloadLen <= 0 || payloadLen > 1024 * 1024) return null
+            val buf = ByteArray(payloadLen)
+            raf.seek(payloadStart)
+            raf.readFully(buf)
+            return String(buf, StandardCharsets.UTF_8)
+        }
+    }
+
+    private data class Mp4Atom(val contentStart: Long, val end: Long)
+
+    private fun findMp4Atom(raf: RandomAccessFile, start: Long, end: Long, target: String): Mp4Atom? {
+        var pos = start
+        val hdr = ByteArray(8)
+        while (pos + 8 <= end) {
+            raf.seek(pos)
+            if (raf.read(hdr) != 8) break
+            val bb = ByteBuffer.wrap(hdr)
+            var size = bb.int.toLong() and 0xFFFFFFFFL
+            val type = String(hdr, 4, 4, StandardCharsets.ISO_8859_1)
+            var headerSize = 8L
+            if (size == 1L) {
+                if (pos + 16 > end) break
+                val ext = ByteArray(8)
+                raf.readFully(ext)
+                size = ByteBuffer.wrap(ext).long
+                headerSize = 16L
+            } else if (size == 0L) {
+                size = end - pos
+            }
+            if (size < headerSize || pos + size > end) break
+            if (type == target) {
+                return Mp4Atom(pos + headerSize, pos + size)
+            }
+            pos += size
+        }
+        return null
+    }
+
+    private fun readFlacLyrics(file: File): String? {
+        RandomAccessFile(file, "r").use { raf ->
+            val magic = ByteArray(4)
+            if (raf.read(magic) != 4 || String(magic, StandardCharsets.US_ASCII) != "fLaC") return null
+            var isLast = false
+            val hdr = ByteArray(4)
+            while (!isLast) {
+                if (raf.read(hdr) != 4) break
+                val first = hdr[0].toInt() and 0xFF
+                isLast = (first and 0x80) != 0
+                val blockType = first and 0x7F
+                val blockSize = ((hdr[1].toInt() and 0xFF) shl 16) or
+                    ((hdr[2].toInt() and 0xFF) shl 8) or
+                    (hdr[3].toInt() and 0xFF)
+                if (blockType == 4 && blockSize in 8..(2 * 1024 * 1024)) {
+                    val data = ByteArray(blockSize)
+                    raf.readFully(data)
+                    return parseVorbisCommentLyrics(data)
+                } else {
+                    raf.seek(raf.filePointer + blockSize)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseVorbisCommentLyrics(data: ByteArray): String? {
+        var idx = 0
+        fun readLEInt(): Int {
+            if (idx + 4 > data.size) return -1
+            val v = (data[idx].toInt() and 0xFF) or
+                ((data[idx + 1].toInt() and 0xFF) shl 8) or
+                ((data[idx + 2].toInt() and 0xFF) shl 16) or
+                ((data[idx + 3].toInt() and 0xFF) shl 24)
+            idx += 4
+            return v
+        }
+        val vendorLen = readLEInt()
+        if (vendorLen < 0 || idx + vendorLen > data.size) return null
+        idx += vendorLen
+        val count = readLEInt()
+        if (count < 0) return null
+        var unsynced: String? = null
+        for (i in 0 until count) {
+            val len = readLEInt()
+            if (len < 0 || idx + len > data.size) break
+            val comment = String(data, idx, len, StandardCharsets.UTF_8)
+            idx += len
+            val eq = comment.indexOf('=')
+            if (eq > 0) {
+                val key = comment.substring(0, eq).uppercase()
+                val value = comment.substring(eq + 1)
+                if (key == "LYRICS" || key == "SYNCEDLYRICS") return value
+                if (key == "UNSYNCEDLYRICS" && unsynced == null) unsynced = value
+            }
+        }
+        return unsynced
+    }
+
+    private fun readId3v2Lyrics(file: File): String? {
+        RandomAccessFile(file, "r").use { raf ->
+            val hdr = ByteArray(10)
+            if (raf.read(hdr) != 10) return null
+            if (hdr[0] != 'I'.code.toByte() || hdr[1] != 'D'.code.toByte() || hdr[2] != '3'.code.toByte()) {
+                return null
+            }
+            val majorVersion = hdr[3].toInt() and 0xFF
+            val tagSize = ((hdr[6].toInt() and 0x7F) shl 21) or
+                ((hdr[7].toInt() and 0x7F) shl 14) or
+                ((hdr[8].toInt() and 0x7F) shl 7) or
+                (hdr[9].toInt() and 0x7F)
+            if (tagSize <= 0 || tagSize > 16 * 1024 * 1024) return null
+            val tagBytes = ByteArray(tagSize)
+            raf.readFully(tagBytes)
+
+            var pos = 0
+            while (pos + 10 <= tagBytes.size) {
+                val frameId = String(tagBytes, pos, 4, StandardCharsets.ISO_8859_1)
+                if (frameId[0] == '\u0000') break
+                val frameSize = if (majorVersion >= 4) {
+                    ((tagBytes[pos + 4].toInt() and 0x7F) shl 21) or
+                        ((tagBytes[pos + 5].toInt() and 0x7F) shl 14) or
+                        ((tagBytes[pos + 6].toInt() and 0x7F) shl 7) or
+                        (tagBytes[pos + 7].toInt() and 0x7F)
+                } else {
+                    ((tagBytes[pos + 4].toInt() and 0xFF) shl 24) or
+                        ((tagBytes[pos + 5].toInt() and 0xFF) shl 16) or
+                        ((tagBytes[pos + 6].toInt() and 0xFF) shl 8) or
+                        (tagBytes[pos + 7].toInt() and 0xFF)
+                }
+                pos += 10
+                if (frameSize <= 0 || pos + frameSize > tagBytes.size) break
+                if (frameId == "USLT") {
+                    return decodeId3Uslt(tagBytes, pos, frameSize)
+                }
+                pos += frameSize
+            }
+        }
+        return null
+    }
+
+    private fun decodeId3Uslt(data: ByteArray, offset: Int, length: Int): String? {
+        if (length < 5) return null
+        val encoding = data[offset].toInt() and 0xFF
+        // Skip encoding(1) + language(3) + content descriptor (null-terminated)
+        val charset = when (encoding) {
+            1 -> StandardCharsets.UTF_16
+            2 -> StandardCharsets.UTF_16BE
+            3 -> StandardCharsets.UTF_8
+            else -> StandardCharsets.ISO_8859_1
+        }
+        var p = offset + 4
+        val end = offset + length
+        if (encoding == 1 || encoding == 2) {
+            while (p + 1 < end) {
+                if (data[p] == 0.toByte() && data[p + 1] == 0.toByte()) {
+                    p += 2
+                    break
+                }
+                p += 2
+            }
+        } else {
+            while (p < end) {
+                if (data[p] == 0.toByte()) {
+                    p++
+                    break
+                }
+                p++
+            }
+        }
+        if (p >= end) return null
+        return String(data, p, end - p, charset)
+    }
+
+    fun findAudioFilePathByGuid(guid: Long): String? {
+        if (guid == 0L) return null
+        val dbFile = resolveDbFile(null) ?: return null
+        return try {
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                db.rawQuery(
+                    """
+                    SELECT d.path, m.filename
+                    FROM plist_music_details m
+                    LEFT JOIN plist_directory d ON m.loc = d.guid
+                    WHERE m.guid = ?
+                    LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(guid.toString())
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        val dir = c.getString(0)
+                        val name = c.getString(1)
+                        if (!dir.isNullOrBlank() && !name.isNullOrBlank()) {
+                            File(dir, name).absolutePath
+                        } else null
+                    } else null
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun findQueueTracks(currentGuid: Long, plistPosRaw: String?): List<QueueTrackItem> {
+        val dbFile = resolveDbFile(null) ?: return emptyList()
+        return try {
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                val rawPos = plistPosRaw?.takeIf { it.isNotBlank() }
+                    ?: db.rawQuery(
+                        "SELECT data FROM settings WHERE name = 'SETTING__PLIST_POS' LIMIT 1",
+                        null
+                    ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+
+                val pGuid = rawPos?.let { Regex("""PGUID:(-?\d+)""").find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
+                val pType = rawPos?.let { Regex("""PTYPE:(-?\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: 0
+
+                // 1. Dynamic queue if non-empty and active
+                val queued = queryTrackSql(
+                    db,
+                    """
+                    SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                    FROM plist_queue_music_v2 q
+                    JOIN plist_music_details m ON q.music = m.guid
+                    LEFT JOIN plist_artist a ON m.artist = a.guid
+                    LEFT JOIN plist_album al ON m.album = al.guid
+                    LEFT JOIN plist_directory d ON m.loc = d.guid
+                    LEFT JOIN plist_art art ON art.loc = m.loc
+                    ORDER BY q.sorder, q.rowid
+                    """.trimIndent(),
+                    null,
+                    currentGuid,
+                    pGuid.takeIf { it != 0L },
+                    pType
+                )
+                if (queued.isNotEmpty() && (currentGuid == 0L || queued.any { it.guid == currentGuid })) {
+                    return queued
+                }
+
+                // 2. Playlist (PTYPE=10)
+                if (pType == 10 && pGuid != 0L) {
+                    val items = queryPlaylistTracks(db, pGuid, currentGuid)
+                    if (items.isNotEmpty()) return items
+                }
+
+                // 3. Directory (PTYPE=9 / folder)
+                if ((pType == 9 || pType == 1) && pGuid != 0L) {
+                    val items = queryFolderTracks(db, pGuid, currentGuid)
+                    if (items.isNotEmpty()) return items
+                }
+
+                // 4. Album (PTYPE=4) or Artist (PTYPE=2) container
+                if (pType == 4 && pGuid != 0L) {
+                    val items = queryTrackSql(
+                        db,
+                        """
+                        SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                        FROM plist_music_details m
+                        LEFT JOIN plist_artist a ON m.artist = a.guid
+                        LEFT JOIN plist_album al ON m.album = al.guid
+                        LEFT JOIN plist_directory d ON m.loc = d.guid
+                        LEFT JOIN plist_art art ON art.loc = m.loc
+                        WHERE m.album = ?
+                        GROUP BY m.guid
+                        ORDER BY COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
+                        """.trimIndent(),
+                        arrayOf(pGuid.toString()),
+                        currentGuid,
+                        pGuid,
+                        4
+                    )
+                    if (items.isNotEmpty()) return items
+                }
+                if (pType == 2 && pGuid != 0L) {
+                    val items = queryTrackSql(
+                        db,
+                        """
+                        SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                        FROM plist_music_details m
+                        LEFT JOIN plist_artist a ON m.artist = a.guid
+                        LEFT JOIN plist_album al ON m.album = al.guid
+                        LEFT JOIN plist_directory d ON m.loc = d.guid
+                        LEFT JOIN plist_art art ON art.loc = m.loc
+                        WHERE m.artist = ?
+                        GROUP BY m.guid
+                        ORDER BY COALESCE(m.album, 0), COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
+                        """.trimIndent(),
+                        arrayOf(pGuid.toString()),
+                        currentGuid,
+                        pGuid,
+                        2
+                    )
+                    if (items.isNotEmpty()) return items
+                }
+
+                // 5. Fallback via currentGuid's playlist or directory
+                if (currentGuid != 0L) {
+                    val foundPlist = db.rawQuery(
+                        "SELECT plist FROM plist_music WHERE guid = ? LIMIT 1",
+                        arrayOf(currentGuid.toString())
+                    ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+                    if (foundPlist != null) {
+                        val items = queryPlaylistTracks(db, foundPlist, currentGuid)
+                        if (items.isNotEmpty()) return items
+                    }
+
+                    val foundLoc = db.rawQuery(
+                        "SELECT loc FROM plist_music_details WHERE guid = ? LIMIT 1",
+                        arrayOf(currentGuid.toString())
+                    ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+                    if (foundLoc != null) {
+                        val items = queryFolderTracks(db, foundLoc, currentGuid)
+                        if (items.isNotEmpty()) return items
+                    }
+                }
+
+                // 6. Last resort: any populated playlist
+                if (pGuid != 0L) {
+                    val items = queryPlaylistTracks(db, pGuid, currentGuid)
+                    if (items.isNotEmpty()) return items
+                }
+                emptyList()
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: findQueueTracks error: ${t.message}")
+            emptyList()
+        }
+    }
+
+    fun findHistoryTracks(currentGuid: Long, limit: Int = 30): List<QueueTrackItem> {
+        val dbFile = resolveDbFile(null) ?: return emptyList()
+        return try {
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                queryTrackSql(
+                    db,
+                    """
+                    SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                    FROM plist_recently_played_v2 r
+                    JOIN plist_music_details m ON r.guid = m.guid
+                    LEFT JOIN plist_artist a ON m.artist = a.guid
+                    LEFT JOIN plist_album al ON m.album = al.guid
+                    LEFT JOIN plist_directory d ON m.loc = d.guid
+                    LEFT JOIN plist_art art ON art.loc = m.loc
+                    WHERE (COALESCE(m.title, '') != '' AND m.title != '-/-') OR COALESCE(m.filename, '') != ''
+                    GROUP BY r.guid
+                    ORDER BY MAX(r.timestamp) DESC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf(limit.coerceIn(1, 80).toString()),
+                    currentGuid,
+                    null,
+                    9,
+                    isHistory = true
+                )
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: findHistoryTracks error: ${t.message}")
+            emptyList()
+        }
+    }
+
+    fun enrichTrackDetails(guids: Collection<Long>): Map<Long, QueueTrackItem> {
+        if (guids.isEmpty()) return emptyMap()
+        val cleanGuids = guids.filter { it != 0L }.distinct()
+        if (cleanGuids.isEmpty()) return emptyMap()
+        val dbFile = resolveDbFile(null) ?: return emptyMap()
+        return runCatching {
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                enrichTrackDetailsFromDb(db, cleanGuids)
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun queryPlaylistTracks(db: SQLiteDatabase, plistGuid: Long, currentGuid: Long): List<QueueTrackItem> {
+        return queryTrackSql(
+            db,
+            """
+            SELECT pm.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+            FROM plist_music pm
+            JOIN plist_music_details m ON pm.guid = m.guid
+            LEFT JOIN plist_artist a ON m.artist = a.guid
+            LEFT JOIN plist_album al ON m.album = al.guid
+            LEFT JOIN plist_directory d ON m.loc = d.guid
+            LEFT JOIN plist_art art ON art.loc = m.loc
+            WHERE pm.plist = ?
+            GROUP BY pm.guid
+            ORDER BY COALESCE(pm.plorder, pm.rowid), pm.rowid
+            """.trimIndent(),
+            arrayOf(plistGuid.toString()),
+            currentGuid,
+            plistGuid,
+            10
+        )
+    }
+
+    private fun queryFolderTracks(db: SQLiteDatabase, locGuid: Long, currentGuid: Long): List<QueueTrackItem> {
+        return queryTrackSql(
+            db,
+            """
+            SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+            FROM plist_music_details m
+            LEFT JOIN plist_artist a ON m.artist = a.guid
+            LEFT JOIN plist_album al ON m.album = al.guid
+            LEFT JOIN plist_directory d ON m.loc = d.guid
+            LEFT JOIN plist_art art ON art.loc = m.loc
+            WHERE m.loc = ?
+            GROUP BY m.guid
+            ORDER BY COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
+            """.trimIndent(),
+            arrayOf(locGuid.toString()),
+            currentGuid,
+            locGuid,
+            9
+        )
+    }
+
+    private fun dbFileStamp(dbFile: File): Long {
+        val walFile = File("${dbFile.absolutePath}-wal")
+        val walStamp = if (walFile.isFile) walFile.lastModified() xor walFile.length() else 0L
+        return dbFile.lastModified() xor (dbFile.length() shl 12) xor walStamp
+    }
+
+    private fun queryContainerTracks(
+        db: SQLiteDatabase,
+        pType: Int,
+        pGuid: Long,
+        currentGuid: Long
+    ): List<QueueTrackItem> {
+        return when (pType) {
+            10 -> queryPlaylistTracks(db, pGuid, currentGuid)
+            9 -> {
+                val direct = queryFolderTracks(db, pGuid, currentGuid)
+                if (direct.isNotEmpty()) direct else queryTrackSql(
+                    db,
+                    """
+                    SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                    FROM plist_music pm
+                    JOIN plist_music_details m ON pm.guid = m.guid
+                    LEFT JOIN plist_artist a ON m.artist = a.guid
+                    LEFT JOIN plist_album al ON m.album = al.guid
+                    LEFT JOIN plist_directory d ON m.loc = d.guid
+                    LEFT JOIN plist_art art ON art.loc = m.loc
+                    WHERE pm.plist = ?
+                    GROUP BY m.guid
+                    ORDER BY COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
+                    """.trimIndent(),
+                    arrayOf(pGuid.toString()),
+                    currentGuid,
+                    pGuid,
+                    9
+                )
+            }
+            6 -> queryTrackSql(
+                db,
+                """
+                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                FROM plist_music_details m
+                LEFT JOIN plist_artist a ON m.artist = a.guid
+                LEFT JOIN plist_album al ON m.album = al.guid
+                LEFT JOIN plist_directory d ON m.loc = d.guid
+                LEFT JOIN plist_art art ON art.loc = m.loc
+                GROUP BY m.guid
+                ORDER BY LOWER(COALESCE(NULLIF(m.title, ''), m.filename)), m.filename
+                """.trimIndent(),
+                null,
+                currentGuid,
+                pGuid,
+                6
+            )
+            1 -> queryTrackSql(
+                db,
+                """
+                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                FROM plist_music_details m
+                LEFT JOIN plist_artist a ON m.artist = a.guid
+                LEFT JOIN plist_album al ON m.album = al.guid
+                LEFT JOIN plist_directory d ON m.loc = d.guid
+                LEFT JOIN plist_art art ON art.loc = m.loc
+                WHERE m.artist = ?
+                GROUP BY m.guid
+                ORDER BY al.name, COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
+                """.trimIndent(),
+                arrayOf(pGuid.toString()),
+                currentGuid,
+                pGuid,
+                1
+            )
+            3 -> queryTrackSql(
+                db,
+                """
+                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                FROM plist_music_details m
+                LEFT JOIN plist_artist a ON m.artist = a.guid
+                LEFT JOIN plist_album al ON m.album = al.guid
+                LEFT JOIN plist_directory d ON m.loc = d.guid
+                LEFT JOIN plist_art art ON art.loc = m.loc
+                WHERE m.album = ?
+                GROUP BY m.guid
+                ORDER BY COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
+                """.trimIndent(),
+                arrayOf(pGuid.toString()),
+                currentGuid,
+                pGuid,
+                3
+            )
+            4 -> queryTrackSql(
+                db,
+                """
+                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                FROM plist_music_details m
+                LEFT JOIN plist_artist a ON m.artist = a.guid
+                LEFT JOIN plist_album al ON m.album = al.guid
+                LEFT JOIN plist_directory d ON m.loc = d.guid
+                LEFT JOIN plist_art art ON art.loc = m.loc
+                WHERE m.genre = ?
+                GROUP BY m.guid
+                ORDER BY LOWER(COALESCE(NULLIF(m.title, ''), m.filename)), m.filename
+                """.trimIndent(),
+                arrayOf(pGuid.toString()),
+                currentGuid,
+                pGuid,
+                4
+            )
+            19 -> queryTrackSql(
+                db,
+                """
+                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                FROM plist_recently_added ra
+                JOIN plist_music_details m ON ra.guid = m.guid
+                LEFT JOIN plist_artist a ON m.artist = a.guid
+                LEFT JOIN plist_album al ON m.album = al.guid
+                LEFT JOIN plist_directory d ON m.loc = d.guid
+                LEFT JOIN plist_art art ON art.loc = m.loc
+                GROUP BY m.guid
+                ORDER BY ra.timestamp DESC
+                """.trimIndent(),
+                null,
+                currentGuid,
+                pGuid,
+                19
+            )
+            20 -> queryTrackSql(
+                db,
+                """
+                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                FROM plist_recently_played_v2 rp
+                JOIN plist_music_details m ON rp.guid = m.guid
+                LEFT JOIN plist_artist a ON m.artist = a.guid
+                LEFT JOIN plist_album al ON m.album = al.guid
+                LEFT JOIN plist_directory d ON m.loc = d.guid
+                LEFT JOIN plist_art art ON art.loc = m.loc
+                GROUP BY m.guid
+                ORDER BY rp.timestamp DESC
+                """.trimIndent(),
+                null,
+                currentGuid,
+                pGuid,
+                20
+            )
+            27 -> queryTrackSql(
+                db,
+                """
+                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                FROM plist_most_played mp
+                JOIN plist_music_details m ON mp.guid = m.guid
+                LEFT JOIN plist_artist a ON m.artist = a.guid
+                LEFT JOIN plist_album al ON m.album = al.guid
+                LEFT JOIN plist_directory d ON m.loc = d.guid
+                LEFT JOIN plist_art art ON art.loc = m.loc
+                GROUP BY m.guid
+                ORDER BY mp.times_play DESC
+                """.trimIndent(),
+                null,
+                currentGuid,
+                pGuid,
+                27
+            )
+            else -> emptyList()
+        }
+    }
+
+    fun resolveQueueAndHistory(
+        context: Context?,
+        currentGuid: Long,
+        livePType: Int,
+        livePGuid: Long,
+        plistPosRaw: String?,
+        shuffleEnabled: Boolean,
+        shuffleSeed: Long,
+        memHistory: List<QueueTrackItem>
+    ): Pair<List<QueueTrackItem>, List<QueueTrackItem>> {
+        val dbFile = resolveDbFile(context) ?: return emptyList<QueueTrackItem>() to memHistory.take(30)
+        val stamp = dbFileStamp(dbFile)
+
+        val baseTracks: List<QueueTrackItem> = runCatching {
+            val expectedKey = if (livePType > 0 && livePGuid != 0L) "$livePType:$livePGuid" else ""
+            val cachedHit = synchronized(queueCacheLock) {
+                if (expectedKey.isNotEmpty() &&
+                    cachedContainerKey == expectedKey &&
+                    cachedDbStamp == stamp &&
+                    cachedContainerTracks.isNotEmpty() &&
+                    (currentGuid == 0L || cachedContainerTracks.any { it.guid == currentGuid })
+                ) {
+                    cachedContainerTracks
+                } else null
+            }
+            if (cachedHit != null) {
+                cachedHit.map { item ->
+                    val isCur = (currentGuid != 0L && item.guid == currentGuid)
+                    if (item.isCurrent == isCur) item else item.copy(isCurrent = isCur)
+                }
+            } else {
+                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    loadBaseQueueWithDb(db, stamp, currentGuid, livePType, livePGuid, plistPosRaw)
+                }
+            }
+        }.onFailure {
+            XposedBridge.log("$TAG: resolveQueueAndHistory queue err: ${it.message}")
+        }.getOrDefault(emptyList())
+
+        val orderedQueue = orderQueueItems(baseTracks, currentGuid, shuffleEnabled, shuffleSeed)
+
+        val historyItems = runCatching {
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                buildMergedHistoryWithDb(db, currentGuid, memHistory)
+            }
+        }.onFailure {
+            XposedBridge.log("$TAG: resolveQueueAndHistory history err: ${it.message}")
+        }.getOrDefault(memHistory.take(30))
+
+        return orderedQueue to historyItems
+    }
+
+    private fun loadBaseQueueWithDb(
+        db: SQLiteDatabase,
+        stamp: Long,
+        currentGuid: Long,
+        livePType: Int,
+        livePGuid: Long,
+        plistPosRaw: String?
+    ): List<QueueTrackItem> {
+        fun tryCandidate(pType: Int, pGuid: Long): List<QueueTrackItem>? {
+            if (pType <= 0 || (pGuid == 0L && pType !in setOf(6, 19, 20, 27))) return null
+            val list = queryContainerTracks(db, pType, pGuid, currentGuid)
+            if (list.isEmpty()) return null
+            if (currentGuid != 0L && list.none { it.guid == currentGuid }) return null
+            synchronized(queueCacheLock) {
+                cachedContainerKey = "$pType:$pGuid"
+                cachedDbStamp = stamp
+                cachedContainerTracks = list
+            }
+            return list
+        }
+
+        tryCandidate(livePType, livePGuid)?.let { return it }
+
+        val posStr = plistPosRaw?.takeIf { it.isNotBlank() } ?: runCatching {
+            db.rawQuery("SELECT data FROM settings WHERE name = 'SETTING__PLIST_POS' LIMIT 1", null)
+                .use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull()
+
+        if (!posStr.isNullOrBlank()) {
+            val sType = PTYPE_REGEX.find(posStr)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val sGuid = PGUID_REGEX.find(posStr)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            tryCandidate(sType, sGuid)?.let { return it }
+        }
+
+        if (currentGuid != 0L) {
+            val loc = runCatching {
+                db.rawQuery("SELECT loc FROM plist_music_details WHERE guid = ? LIMIT 1", arrayOf(currentGuid.toString()))
+                    .use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+            }.getOrDefault(0L)
+            if (loc != 0L) {
+                tryCandidate(9, loc)?.let { return it }
+            }
+            val plist = runCatching {
+                db.rawQuery("SELECT plist FROM plist_music WHERE guid = ? LIMIT 1", arrayOf(currentGuid.toString()))
+                    .use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+            }.getOrDefault(0L)
+            if (plist != 0L) {
+                tryCandidate(10, plist)?.let { return it }
+            }
+        }
+
+        tryCandidate(6, 5L)?.let { return it }
+        return emptyList()
+    }
+
+    private fun buildMergedHistoryWithDb(
+        db: SQLiteDatabase,
+        currentGuid: Long,
+        memHistory: List<QueueTrackItem>
+    ): List<QueueTrackItem> {
+        val dbHistory = queryTrackSql(
+            db,
+            """
+            SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+            FROM plist_recently_played_v2 rp
+            JOIN plist_music_details m ON rp.guid = m.guid
+            LEFT JOIN plist_artist a ON m.artist = a.guid
+            LEFT JOIN plist_album al ON m.album = al.guid
+            LEFT JOIN plist_directory d ON m.loc = d.guid
+            LEFT JOIN plist_art art ON art.loc = m.loc
+            GROUP BY m.guid
+            ORDER BY rp.timestamp DESC
+            LIMIT 30
+            """.trimIndent(),
+            null,
+            currentGuid,
+            null,
+            0,
+            isHistory = true
+        )
+        val memGuids = memHistory.mapNotNull { it.guid.takeIf { g -> g != 0L } }
+        val memDetailMap = if (memGuids.isNotEmpty()) enrichTrackDetailsFromDb(db, memGuids) else emptyMap()
+        val merged = ArrayList<QueueTrackItem>(memHistory.size + dbHistory.size)
+        val seen = HashSet<Long>()
+        for (m in memHistory) {
+            if (m.guid != 0L && !seen.add(m.guid)) continue
+            val d = memDetailMap[m.guid]
+            merged.add(
+                if (d != null) {
+                    d.copy(isCurrent = (m.guid != 0L && m.guid == currentGuid), isHistory = true)
+                } else {
+                    m.copy(isCurrent = (m.guid != 0L && m.guid == currentGuid), isHistory = true)
+                }
+            )
+        }
+        for (d in dbHistory) {
+            if (d.guid != 0L && !seen.add(d.guid)) continue
+            merged.add(d)
+        }
+        return merged.take(30)
+    }
+
+    private fun enrichTrackDetailsFromDb(db: SQLiteDatabase, guids: List<Long>): Map<Long, QueueTrackItem> {
+        val clean = guids.filter { it != 0L }.distinct()
+        if (clean.isEmpty()) return emptyMap()
+        val map = HashMap<Long, QueueTrackItem>(clean.size)
+        for (chunk in clean.chunked(450)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val args = Array(chunk.size) { i -> chunk[i].toString() }
+            val list = queryTrackSql(
+                db,
+                """
+                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                FROM plist_music_details m
+                LEFT JOIN plist_artist a ON m.artist = a.guid
+                LEFT JOIN plist_album al ON m.album = al.guid
+                LEFT JOIN plist_directory d ON m.loc = d.guid
+                LEFT JOIN plist_art art ON art.loc = m.loc
+                WHERE m.guid IN ($placeholders)
+                GROUP BY m.guid
+                """.trimIndent(),
+                args,
+                0L,
+                null,
+                0
+            )
+            for (item in list) {
+                if (item.guid != 0L) map[item.guid] = item
+            }
+        }
+        return map
+    }
+
+    fun orderQueueItems(
+        baseTracks: List<QueueTrackItem>,
+        currentGuid: Long,
+        shuffleEnabled: Boolean,
+        shuffleSeed: Long
+    ): List<QueueTrackItem> {
+        if (baseTracks.size <= 1) return baseTracks
+        val working: List<QueueTrackItem> = if (!shuffleEnabled) {
+            baseTracks
+        } else {
+            val shuffled = ArrayList(baseTracks)
+            val rng = java.util.Random(shuffleSeed)
+            for (i in shuffled.size - 1 downTo 1) {
+                val j = rng.nextInt(i + 1)
+                val tmp = shuffled[i]
+                shuffled[i] = shuffled[j]
+                shuffled[j] = tmp
+            }
+            shuffled
+        }
+        val curIdx = if (currentGuid != 0L) working.indexOfFirst { it.guid == currentGuid } else -1
+        if (curIdx < 0) return working
+        val rotated = ArrayList<QueueTrackItem>(working.size)
+        for (i in 1 until working.size) {
+            rotated.add(working[(curIdx + i) % working.size])
+        }
+        rotated.add(working[curIdx])
+        return rotated
+    }
+
+    private fun queryTrackSql(
+        db: SQLiteDatabase,
+        sql: String,
+        args: Array<String>?,
+        currentGuid: Long,
+        containerGuid: Long?,
+        containerType: Int,
+        isHistory: Boolean = false
+    ): List<QueueTrackItem> {
+        val result = ArrayList<QueueTrackItem>()
+        db.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                val guid = c.getLong(0)
+                val title = c.getString(1).orEmpty()
+                val artist = c.getString(2).orEmpty()
+                val album = c.getString(3).orEmpty()
+                val dir = c.getString(4)
+                val filename = c.getString(5)
+                val artFile = c.getString(6)
+                val rowLoc = if (c.columnCount > 7) c.getLong(7) else 0L
+                val filePath = if (!dir.isNullOrBlank() && !filename.isNullOrBlank()) {
+                    File(dir, filename).absolutePath
+                } else null
+                val coverPath = if (!dir.isNullOrBlank() && !artFile.isNullOrBlank()) {
+                    File(dir, artFile).absolutePath
+                } else null
+                val mediaId = when {
+                    containerGuid != null && containerGuid != 0L && containerType > 0 && guid != 0L -> {
+                        if (containerType == 10) {
+                            "PGUID:$containerGuid;PTYPE:10;EGUID:$guid;EPRGR:0!root;TOP:0,ITR:0,POS:0|TYPE:10,GUID:$containerGuid"
+                        } else {
+                            "PGUID:$containerGuid;PTYPE:$containerType;EGUID:$guid;EPRGR:0!"
+                        }
+                    }
+                    guid != 0L && rowLoc != 0L -> {
+                        "PGUID:$rowLoc;PTYPE:9;EGUID:$guid;EPRGR:0!"
+                    }
+                    else -> null
+                }
+                result.add(
+                    QueueTrackItem(
+                        guid = guid,
+                        title = title.ifBlank { filename ?: "Unknown Track" },
+                        artist = artist.ifBlank { album.ifBlank { "Unknown Artist" } },
+                        album = album,
+                        filePath = filePath,
+                        coverPath = coverPath,
+                        mediaId = mediaId,
+                        isCurrent = (guid != 0L && guid == currentGuid),
+                        isHistory = isHistory
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    fun getCachedCoverThumbnail(guid: Long): Bitmap? {
+        if (guid == 0L) return null
+        return coverCache.get(guid)
+    }
+
+    fun loadCoverThumbnail(item: QueueTrackItem, targetPx: Int): Bitmap? {
+        if (item.guid != 0L) {
+            coverCache.get(item.guid)?.let { if (!it.isRecycled) return it }
+            if (noCoverCache.get(item.guid) == true) return null
+        }
+        val side = targetPx.coerceIn(64, 240)
+        var bmp: Bitmap? = null
+
+        val fPath = item.filePath
+        if (!fPath.isNullOrBlank() && File(fPath).isFile) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(fPath)
+                val embedded = retriever.embeddedPicture
+                if (embedded != null && embedded.isNotEmpty()) {
+                    bmp = decodeSampledBytes(embedded, side)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
+        if (bmp == null) {
+            val cPath = item.coverPath
+            if (!cPath.isNullOrBlank() && File(cPath).isFile) {
+                bmp = decodeSampledFile(cPath, side)
+            }
+        }
+
+        if (item.guid != 0L) {
+            if (bmp != null) {
+                coverCache.put(item.guid, bmp)
+            } else {
+                noCoverCache.put(item.guid, true)
+            }
+        }
+        return bmp
+    }
+
+    private fun decodeSampledBytes(bytes: ByteArray, reqSide: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        opts.inSampleSize = computeInSampleSize(opts.outWidth, opts.outHeight, reqSide)
+        opts.inJustDecodeBounds = false
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    private fun decodeSampledFile(path: String, reqSide: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        opts.inSampleSize = computeInSampleSize(opts.outWidth, opts.outHeight, reqSide)
+        opts.inJustDecodeBounds = false
+        return BitmapFactory.decodeFile(path, opts)
+    }
+
+    private fun computeInSampleSize(w: Int, h: Int, req: Int): Int {
+        var sample = 1
+        while ((w / (sample * 2)) >= req && (h / (sample * 2)) >= req) {
+            sample *= 2
+        }
+        return sample
+    }
+}

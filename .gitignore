@@ -1,0 +1,41 @@
+# Gradle & build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+.cxx/
+captures/
+local.properties
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# IDE & editor files
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS & temporary/device artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+*.bak
+*.db
+*.db-wal
+*.db-shm
+*.png
+*.jpg
+*.tar
+*.zip
+*.m3u
+*.m3u8
+
+# Legacy unused native directory (active C++ source is under app/src/main/cpp)
+/native/
