@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.LruCache
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
@@ -20,6 +21,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.max
 
@@ -31,12 +33,29 @@ object LyricResolver {
         Uri.parse("content://io.github.proify.lyricon.localprovider.XposedService")
     )
 
-    private val coverCache = LruCache<Long, Bitmap>(96)
+    private class DbLookupTables(
+        val loadedAtMs: Long,
+        val artists: HashMap<Long, String>,
+        val albums: HashMap<Long, String>,
+        val dirs: HashMap<Long, String>,
+        val arts: HashMap<Long, String>
+    )
+
+    private const val LOOKUP_CACHE_TTL_MS = 5 * 60_000L
+    private const val CONTAINER_CACHE_TTL_MS = 60_000L
+    private const val MAX_TRACK_DETAIL_CACHE = 120_000
+
+    private val coverCache = LruCache<Long, Bitmap>(192)
     private val noCoverCache = LruCache<Long, Boolean>(2048)
+
+    private val dbLookupLock = Any()
+    @Volatile
+    private var cachedLookupTables: DbLookupTables? = null
+    private val trackDetailCache = ConcurrentHashMap<Long, QueueTrackItem>()
 
     private val queueCacheLock = Any()
     private var cachedContainerKey: String = ""
-    private var cachedDbStamp: Long = -1L
+    private var cachedContainerAtMs: Long = 0L
     private var cachedContainerTracks: List<QueueTrackItem> = emptyList()
 
     private val TIME_TAG_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
@@ -1235,20 +1254,16 @@ object LyricResolver {
                         null
                     ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
 
-                val pGuid = rawPos?.let { Regex("""PGUID:(-?\d+)""").find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
-                val pType = rawPos?.let { Regex("""PTYPE:(-?\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: 0
+                val pGuid = rawPos?.let { PGUID_REGEX.find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
+                val pType = rawPos?.let { PTYPE_REGEX.find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: 0
 
                 // 1. Dynamic queue if non-empty and active
-                val queued = queryTrackSql(
+                val queued = queryTrackRowsFast(
                     db,
                     """
-                    SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                    SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                     FROM plist_queue_music_v2 q
                     JOIN plist_music_details m ON q.music = m.guid
-                    LEFT JOIN plist_artist a ON m.artist = a.guid
-                    LEFT JOIN plist_album al ON m.album = al.guid
-                    LEFT JOIN plist_directory d ON m.loc = d.guid
-                    LEFT JOIN plist_art art ON art.loc = m.loc
                     ORDER BY q.sorder, q.rowid
                     """.trimIndent(),
                     null,
@@ -1274,17 +1289,12 @@ object LyricResolver {
 
                 // 4. Album (PTYPE=4) or Artist (PTYPE=2) container
                 if (pType == 4 && pGuid != 0L) {
-                    val items = queryTrackSql(
+                    val items = queryTrackRowsFast(
                         db,
                         """
-                        SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                        SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                         FROM plist_music_details m
-                        LEFT JOIN plist_artist a ON m.artist = a.guid
-                        LEFT JOIN plist_album al ON m.album = al.guid
-                        LEFT JOIN plist_directory d ON m.loc = d.guid
-                        LEFT JOIN plist_art art ON art.loc = m.loc
                         WHERE m.album = ?
-                        GROUP BY m.guid
                         ORDER BY COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
                         """.trimIndent(),
                         arrayOf(pGuid.toString()),
@@ -1295,17 +1305,12 @@ object LyricResolver {
                     if (items.isNotEmpty()) return items
                 }
                 if (pType == 2 && pGuid != 0L) {
-                    val items = queryTrackSql(
+                    val items = queryTrackRowsFast(
                         db,
                         """
-                        SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                        SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                         FROM plist_music_details m
-                        LEFT JOIN plist_artist a ON m.artist = a.guid
-                        LEFT JOIN plist_album al ON m.album = al.guid
-                        LEFT JOIN plist_directory d ON m.loc = d.guid
-                        LEFT JOIN plist_art art ON art.loc = m.loc
                         WHERE m.artist = ?
-                        GROUP BY m.guid
                         ORDER BY COALESCE(m.album, 0), COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
                         """.trimIndent(),
                         arrayOf(pGuid.toString()),
@@ -1352,29 +1357,30 @@ object LyricResolver {
 
     fun findHistoryTracks(currentGuid: Long, limit: Int = 30): List<QueueTrackItem> {
         val dbFile = resolveDbFile(null) ?: return emptyList()
+        val capped = limit.coerceIn(1, 80)
         return try {
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                queryTrackSql(
-                    db,
-                    """
-                    SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
-                    FROM plist_recently_played_v2 r
-                    JOIN plist_music_details m ON r.guid = m.guid
-                    LEFT JOIN plist_artist a ON m.artist = a.guid
-                    LEFT JOIN plist_album al ON m.album = al.guid
-                    LEFT JOIN plist_directory d ON m.loc = d.guid
-                    LEFT JOIN plist_art art ON art.loc = m.loc
-                    WHERE (COALESCE(m.title, '') != '' AND m.title != '-/-') OR COALESCE(m.filename, '') != ''
-                    GROUP BY r.guid
-                    ORDER BY MAX(r.timestamp) DESC
-                    LIMIT ?
-                    """.trimIndent(),
-                    arrayOf(limit.coerceIn(1, 80).toString()),
-                    currentGuid,
-                    null,
-                    9,
-                    isHistory = true
-                )
+                val guids = ArrayList<Long>(capped + 10)
+                db.rawQuery(
+                    "SELECT guid FROM plist_recently_played_v2 GROUP BY guid ORDER BY MAX(timestamp) DESC LIMIT ?",
+                    arrayOf((capped + 10).toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val g = c.getLong(0)
+                        if (g != 0L) guids.add(g)
+                    }
+                }
+                if (guids.isEmpty()) return emptyList()
+                val detailMap = enrichTrackDetailsFromDb(db, guids)
+                val result = ArrayList<QueueTrackItem>(capped)
+                for (g in guids) {
+                    val item = detailMap[g] ?: continue
+                    val validMeta = (item.title.isNotBlank() && item.title != "-/-") || !item.filePath.isNullOrBlank()
+                    if (!validMeta) continue
+                    result.add(item.copy(isCurrent = (g == currentGuid), isHistory = true))
+                    if (result.size >= capped) break
+                }
+                result
             }
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: findHistoryTracks error: ${t.message}")
@@ -1386,6 +1392,14 @@ object LyricResolver {
         if (guids.isEmpty()) return emptyMap()
         val cleanGuids = guids.filter { it != 0L }.distinct()
         if (cleanGuids.isEmpty()) return emptyMap()
+        val missing = cleanGuids.filter { !trackDetailCache.containsKey(it) }
+        if (missing.isEmpty()) {
+            val map = HashMap<Long, QueueTrackItem>(cleanGuids.size)
+            for (g in cleanGuids) {
+                trackDetailCache[g]?.let { map[g] = it }
+            }
+            return map
+        }
         val dbFile = resolveDbFile(null) ?: return emptyMap()
         return runCatching {
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
@@ -1400,16 +1414,12 @@ object LyricResolver {
         currentGuid: Long,
         containerType: Int = 2
     ): List<QueueTrackItem> {
-        return queryTrackSql(
+        return queryTrackRowsFast(
             db,
             """
-            SELECT pm.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+            SELECT pm.guid, m.title, m.artist, m.album, m.loc, m.filename
             FROM plist_music pm
             JOIN plist_music_details m ON pm.guid = m.guid
-            LEFT JOIN plist_artist a ON m.artist = a.guid
-            LEFT JOIN plist_album al ON m.album = al.guid
-            LEFT JOIN plist_directory d ON m.loc = d.guid
-            LEFT JOIN plist_art art ON art.loc = m.loc
             WHERE pm.plist = ?
             GROUP BY pm.guid
             ORDER BY COALESCE(pm.plorder, pm.rowid), pm.rowid
@@ -1422,17 +1432,12 @@ object LyricResolver {
     }
 
     private fun queryFolderTracks(db: SQLiteDatabase, locGuid: Long, currentGuid: Long): List<QueueTrackItem> {
-        return queryTrackSql(
+        return queryTrackRowsFast(
             db,
             """
-            SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+            SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
             FROM plist_music_details m
-            LEFT JOIN plist_artist a ON m.artist = a.guid
-            LEFT JOIN plist_album al ON m.album = al.guid
-            LEFT JOIN plist_directory d ON m.loc = d.guid
-            LEFT JOIN plist_art art ON art.loc = m.loc
             WHERE m.loc = ?
-            GROUP BY m.guid
             ORDER BY COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
             """.trimIndent(),
             arrayOf(locGuid.toString()),
@@ -1440,12 +1445,6 @@ object LyricResolver {
             locGuid,
             9
         )
-    }
-
-    private fun dbFileStamp(dbFile: File): Long {
-        val walFile = File("${dbFile.absolutePath}-wal")
-        val walStamp = if (walFile.isFile) walFile.lastModified() xor walFile.length() else 0L
-        return dbFile.lastModified() xor (dbFile.length() shl 12) xor walStamp
     }
 
     private fun queryContainerTracks(
@@ -1456,17 +1455,12 @@ object LyricResolver {
     ): List<QueueTrackItem> {
         return when (pType) {
             2 -> queryPlaylistTracks(db, pGuid, currentGuid, 2)
-            3 -> queryTrackSql(
+            3 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM plist_music_details m
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
                 WHERE m.genre = ?
-                GROUP BY m.guid
                 ORDER BY LOWER(COALESCE(NULLIF(m.title, ''), m.filename)), m.filename
                 """.trimIndent(),
                 arrayOf(pGuid.toString()),
@@ -1474,35 +1468,25 @@ object LyricResolver {
                 pGuid,
                 3
             )
-            4 -> queryTrackSql(
+            4 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM plist_music_details m
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
                 WHERE m.artist = ?
-                GROUP BY m.guid
-                ORDER BY al.name, COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
+                ORDER BY COALESCE(m.album, 0), COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
                 """.trimIndent(),
                 arrayOf(pGuid.toString()),
                 currentGuid,
                 pGuid,
                 4
-            )
-            5 -> queryTrackSql(
+            ).sortedBy { it.album.lowercase() }
+            5 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM plist_music_details m
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
                 WHERE m.album = ?
-                GROUP BY m.guid
                 ORDER BY COALESCE(m.disc_nr, 0), COALESCE(m.track_nr, 0), m.filename
                 """.trimIndent(),
                 arrayOf(pGuid.toString()),
@@ -1510,16 +1494,11 @@ object LyricResolver {
                 pGuid,
                 5
             )
-            6 -> queryTrackSql(
+            6 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM plist_music_details m
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
-                GROUP BY m.guid
                 ORDER BY LOWER(COALESCE(NULLIF(m.title, ''), m.filename)), m.filename
                 """.trimIndent(),
                 null,
@@ -1527,16 +1506,12 @@ object LyricResolver {
                 pGuid,
                 6
             )
-            7 -> queryTrackSql(
+            7 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM plist_queue_music_v2 q
                 JOIN plist_music_details m ON q.music = m.guid
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
                 WHERE q.queue = ?
                 ORDER BY q.sorder ASC, q.rowid ASC
                 """.trimIndent(),
@@ -1553,18 +1528,13 @@ object LyricResolver {
                 val srcTracks = queryPlaylistTracks(db, pGuid, currentGuid, 10)
                 if (srcTracks.isNotEmpty()) srcTracks else queryFolderTracks(db, pGuid, currentGuid)
             }
-            11 -> queryTrackSql(
+            11 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM rating_music r
                 JOIN plist_music_details m ON r.guid = m.guid
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
                 WHERE r.user = ?
-                GROUP BY m.guid
                 ORDER BY r.auto DESC, m.filename
                 """.trimIndent(),
                 arrayOf(pGuid.toString()),
@@ -1572,17 +1542,12 @@ object LyricResolver {
                 pGuid,
                 11
             )
-            19 -> queryTrackSql(
+            19 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM plist_recently_added ra
                 JOIN plist_music_details m ON ra.guid = m.guid
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
-                GROUP BY m.guid
                 ORDER BY ra.timestamp DESC
                 """.trimIndent(),
                 null,
@@ -1590,17 +1555,12 @@ object LyricResolver {
                 pGuid,
                 19
             )
-            20 -> queryTrackSql(
+            20 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM plist_recently_played_v2 rp
                 JOIN plist_music_details m ON rp.guid = m.guid
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
-                GROUP BY m.guid
                 ORDER BY rp.timestamp DESC
                 """.trimIndent(),
                 null,
@@ -1608,17 +1568,12 @@ object LyricResolver {
                 pGuid,
                 20
             )
-            27 -> queryTrackSql(
+            27 -> queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
+                SELECT m.guid, m.title, m.artist, m.album, m.loc, m.filename
                 FROM plist_most_played mp
                 JOIN plist_music_details m ON mp.guid = m.guid
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
-                GROUP BY m.guid
                 ORDER BY mp.times_play DESC
                 """.trimIndent(),
                 null,
@@ -1638,53 +1593,72 @@ object LyricResolver {
         plistPosRaw: String?,
         shuffleEnabled: Boolean,
         shuffleSeed: Long,
-        memHistory: List<QueueTrackItem>
-    ): Pair<List<QueueTrackItem>, List<QueueTrackItem>> {
-        val dbFile = resolveDbFile(context) ?: return emptyList<QueueTrackItem>() to memHistory.take(30)
-        val stamp = dbFileStamp(dbFile)
+        memHistory: List<QueueTrackItem>,
+        includeHistory: Boolean = true
+    ): Pair<List<QueueTrackItem>, List<QueueTrackItem>?> {
+        val dbFile = resolveDbFile(context)
+            ?: return emptyList<QueueTrackItem>() to if (includeHistory) memHistory.take(30) else null
+        val nowMs = SystemClock.elapsedRealtime()
+        val expectedKey = if (livePType > 0 && (livePGuid != 0L || livePType in setOf(6, 19, 20, 27))) {
+            "$livePType:$livePGuid"
+        } else {
+            ""
+        }
+        val cachedHit = synchronized(queueCacheLock) {
+            if (expectedKey.isNotEmpty() &&
+                cachedContainerKey == expectedKey &&
+                (nowMs - cachedContainerAtMs) < CONTAINER_CACHE_TTL_MS &&
+                cachedContainerTracks.isNotEmpty() &&
+                (currentGuid == 0L || cachedContainerTracks.any { it.guid == currentGuid })
+            ) {
+                cachedContainerTracks
+            } else null
+        }
 
-        val baseTracks: List<QueueTrackItem> = runCatching {
-            val expectedKey = if (livePType > 0 && livePGuid != 0L) "$livePType:$livePGuid" else ""
-            val cachedHit = synchronized(queueCacheLock) {
-                if (expectedKey.isNotEmpty() &&
-                    cachedContainerKey == expectedKey &&
-                    cachedDbStamp == stamp &&
-                    cachedContainerTracks.isNotEmpty() &&
-                    (currentGuid == 0L || cachedContainerTracks.any { it.guid == currentGuid })
-                ) {
-                    cachedContainerTracks
-                } else null
-            }
-            if (cachedHit != null) {
-                cachedHit.map { item ->
-                    val isCur = (currentGuid != 0L && item.guid == currentGuid)
-                    if (item.isCurrent == isCur) item else item.copy(isCurrent = isCur)
+        var sharedDb: SQLiteDatabase? = null
+        fun openDbOnce(): SQLiteDatabase {
+            return sharedDb ?: SQLiteDatabase.openDatabase(
+                dbFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY
+            ).also { sharedDb = it }
+        }
+
+        return try {
+            val baseTracks: List<QueueTrackItem> = runCatching {
+                if (cachedHit != null) {
+                    cachedHit.map { item ->
+                        val isCur = (currentGuid != 0L && item.guid == currentGuid)
+                        if (item.isCurrent == isCur) item else item.copy(isCurrent = isCur)
+                    }
+                } else {
+                    loadBaseQueueWithDb(openDbOnce(), nowMs, currentGuid, livePType, livePGuid, plistPosRaw)
                 }
+            }.onFailure {
+                XposedBridge.log("$TAG: resolveQueueAndHistory queue err: ${it.message}")
+            }.getOrDefault(emptyList())
+
+            val orderedQueue = orderQueueItems(baseTracks, currentGuid, shuffleEnabled, shuffleSeed)
+
+            val historyItems: List<QueueTrackItem>? = if (!includeHistory) {
+                null
             } else {
-                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                    loadBaseQueueWithDb(db, stamp, currentGuid, livePType, livePGuid, plistPosRaw)
-                }
+                runCatching {
+                    buildMergedHistoryWithDb(openDbOnce(), currentGuid, memHistory)
+                }.onFailure {
+                    XposedBridge.log("$TAG: resolveQueueAndHistory history err: ${it.message}")
+                }.getOrDefault(memHistory.take(30))
             }
-        }.onFailure {
-            XposedBridge.log("$TAG: resolveQueueAndHistory queue err: ${it.message}")
-        }.getOrDefault(emptyList())
 
-        val orderedQueue = orderQueueItems(baseTracks, currentGuid, shuffleEnabled, shuffleSeed)
-
-        val historyItems = runCatching {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                buildMergedHistoryWithDb(db, currentGuid, memHistory)
-            }
-        }.onFailure {
-            XposedBridge.log("$TAG: resolveQueueAndHistory history err: ${it.message}")
-        }.getOrDefault(memHistory.take(30))
-
-        return orderedQueue to historyItems
+            orderedQueue to historyItems
+        } finally {
+            runCatching { sharedDb?.close() }
+        }
     }
 
     private fun loadBaseQueueWithDb(
         db: SQLiteDatabase,
-        stamp: Long,
+        nowMs: Long,
         currentGuid: Long,
         livePType: Int,
         livePGuid: Long,
@@ -1697,7 +1671,7 @@ object LyricResolver {
             if (currentGuid != 0L && list.none { it.guid == currentGuid }) return null
             synchronized(queueCacheLock) {
                 cachedContainerKey = "$pType:$pGuid"
-                cachedDbStamp = stamp
+                cachedContainerAtMs = nowMs
                 cachedContainerTracks = list
             }
             return list
@@ -1759,14 +1733,29 @@ object LyricResolver {
         pGuid: Long
     ): List<QueueTrackItem> {
         if (guids.isEmpty()) return emptyList()
-        val dbFile = resolveDbFile(context)
-        val detailsMap = if (dbFile != null) {
-            runCatching {
-                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                    enrichTrackDetailsFromDb(db, guids)
-                }
-            }.getOrDefault(emptyMap())
-        } else emptyMap()
+        val detailsMap = HashMap<Long, QueueTrackItem>(guids.size)
+        val missing = ArrayList<Long>()
+        val missingSeen = HashSet<Long>()
+        for (g in guids) {
+            if (g == 0L) continue
+            val cached = trackDetailCache[g]
+            if (cached != null) {
+                detailsMap[g] = cached
+            } else if (missingSeen.add(g)) {
+                missing.add(g)
+            }
+        }
+        if (missing.isNotEmpty()) {
+            val dbFile = resolveDbFile(context)
+            if (dbFile != null) {
+                val loaded = runCatching {
+                    SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                        enrichTrackDetailsFromDb(db, missing)
+                    }
+                }.getOrDefault(emptyMap())
+                detailsMap.putAll(loaded)
+            }
+        }
 
         return guids.map { g ->
             val d = detailsMap[g]
@@ -1962,6 +1951,9 @@ object LyricResolver {
                         stmt.close()
                     }
                     db.setTransactionSuccessful()
+                    synchronized(queueCacheLock) {
+                        cachedContainerKey = ""
+                    }
                 } finally {
                     db.endTransaction()
                 }
@@ -1976,33 +1968,28 @@ object LyricResolver {
         currentGuid: Long,
         memHistory: List<QueueTrackItem>
     ): List<QueueTrackItem> {
-        val dbHistory = queryTrackSql(
-            db,
-            """
-            SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
-            FROM plist_recently_played_v2 rp
-            JOIN plist_music_details m ON rp.guid = m.guid
-            LEFT JOIN plist_artist a ON m.artist = a.guid
-            LEFT JOIN plist_album al ON m.album = al.guid
-            LEFT JOIN plist_directory d ON m.loc = d.guid
-            LEFT JOIN plist_art art ON art.loc = m.loc
-            GROUP BY m.guid
-            ORDER BY rp.timestamp DESC
-            LIMIT 30
-            """.trimIndent(),
-            null,
-            currentGuid,
-            null,
-            0,
-            isHistory = true
-        )
-        val memGuids = memHistory.mapNotNull { it.guid.takeIf { g -> g != 0L } }
-        val memDetailMap = if (memGuids.isNotEmpty()) enrichTrackDetailsFromDb(db, memGuids) else emptyMap()
-        val merged = ArrayList<QueueTrackItem>(memHistory.size + dbHistory.size)
+        val dbHistoryGuids = ArrayList<Long>(40)
+        db.rawQuery(
+            "SELECT guid FROM plist_recently_played_v2 GROUP BY guid ORDER BY MAX(timestamp) DESC LIMIT 40",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val g = c.getLong(0)
+                if (g != 0L) dbHistoryGuids.add(g)
+            }
+        }
+        val allGuids = ArrayList<Long>(memHistory.size + dbHistoryGuids.size)
+        for (m in memHistory) {
+            if (m.guid != 0L) allGuids.add(m.guid)
+        }
+        allGuids.addAll(dbHistoryGuids)
+        val detailMap = if (allGuids.isNotEmpty()) enrichTrackDetailsFromDb(db, allGuids) else emptyMap()
+
+        val merged = ArrayList<QueueTrackItem>(memHistory.size + dbHistoryGuids.size)
         val seen = HashSet<Long>()
         for (m in memHistory) {
             if (m.guid != 0L && !seen.add(m.guid)) continue
-            val d = memDetailMap[m.guid]
+            val d = detailMap[m.guid]
             merged.add(
                 if (d != null) {
                     d.copy(isCurrent = (m.guid != 0L && m.guid == currentGuid), isHistory = true)
@@ -2011,31 +1998,130 @@ object LyricResolver {
                 }
             )
         }
-        for (d in dbHistory) {
-            if (d.guid != 0L && !seen.add(d.guid)) continue
-            merged.add(d)
+        for (g in dbHistoryGuids) {
+            if (!seen.add(g)) continue
+            val d = detailMap[g] ?: continue
+            val validMeta = (d.title.isNotBlank() && d.title != "-/-") || !d.filePath.isNullOrBlank()
+            if (!validMeta) continue
+            merged.add(d.copy(isCurrent = (g == currentGuid), isHistory = true))
         }
         return merged.take(30)
+    }
+
+    private fun getOrLoadLookupTables(db: SQLiteDatabase, forceRefresh: Boolean = false): DbLookupTables {
+        val now = SystemClock.elapsedRealtime()
+        val existing = cachedLookupTables
+        if (!forceRefresh && existing != null && (now - existing.loadedAtMs) < LOOKUP_CACHE_TTL_MS) {
+            return existing
+        }
+        synchronized(dbLookupLock) {
+            val recheck = cachedLookupTables
+            val recheckNow = SystemClock.elapsedRealtime()
+            if (!forceRefresh && recheck != null && (recheckNow - recheck.loadedAtMs) < LOOKUP_CACHE_TTL_MS) {
+                return recheck
+            }
+            val artists = HashMap<Long, String>(9216)
+            db.rawQuery("SELECT guid, name FROM plist_artist", null).use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(1)
+                    if (!name.isNullOrBlank()) artists[c.getLong(0)] = name
+                }
+            }
+            val albums = HashMap<Long, String>(20480)
+            db.rawQuery("SELECT guid, name FROM plist_album", null).use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(1)
+                    if (!name.isNullOrBlank()) albums[c.getLong(0)] = name
+                }
+            }
+            val dirs = HashMap<Long, String>(16384)
+            db.rawQuery("SELECT guid, path FROM plist_directory", null).use { c ->
+                while (c.moveToNext()) {
+                    val path = c.getString(1)
+                    if (!path.isNullOrBlank()) dirs[c.getLong(0)] = path
+                }
+            }
+            val arts = HashMap<Long, String>(16384)
+            db.rawQuery("SELECT loc, path FROM plist_art", null).use { c ->
+                while (c.moveToNext()) {
+                    val path = c.getString(1)
+                    if (!path.isNullOrBlank()) {
+                        arts.putIfAbsent(c.getLong(0), path)
+                    }
+                }
+            }
+            return DbLookupTables(recheckNow, artists, albums, dirs, arts).also {
+                cachedLookupTables = it
+            }
+        }
+    }
+
+    private fun cacheTrackDetail(item: QueueTrackItem) {
+        if (item.guid == 0L) return
+        if (trackDetailCache.size > MAX_TRACK_DETAIL_CACHE) {
+            trackDetailCache.clear()
+        }
+        trackDetailCache[item.guid] = if (!item.isCurrent && !item.isHistory) {
+            item
+        } else {
+            item.copy(isCurrent = false, isHistory = false)
+        }
     }
 
     private fun enrichTrackDetailsFromDb(db: SQLiteDatabase, guids: List<Long>): Map<Long, QueueTrackItem> {
         val clean = guids.filter { it != 0L }.distinct()
         if (clean.isEmpty()) return emptyMap()
         val map = HashMap<Long, QueueTrackItem>(clean.size)
-        for (chunk in clean.chunked(450)) {
+        val missing = ArrayList<Long>()
+        for (g in clean) {
+            val cached = trackDetailCache[g]
+            if (cached != null) {
+                map[g] = cached
+            } else {
+                missing.add(g)
+            }
+        }
+        if (missing.isEmpty()) return map
+
+        if (missing.size > 20_000) {
+            val lookup = getOrLoadLookupTables(db)
+            val missingSet = missing.toHashSet()
+            db.rawQuery(
+                "SELECT guid, title, artist, album, loc, filename FROM plist_music_details",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val guid = c.getLong(0)
+                    if (!missingSet.contains(guid)) continue
+                    val item = buildTrackItemFromRow(
+                        lookup = lookup,
+                        guid = guid,
+                        rawTitle = c.getString(1),
+                        artistId = c.getLong(2),
+                        albumId = c.getLong(3),
+                        locId = c.getLong(4),
+                        filename = c.getString(5),
+                        currentGuid = 0L,
+                        containerGuid = null,
+                        containerType = 0,
+                        isHistory = false
+                    )
+                    cacheTrackDetail(item)
+                    map[guid] = item
+                }
+            }
+            return map
+        }
+
+        for (chunk in missing.chunked(900)) {
             val placeholders = chunk.joinToString(",") { "?" }
             val args = Array(chunk.size) { i -> chunk[i].toString() }
-            val list = queryTrackSql(
+            val list = queryTrackRowsFast(
                 db,
                 """
-                SELECT m.guid, m.title, a.name, al.name, d.path, m.filename, art.path, m.loc
-                FROM plist_music_details m
-                LEFT JOIN plist_artist a ON m.artist = a.guid
-                LEFT JOIN plist_album al ON m.album = al.guid
-                LEFT JOIN plist_directory d ON m.loc = d.guid
-                LEFT JOIN plist_art art ON art.loc = m.loc
-                WHERE m.guid IN ($placeholders)
-                GROUP BY m.guid
+                SELECT guid, title, artist, album, loc, filename
+                FROM plist_music_details
+                WHERE guid IN ($placeholders)
                 """.trimIndent(),
                 args,
                 0L,
@@ -2100,7 +2186,45 @@ object LyricResolver {
         }
     }
 
-    private fun queryTrackSql(
+    private fun buildTrackItemFromRow(
+        lookup: DbLookupTables,
+        guid: Long,
+        rawTitle: String?,
+        artistId: Long,
+        albumId: Long,
+        locId: Long,
+        filename: String?,
+        currentGuid: Long,
+        containerGuid: Long?,
+        containerType: Int,
+        isHistory: Boolean
+    ): QueueTrackItem {
+        val title = rawTitle.orEmpty()
+        val artist = lookup.artists[artistId].orEmpty()
+        val album = lookup.albums[albumId].orEmpty()
+        val dir = lookup.dirs[locId]
+        val artFile = lookup.arts[locId]
+        val filePath = if (!dir.isNullOrBlank() && !filename.isNullOrBlank()) {
+            File(dir, filename).absolutePath
+        } else null
+        val coverPath = if (!dir.isNullOrBlank() && !artFile.isNullOrBlank()) {
+            File(dir, artFile).absolutePath
+        } else null
+        val mediaId = buildTrackMediaId(containerGuid, containerType, guid, locId)
+        return QueueTrackItem(
+            guid = guid,
+            title = title.ifBlank { filename ?: "Unknown Track" },
+            artist = artist.ifBlank { album.ifBlank { "Unknown Artist" } },
+            album = album,
+            filePath = filePath,
+            coverPath = coverPath,
+            mediaId = mediaId,
+            isCurrent = (guid != 0L && guid == currentGuid),
+            isHistory = isHistory
+        )
+    }
+
+    private fun queryTrackRowsFast(
         db: SQLiteDatabase,
         sql: String,
         args: Array<String>?,
@@ -2109,37 +2233,25 @@ object LyricResolver {
         containerType: Int,
         isHistory: Boolean = false
     ): List<QueueTrackItem> {
+        val lookup = getOrLoadLookupTables(db)
         val result = ArrayList<QueueTrackItem>()
         db.rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
-                val guid = c.getLong(0)
-                val title = c.getString(1).orEmpty()
-                val artist = c.getString(2).orEmpty()
-                val album = c.getString(3).orEmpty()
-                val dir = c.getString(4)
-                val filename = c.getString(5)
-                val artFile = c.getString(6)
-                val rowLoc = if (c.columnCount > 7) c.getLong(7) else 0L
-                val filePath = if (!dir.isNullOrBlank() && !filename.isNullOrBlank()) {
-                    File(dir, filename).absolutePath
-                } else null
-                val coverPath = if (!dir.isNullOrBlank() && !artFile.isNullOrBlank()) {
-                    File(dir, artFile).absolutePath
-                } else null
-                val mediaId = buildTrackMediaId(containerGuid, containerType, guid, rowLoc)
-                result.add(
-                    QueueTrackItem(
-                        guid = guid,
-                        title = title.ifBlank { filename ?: "Unknown Track" },
-                        artist = artist.ifBlank { album.ifBlank { "Unknown Artist" } },
-                        album = album,
-                        filePath = filePath,
-                        coverPath = coverPath,
-                        mediaId = mediaId,
-                        isCurrent = (guid != 0L && guid == currentGuid),
-                        isHistory = isHistory
-                    )
+                val item = buildTrackItemFromRow(
+                    lookup = lookup,
+                    guid = c.getLong(0),
+                    rawTitle = c.getString(1),
+                    artistId = c.getLong(2),
+                    albumId = c.getLong(3),
+                    locId = c.getLong(4),
+                    filename = c.getString(5),
+                    currentGuid = currentGuid,
+                    containerGuid = containerGuid,
+                    containerType = containerType,
+                    isHistory = isHistory
                 )
+                cacheTrackDetail(item)
+                result.add(item)
             }
         }
         return result

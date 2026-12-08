@@ -12,6 +12,7 @@ import java.lang.ref.WeakReference
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 object PlaybackStateStore {
     private const val TAG = "NeutronLyricHook"
@@ -83,6 +84,20 @@ object PlaybackStateStore {
 
     @Volatile
     private var lastKnownShuffleEnabled: Boolean = false
+
+    private val shuffleTransitionGen = AtomicLong(0L)
+    private val POLL_DELAYS_MS = longArrayOf(0L, 15L, 25L, 40L, 60L, 80L, 120L, 160L, 220L)
+
+    @Volatile
+    private var shuffleTransitionTarget: Boolean? = null
+
+    @Volatile
+    private var prefetchedLiveQueue: LiveActiveQueue? = null
+
+    @Volatile
+    private var prefetchedLiveQueueAtMs: Long = 0L
+
+    fun isShuffleTransitionInProgress(): Boolean = shuffleTransitionTarget != null
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -518,24 +533,102 @@ object PlaybackStateStore {
         return shuffleOn to repeatMode
     }
 
-    private fun onShuffleTransition(prev: Boolean, next: Boolean) {
-        if (prev == next) return
+    private fun prepareShuffleTransitionState(next: Boolean): Long {
         lastKnownShuffleEnabled = next
-        if (!prev && next) {
+        prefetchedLiveQueue = null
+        if (next) {
             shuffleSessionSeed = SystemClock.elapsedRealtimeNanos()
             synchronized(shuffleLock) {
                 pendingFreshShuffle = true
                 lockedShuffleGuids.clear()
             }
-            mainHandler.postDelayed({ scheduleShuffleSync(forceFresh = true, retriesLeft = 3) }, 120L)
         } else {
             synchronized(shuffleLock) {
                 pendingFreshShuffle = false
                 lockedShuffleGuids.clear()
                 lockedShuffleContainerKey = ""
             }
-            mainHandler.postDelayed({ scheduleUnshuffleSync(retriesLeft = 5) }, 120L)
         }
+        val gen = shuffleTransitionGen.incrementAndGet()
+        shuffleTransitionTarget = next
+        return gen
+    }
+
+    private fun onShuffleTransition(prev: Boolean, next: Boolean) {
+        if (prev == next) return
+        val gen = prepareShuffleTransitionState(next)
+        startShuffleTransitionPoll(
+            targetShuffled = next,
+            forceFresh = next,
+            gen = gen,
+            startMs = SystemClock.elapsedRealtime(),
+            attempt = 0
+        )
+    }
+
+    private fun startShuffleTransitionPoll(
+        targetShuffled: Boolean,
+        forceFresh: Boolean,
+        gen: Long,
+        startMs: Long,
+        attempt: Int
+    ) {
+        val delayMs = POLL_DELAYS_MS.getOrElse(attempt) { 220L }
+        val task = Runnable {
+            queueExecutor.execute {
+                if (gen != shuffleTransitionGen.get()) return@execute
+                if (!HookEntry.isNativeHookReady()) {
+                    if (gen == shuffleTransitionGen.get()) {
+                        shuffleTransitionTarget = null
+                        notifyQueueInvalidated()
+                    }
+                    return@execute
+                }
+                val container = HookEntry.getLiveActiveContainer()
+                if (container == null || container.third != targetShuffled) {
+                    if (attempt + 1 < POLL_DELAYS_MS.size && snapshot.shuffleEnabled == targetShuffled) {
+                        val nextDelay = POLL_DELAYS_MS[attempt + 1]
+                        mainHandler.postDelayed({
+                            startShuffleTransitionPoll(targetShuffled, forceFresh, gen, startMs, attempt + 1)
+                        }, nextDelay)
+                    } else if (gen == shuffleTransitionGen.get()) {
+                        shuffleTransitionTarget = null
+                        notifyQueueInvalidated()
+                    }
+                    return@execute
+                }
+
+                if (targetShuffled) {
+                    val curGuid = snapshot.guid.takeIf { it != 0L } ?: 0L
+                    synchronized(shuffleLock) {
+                        HookEntry.applyDeterministicShuffleOrder(null, curGuid, forceFresh)
+                        val updated = HookEntry.getLiveActiveQueue()
+                        if (updated != null && updated.guids.isNotEmpty()) {
+                            lockedShuffleContainerKey = "${updated.pType}:${updated.pGuid}"
+                            lockedShuffleGuids = updated.guids.toMutableList()
+                            pendingFreshShuffle = false
+                            prefetchedLiveQueue = updated
+                            prefetchedLiveQueueAtMs = SystemClock.elapsedRealtime()
+                        }
+                    }
+                } else {
+                    val updated = HookEntry.getLiveActiveQueue()
+                    if (updated != null && !updated.isShuffled && updated.guids.isNotEmpty()) {
+                        prefetchedLiveQueue = updated
+                        prefetchedLiveQueueAtMs = SystemClock.elapsedRealtime()
+                    }
+                }
+
+                if (gen == shuffleTransitionGen.get()) {
+                    shuffleTransitionTarget = null
+                }
+                XposedBridge.log(
+                    "$TAG: shuffleTransition(target=$targetShuffled) ready in ${SystemClock.elapsedRealtime() - startMs}ms (attempt=$attempt, tracks=${prefetchedLiveQueue?.guids?.size ?: 0})"
+                )
+                notifyQueueInvalidated()
+            }
+        }
+        if (delayMs <= 0L) task.run() else mainHandler.postDelayed(task, delayMs)
     }
 
     private fun scheduleShuffleSync(forceFresh: Boolean, retriesLeft: Int) {
@@ -549,20 +642,6 @@ object PlaybackStateStore {
             }
             val curGuid = snapshot.guid.takeIf { it != 0L } ?: live.currentGuid
             syncNativeShuffleInternal(live, curGuid, forceFresh)
-            notifyQueueInvalidated()
-        }
-    }
-
-    private fun scheduleUnshuffleSync(retriesLeft: Int) {
-        queueExecutor.execute {
-            if (snapshot.shuffleEnabled) return@execute
-            val live = HookEntry.getLiveActiveQueue()
-            if (live == null || live.isShuffled) {
-                if (!snapshot.shuffleEnabled && retriesLeft > 0) {
-                    mainHandler.postDelayed({ scheduleUnshuffleSync(retriesLeft - 1) }, 120L)
-                }
-                return@execute
-            }
             notifyQueueInvalidated()
         }
     }
@@ -620,10 +699,15 @@ object PlaybackStateStore {
         val cl = service.javaClass.classLoader
         val prev = snapshot.shuffleEnabled
         val next = !prev
-        ignoreModeRefreshUntilMs = SystemClock.elapsedRealtime() + 400L
-        onShuffleTransition(prev, next)
+        ignoreModeRefreshUntilMs = SystemClock.elapsedRealtime() + 450L
+        val gen = prepareShuffleTransitionState(next)
         val block = Runnable {
             try {
+                val updated = snapshot.copy(shuffleEnabled = next)
+                snapshot = updated
+                notifyListeners(updated)
+
+                val t0 = SystemClock.elapsedRealtime()
                 // T4(boolean) already sets NeutronMPService.G and calls z4("Shuffle", "1"/"0", true) -> APPSettingSet.
                 // Avoid duplicate APPSettingSet calls that trigger C++ shuffle rebuild twice on large lists.
                 val calledT4 = runCatching {
@@ -632,10 +716,15 @@ object PlaybackStateStore {
                 if (!calledT4) {
                     appSettingSet("Shuffle", if (next) "1" else "0", true, cl)
                 }
-                val updated = snapshot.copy(shuffleEnabled = next)
-                snapshot = updated
-                notifyListeners(updated)
-                mainHandler.postDelayed({ refreshModes(service, force = true) }, 450L)
+                XposedBridge.log("$TAG: toggleShuffle(next=$next) T4 took ${SystemClock.elapsedRealtime() - t0}ms")
+                startShuffleTransitionPoll(
+                    targetShuffled = next,
+                    forceFresh = next,
+                    gen = gen,
+                    startMs = t0,
+                    attempt = 0
+                )
+                mainHandler.postDelayed({ refreshModes(service, force = true) }, 500L)
             } catch (t: Throwable) {
                 XposedBridge.log("$TAG: toggleShuffle failed: ${t.message}")
             }
@@ -692,28 +781,42 @@ object PlaybackStateStore {
         }
     }
 
-    fun loadQueueAndHistoryAsync(onLoaded: (queue: List<QueueTrackItem>, history: List<QueueTrackItem>) -> Unit) {
+    fun loadQueueAndHistoryAsync(
+        includeHistory: Boolean = true,
+        onLoaded: (queue: List<QueueTrackItem>, history: List<QueueTrackItem>?) -> Unit
+    ) {
         val service = serviceRef?.get()
         val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
         val snap = snapshot
         val currentGuid = snap.guid
         val shuffleEnabled = snap.shuffleEnabled
         val seed = shuffleSessionSeed
-        val nativeActive = HookEntry.getLiveActiveContainer()
-        val livePType = nativeActive?.second?.takeIf { it > 0 } ?: activeContainerType
-        val livePGuid = nativeActive?.first?.takeIf { nativeActive.second > 0 } ?: activeContainerGuid
-        if (livePType > 0 && (livePGuid != 0L || livePType in setOf(6, 19, 20, 27))) {
-            activeContainerType = livePType
-            activeContainerGuid = livePGuid
-        }
-        val memHistory = synchronized(historyLock) { sessionHistory.toList() }
+        val memHistory = if (includeHistory) synchronized(historyLock) { sessionHistory.toList() } else emptyList()
         queueExecutor.execute {
-            val liveRaw = HookEntry.getLiveActiveQueue()
+            val tLoad = SystemClock.elapsedRealtime()
+            val nativeActive = HookEntry.getLiveActiveContainer()
+            val livePType = nativeActive?.second?.takeIf { it > 0 } ?: activeContainerType
+            val livePGuid = nativeActive?.first?.takeIf { nativeActive.second > 0 } ?: activeContainerGuid
+            if (livePType > 0 && (livePGuid != 0L || livePType in setOf(6, 19, 20, 27))) {
+                activeContainerType = livePType
+                activeContainerGuid = livePGuid
+            }
+
+            val nowMs = SystemClock.elapsedRealtime()
+            val prefetched = prefetchedLiveQueue?.takeIf {
+                (nowMs - prefetchedLiveQueueAtMs) < 1500L && it.isShuffled == shuffleEnabled
+            }
+            val fromPrefetch = prefetched != null
+            if (fromPrefetch) {
+                prefetchedLiveQueue = null
+            }
+
+            val liveRaw = prefetched ?: HookEntry.getLiveActiveQueue()
             val nativeItems: List<QueueTrackItem> = if (liveRaw != null &&
                 liveRaw.guids.isNotEmpty() &&
                 liveRaw.isShuffled == shuffleEnabled
             ) {
-                val synced = if (shuffleEnabled && liveRaw.isShuffled) {
+                val synced = if (shuffleEnabled && liveRaw.isShuffled && !(fromPrefetch && !pendingFreshShuffle)) {
                     syncNativeShuffleInternal(liveRaw, currentGuid, forceFreshHint = false)
                 } else {
                     liveRaw
@@ -744,8 +847,9 @@ object PlaybackStateStore {
             } else {
                 emptyList()
             }
+            var fallbackHistory: List<QueueTrackItem>? = null
             val queueItems: List<QueueTrackItem> = nativeItems.ifEmpty {
-                LyricResolver.resolveQueueAndHistory(
+                val resolved = LyricResolver.resolveQueueAndHistory(
                     context = ctx,
                     currentGuid = currentGuid,
                     livePType = livePType,
@@ -753,20 +857,30 @@ object PlaybackStateStore {
                     plistPosRaw = null,
                     shuffleEnabled = shuffleEnabled,
                     shuffleSeed = seed,
-                    memHistory = memHistory
-                ).first.also { items ->
+                    memHistory = memHistory,
+                    includeHistory = includeHistory
+                )
+                fallbackHistory = resolved.second
+                resolved.first.also { items ->
                     if (activeContainerType == 0) {
                         updateActiveContainerFromMediaId(items.firstOrNull()?.mediaId)
                     }
                 }
             }
-            val historyItems = LyricResolver.queryHistoryMerged(ctx, currentGuid, memHistory)
+            val historyItems = if (includeHistory) {
+                fallbackHistory ?: LyricResolver.queryHistoryMerged(ctx, currentGuid, memHistory)
+            } else {
+                null
+            }
+            XposedBridge.log(
+                "$TAG: loadQueueAndHistoryAsync(shuf=$shuffleEnabled, hist=$includeHistory) count=${queueItems.size} took ${SystemClock.elapsedRealtime() - tLoad}ms"
+            )
             onLoaded(queueItems, historyItems)
         }
     }
 
     fun loadQueueAsync(onLoaded: (List<QueueTrackItem>) -> Unit) {
-        loadQueueAndHistoryAsync { queue, _ -> onLoaded(queue) }
+        loadQueueAndHistoryAsync(includeHistory = false) { queue, _ -> onLoaded(queue) }
     }
 
     fun browseLibraryAsync(

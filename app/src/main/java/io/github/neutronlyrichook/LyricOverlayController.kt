@@ -149,7 +149,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
     }
 
-    // Portrait bottom chrome visibility (hidden on physical swipe DOWN >= 48dp, revealed on physical swipe UP >= 10dp)
+    // Portrait bottom chrome visibility (hidden on physical swipe UP >= 48dp, revealed on physical swipe DOWN >= 10dp)
     private var portraitChromeVisible = true
     private var portraitChromeGeneration = 0
     private val chromeAutoHideRunnable = Runnable {
@@ -160,8 +160,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private inner class PortraitChromeSwipeTracker(private val isQueue: Boolean) {
         private val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
-        private val hideDownThresholdPx = dpF(48f)
-        private val showUpThresholdPx = dpF(10f)
+        private val hideUpThresholdPx = dpF(48f)
+        private val showDownThresholdPx = dpF(10f)
 
         private var activePointerId = MotionEvent.INVALID_POINTER_ID
         private var downX = 0f
@@ -222,23 +222,23 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                     }
                     if (horizontalDominant) return
 
-                    if (dy > 0f) {
-                        // Finger sliding physically DOWN: hide bottom controls after threshold
-                        downAccumPx += dy
-                        upAccumPx = 0f
-                        if (downAccumPx >= hideDownThresholdPx) {
-                            downAccumPx = 0f
+                    if (dy < 0f) {
+                        // Finger sliding physically UP: hide bottom controls after threshold
+                        upAccumPx += -dy
+                        downAccumPx = 0f
+                        if (upAccumPx >= hideUpThresholdPx) {
+                            upAccumPx = 0f
                             if (portraitChromeVisible) {
                                 handler.removeCallbacks(chromeAutoHideRunnable)
                                 setPortraitChromeVisible(false, animate = true)
                             }
                         }
-                    } else if (dy < 0f) {
-                        // Finger sliding physically UP: show bottom controls immediately
-                        upAccumPx += -dy
-                        downAccumPx = 0f
-                        if (upAccumPx >= showUpThresholdPx) {
-                            upAccumPx = 0f
+                    } else if (dy > 0f) {
+                        // Finger sliding physically DOWN: show bottom controls immediately
+                        downAccumPx += dy
+                        upAccumPx = 0f
+                        if (downAccumPx >= showDownThresholdPx) {
+                            downAccumPx = 0f
                             if (!portraitChromeVisible) {
                                 revealPortraitChrome()
                             } else if (!showQueuePage) {
@@ -1802,7 +1802,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     override fun onQueueInvalidated() {
         handler.post {
             if (showQueuePage && activeQueueTab == QueueTab.UP_NEXT) {
-                refreshQueueTracks()
+                refreshQueueTracks(reloadHistory = false)
             }
         }
     }
@@ -2222,13 +2222,15 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         )
     }
 
-    private fun refreshQueueTracks() {
+    private fun refreshQueueTracks(reloadHistory: Boolean = true) {
         val gen = ++queueLoadGen
-        PlaybackStateStore.loadQueueAndHistoryAsync { loadedQueue, loadedHistory ->
+        PlaybackStateStore.loadQueueAndHistoryAsync(includeHistory = reloadHistory) { loadedQueue, loadedHistory ->
             handler.post {
                 if (gen != queueLoadGen) return@post
                 rawQueueItems = loadedQueue
-                rawHistoryItems = loadedHistory
+                if (loadedHistory != null) {
+                    rawHistoryItems = loadedHistory
+                }
                 when (activeQueueTab) {
                     QueueTab.UP_NEXT, QueueTab.HISTORY -> updateDisplayedQueueList()
                     else -> renderCurrentBrowseLevel(restoreScroll = true)
@@ -2241,19 +2243,21 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         when (activeQueueTab) {
             QueueTab.HISTORY -> {
                 queueListView.dragEnabled = false
-                queueAdapter.setShowDragHandle(false)
                 val hist = rawHistoryItems
-                queueAdapter.submit(hist.map { QueueDisplayRow.TrackRow(it) })
+                queueAdapter.submit(hist.map { QueueDisplayRow.TrackRow(it) }, showDrag = false)
                 queueEmptyView.text = "暂无播放历史"
                 queueEmptyView.visibility = if (hist.isEmpty()) View.VISIBLE else View.GONE
                 queueListView.visibility = if (hist.isEmpty()) View.INVISIBLE else View.VISIBLE
             }
             QueueTab.UP_NEXT -> {
                 val ordered = rawQueueItems
-                val canDrag = ordered.count { !it.isCurrent } >= 2
+                var nonCur = 0
+                for (item in ordered) {
+                    if (!item.isCurrent && ++nonCur >= 2) break
+                }
+                val canDrag = nonCur >= 2
                 queueListView.dragEnabled = canDrag
-                queueAdapter.setShowDragHandle(canDrag)
-                queueAdapter.submit(ordered.map { QueueDisplayRow.TrackRow(it) })
+                queueAdapter.submit(ordered.map { QueueDisplayRow.TrackRow(it) }, showDrag = canDrag)
                 queueEmptyView.text = "待播清单为空"
                 queueEmptyView.visibility = if (ordered.isEmpty()) View.VISIBLE else View.GONE
                 queueListView.visibility = if (ordered.isEmpty()) View.INVISIBLE else View.VISIBLE
@@ -2385,7 +2389,11 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         updateQueueModeButtons()
 
         if ((trackChanged || shuffleChanged) && showQueuePage) {
-            refreshQueueTracks()
+            if (trackChanged) {
+                refreshQueueTracks(reloadHistory = true)
+            } else if (!PlaybackStateStore.isShuffleTransitionInProgress()) {
+                refreshQueueTracks(reloadHistory = false)
+            }
         }
 
         if (snapshot.albumArt !== lastArtRef || forceScroll) {
@@ -3060,8 +3068,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         private var contentColor: Int = Color.WHITE
         private var showDragHandle: Boolean = true
 
-        fun submit(newItems: List<QueueDisplayRow>) {
+        fun submit(newItems: List<QueueDisplayRow>, showDrag: Boolean = showDragHandle) {
             items = newItems.toMutableList()
+            showDragHandle = showDrag
             notifyDataSetChanged()
         }
 

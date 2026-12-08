@@ -54,6 +54,8 @@ class HookEntry : IXposedHookLoadPackage {
             placeAfter: Boolean
         ): Boolean
 
+        fun isNativeHookReady(): Boolean = nativeHooked
+
         fun getLiveActiveContainer(): Triple<Long, Int, Boolean>? {
             if (!nativeHooked) return null
             return runCatching {
