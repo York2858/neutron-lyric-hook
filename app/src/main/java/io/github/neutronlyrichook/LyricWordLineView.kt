@@ -455,6 +455,19 @@ class LyricWordLineView(context: Context) : View(context) {
             var rowWidth = cursorX
             if (currentUnits.last().text.isBlank()) {
                 rowWidth = currentUnits.last().x0
+            } else {
+                val last = currentUnits.last()
+                var trailingWs = 0f
+                for (c in last.charTexts.indices.reversed()) {
+                    if (last.charTexts[c][0].isWhitespace()) {
+                        trailingWs += last.charWidths[c]
+                    } else {
+                        break
+                    }
+                }
+                if (trailingWs > 0f) {
+                    rowWidth = (rowWidth - trailingWs).coerceAtLeast(last.x0)
+                }
             }
             val startOffset = computeRowStartOffset(availWidth, rowWidth)
             rows.add(
@@ -592,9 +605,10 @@ class LyricWordLineView(context: Context) : View(context) {
                 }
 
                 val letterCount = u.text.length
-                val flamingoEligible = sustainMotion && u.sustainEndMs != null &&
+                val sustainEnd = u.sustainEndMs
+                val flamingoEligible = sustainMotion && sustainEnd != null &&
                     u.sustainDurationMs >= 1000L && letterCount in 2..10
-                val flamingoActive = flamingoEligible && clock > u.beginMs && clock < u.sustainEndMs!!
+                val flamingoActive = flamingoEligible && clock > u.beginMs && clock < sustainEnd
 
                 val sustainEnvelope = if (u.sustainEndMs != null) {
                     if (sustainMotion) {

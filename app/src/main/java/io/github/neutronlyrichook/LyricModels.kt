@@ -18,18 +18,35 @@ data class LyricLine(
     val backgroundText: String? = null,
     val backgroundWords: List<LyricWordSpan> = emptyList(),
     val backgroundTranslation: String? = null,
+    val backgroundStartMs: Long = -1L,
+    val backgroundEndMs: Long = -1L,
+    val isTtml: Boolean = false,
+    val hasExplicitWordTiming: Boolean = words.size > 1,
     val agent: String? = null
-)
+) {
+    val isDuetLine: Boolean
+        get() = agent.equals("v1", ignoreCase = true) || agent.equals("v2", ignoreCase = true)
+}
 
 data class ParsedLyrics(
     val lines: List<LyricLine>,
     val synced: Boolean,
     val source: String,
     val qualityLabel: String = "",
-    val isLossless: Boolean = false
+    val isLossless: Boolean = false,
+    val hasAiTranslation: Boolean = false
 ) {
     val hasWordTiming: Boolean
-        get() = lines.any { it.words.isNotEmpty() }
+        get() = lines.any { it.hasExplicitWordTiming || it.words.size > 1 || (it.words.size == 1 && it.words[0].endMs > it.words[0].beginMs) }
+
+    val hasDuet: Boolean
+        get() = lines.any { it.agent.equals("v2", ignoreCase = true) }
+
+    val hasPronunciation: Boolean
+        get() = lines.any { !it.pronunciation.isNullOrBlank() }
+
+    val hasTranslation: Boolean
+        get() = lines.any { !it.translation.isNullOrBlank() || !it.backgroundTranslation.isNullOrBlank() }
 
     companion object {
         val EMPTY = ParsedLyrics(emptyList(), synced = false, source = "无歌词")

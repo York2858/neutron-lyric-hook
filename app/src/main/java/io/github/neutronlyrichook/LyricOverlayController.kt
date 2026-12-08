@@ -1,5 +1,7 @@
 package io.github.neutronlyrichook
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -35,6 +37,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.AbsListView
 import android.widget.AdapterView
 import android.widget.BaseAdapter
@@ -83,7 +86,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private val layoutHost: FrameLayout
     private var settingsSheet: LyricSettingsSheet? = null
 
-    // Shared viewport seamlessly hosting Lyrics & Apple Music Queue pages
+    // Shared viewport seamlessly hosting Cover, Lyrics & Apple Music Queue pages
+    private enum class NowPlayingPage { COVER, LYRICS, QUEUE }
+
     private val contentHost: FrameLayout
     private val lyricContainer: EdgeFeatherFrameLayout
     private val lyricListView: ListView
@@ -92,6 +97,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     // Apple Music Queue & Library Browser page
     private val queueContainer: LinearLayout
+    private val queueFeatherWrap: EdgeFeatherFrameLayout
     private val queueShufflePill: FrameLayout
     private val queueShuffleIcon: HalcyonVectorIconView
     private val queueRepeatPill: FrameLayout
@@ -108,7 +114,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private val queueEmptyView: TextView
     private val queueAdapter = QueueAdapter()
     private val queueCoverExecutor = Executors.newFixedThreadPool(2)
-    private var showQueuePage = false
+    private var currentPage: NowPlayingPage = NowPlayingPage.LYRICS
+    private val isQueuePage: Boolean get() = currentPage == NowPlayingPage.QUEUE
+    private val isLyricsPage: Boolean get() = currentPage == NowPlayingPage.LYRICS
     private var activeQueueTab: QueueTab = QueueTab.UP_NEXT
     private var rawQueueItems: List<QueueTrackItem> = emptyList()
     private var rawHistoryItems: List<QueueTrackItem> = emptyList()
@@ -116,6 +124,18 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var queueLoadGen: Long = 0L
     private var browseLoadGen: Long = 0L
     private var portraitChromeHeightPx = 0
+    private var portraitControlsBodyHeightPx = 0
+    private var portraitCompactCoverPx = 0
+    private var lastHeroPlayingScale: Boolean? = null
+
+    private val appleMorphInterpolator = PathInterpolator(0.32f, 0.68f, 0.20f, 1.0f)
+    private var portraitMorphProgress: Float = 1f
+    private var portraitMorphAnimator: ValueAnimator? = null
+    private var portraitMorphListView: View? = null
+    private var portraitMorphUsesCorner: Boolean = false
+    private var portraitMorphOpening: Boolean = true
+    private var currentHeroPlayScale: Float = 1.0f
+    private var heroPlayScaleAnimator: ValueAnimator? = null
 
     private var activeShell: ShellRefs? = null
 
@@ -133,6 +153,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var isLandscapeMode = false
 
     private var chipShowSource = false
+    private var translatePopup: FrameLayout? = null
 
     private val blurResumeRunnable = Runnable {
         keepLinesSharp = false
@@ -153,7 +174,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var portraitChromeVisible = true
     private var portraitChromeGeneration = 0
     private val chromeAutoHideRunnable = Runnable {
-        if (!isLandscapeMode && !showQueuePage && dialog.isShowing && settingsSheet == null && previewSeekFraction == null) {
+        if (!isLandscapeMode && isLyricsPage && dialog.isShowing && settingsSheet == null && translatePopup == null && previewSeekFraction == null) {
             setPortraitChromeVisible(false, animate = true)
         }
     }
@@ -241,7 +262,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                             downAccumPx = 0f
                             if (!portraitChromeVisible) {
                                 revealPortraitChrome()
-                            } else if (!showQueuePage) {
+                            } else if (isLyricsPage) {
                                 scheduleChromeAutoHide()
                             }
                         }
@@ -278,14 +299,16 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         val root: View,
         val insetTarget: View,
         val lyricSlot: FrameLayout,
-        val portraitBottomTapZone: View?,
+        val portraitStage: FrameLayout?,
+        val portraitMetaRow: View?,
+        val portraitControlsBody: View?,
+        val landscapeLeftCol: View?,
+        val landscapeRightBox: View?,
         val portraitChromeContainer: View?,
         val portraitCornerActions: View?,
         val landscapeCornerActions: View?,
         val coverView: RoundedCoverView,
-        val titleView: TextView,
-        val albumView: TextView,
-        val artistView: TextView,
+        val songHeader: SynchronizedSongHeaderView,
         val headerFavoriteBtn: HalcyonVectorIconView,
         val headerMoreBtn: HalcyonVectorIconView,
         val cornerTranslateBtn: HalcyonVectorIconView,
@@ -309,7 +332,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             if (!isResumed || !dialog.isShowing) return
             updateLiveProgressAndHighlight(allowScroll = false)
             if (currentSnapshot.isPlaying) {
-                val interval = if (currentSnapshot.lyrics.synced && (activeLineIndex >= 0 || adapter.hasActiveInterlude())) 16L else 80L
+                val interval = if (currentSnapshot.lyrics.synced &&
+                    (activeLineIndex >= 0 || adapter.getActiveLineIndices().isNotEmpty() || adapter.hasActiveInterlude())
+                ) 16L else 80L
                 handler.postDelayed(this, interval)
             }
         }
@@ -323,14 +348,16 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                     val sheet = settingsSheet
-                    if (sheet != null) {
+                    if (translatePopup != null) {
+                        dismissTranslatePopup()
+                    } else if (sheet != null) {
                         if (!sheet.handleBack()) {
                             dismissMenuSheet()
                         }
-                    } else if (showQueuePage && popBrowseLevelIfPossible()) {
+                    } else if (isQueuePage && popBrowseLevelIfPossible()) {
                         // Returned to previous folder/category level inside Queue panel
-                    } else if (showQueuePage) {
-                        setQueuePageVisible(false, animate = true)
+                    } else if (isQueuePage) {
+                        setActivePage(NowPlayingPage.COVER, animate = true)
                     } else {
                         closeNeutronLyricsAndDismiss()
                     }
@@ -390,8 +417,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             )
             onTouchObserver = { ev -> lyricChromeSwipeTracker.onTouch(ev) }
             addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
-                if ((r - l) != (oldR - oldL) || (b - t) != (oldB - oldT)) {
+                val w = r - l
+                val h = b - t
+                if (w != (oldR - oldL) || h != (oldB - oldT)) {
                     applyPerspectiveTransform()
+                    if (h > 0 && h != (oldB - oldT)) {
+                        applyLyricViewportPadding(h)
+                    }
                 }
             }
         }
@@ -476,11 +508,15 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
         emptyStateView = TextView(activity).apply {
             text = "此歌暂无歌词"
-            typeface = assets.sfRegular
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            typeface = assets.getSystemTypefaceForWeight(displaySettings.fontWeight)
+            val initSp = (displaySettings.primarySizeSp * displaySettings.fontScalePercent / 100f).coerceIn(10f, 90f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, initSp)
             setTextColor(0x88FFFFFF.toInt())
-            gravity = Gravity.CENTER
-            setPadding(dp(32), 0, dp(32), 0)
+            includeFontPadding = true
+            letterSpacing = 0f
+            setLineSpacing(0f, 1.0f)
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(32), dp(12), dp(32), dp(18))
             isClickable = true
             visibility = View.GONE
         }
@@ -517,26 +553,26 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
 
         fun makeModePill(iconName: String, onClick: () -> Unit): Pair<FrameLayout, HalcyonVectorIconView> {
-            val icon = HalcyonVectorIconView(activity, assets, iconName, 24f, 24f)
+            val icon = HalcyonVectorIconView(activity, assets, iconName, 38f, 38f)
             val pill = FrameLayout(activity).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dpF(19f)
                     setColor(0x28FFFFFF)
                 }
-                addView(icon, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+                addView(icon, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER))
                 setOnClickListener { onClick() }
             }
             return pill to icon
         }
 
-        val (shufflePill, shuffleIcon) = makeModePill("ic_nowplaying_shuffle") {
+        val (shufflePill, shuffleIcon) = makeModePill("nowplaying_shuffle") {
             PlaybackStateStore.toggleShuffle()
         }
-        val (repeatPill, repeatIcon) = makeModePill("ic_nowplaying_repeat") {
+        val (repeatPill, repeatIcon) = makeModePill("nowplaying_repeat") {
             PlaybackStateStore.cycleRepeatMode()
         }
-        val (autoPlayPill, autoPlayIcon) = makeModePill("ic_nowplaying_autoplay") {
+        val (autoPlayPill, autoPlayIcon) = makeModePill("nowplaying_autoplay") {
             PlaybackStateStore.cycleRepeatMode()
         }
         queueShufflePill = shufflePill
@@ -549,7 +585,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         queuePillsRow.addView(shufflePill, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(12) })
         queuePillsRow.addView(repeatPill, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(12) })
         queuePillsRow.addView(autoPlayPill, LinearLayout.LayoutParams(0, dp(38), 1f))
-        queueContainer.addView(queuePillsRow)
+        queueContainer.addView(
+            queuePillsRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
 
         val tabsRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -624,7 +663,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         queueBreadcrumbBar.addView(queueBreadcrumbCount)
         queueContainer.addView(queueBreadcrumbBar)
 
-        val queueFeatherWrap = EdgeFeatherFrameLayout(activity, topEdgeDp = 6f, bottomEdgeDp = 16f).apply {
+        queueFeatherWrap = EdgeFeatherFrameLayout(activity, topEdgeDp = 6f, bottomEdgeDp = 16f).apply {
             onTouchObserver = { ev -> queueChromeSwipeTracker.onTouch(ev) }
         }
         queueListView = QueueDragReorderListView(activity).apply {
@@ -669,7 +708,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
+        portraitCompactCoverPx = dp(60)
         contentHost = FrameLayout(activity).apply {
+            clipChildren = false
+            clipToPadding = false
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -715,6 +757,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun mountOrientationShell(landscape: Boolean) {
+        portraitMorphAnimator?.cancel()
+        portraitMorphAnimator = null
+        heroPlayScaleAnimator?.cancel()
+        heroPlayScaleAnimator = null
+        portraitMorphListView = null
+        portraitMorphUsesCorner = false
+
         (contentHost.parent as? ViewGroup)?.removeView(contentHost)
         layoutHost.removeAllViews()
 
@@ -740,7 +789,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         applyInsetsToActiveShell()
         applySettingsToUi()
         applyPaletteToShell(shell, currentPalette)
-        setQueuePageVisible(showQueuePage, animate = false)
+        setActivePage(currentPage, animate = false)
     }
 
     private fun applyInsetsToActiveShell() {
@@ -770,122 +819,43 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         val focusTop = (viewportH * topRatio).toInt().coerceAtLeast(dp(12))
         val focusBottom = (viewportH * bottomRatio).toInt().coerceAtLeast(dp(180))
         lyricListView.setPadding(0, focusTop, 0, focusBottom)
+        val padH = if (isLandscapeMode) dp(4) else dp(32)
+        val padTop = if (isLandscapeMode) dp(10) else dp(12)
+        emptyStateView.setPadding(padH, focusTop + padTop, padH, dp(18))
+    }
+
+    private fun applyEmptyStateStyle() {
+        val primarySp = (displaySettings.primarySizeSp * displaySettings.fontScalePercent / 100f).coerceIn(10f, 90f)
+        emptyStateView.typeface = assets.getSystemTypefaceForWeight(displaySettings.fontWeight)
+        emptyStateView.setTextSize(TypedValue.COMPLEX_UNIT_SP, primarySp)
+        val hAlign = when (displaySettings.lyricAlign.coerceIn(0, 2)) {
+            2 -> Gravity.END
+            1 -> Gravity.CENTER_HORIZONTAL
+            else -> Gravity.START
+        }
+        emptyStateView.gravity = Gravity.TOP or hAlign
     }
 
     /**
-     * Exact Halcyon Portrait Lyrics Layout (`AppleMusicLyricsSessionPage` + `LyricsPlayerHeader` +
-     * overlaid auto-hiding `PlayerProgressBlock` / `LandscapeTransportControls` / `AppleMusicFooterActions`).
-     * Overlaying `chromeBox` keeps `lyricSlot` height constant so lyrics never reflow/jump on toggle!
+     * Unified Portrait stage with a single shared-element Cover & SongHeader (`t = 0` Cover Page
+     * smoothly expanding/collapsing into `t = 1` Compact Header for Lyrics / Queue pages).
      */
     private fun buildPortraitShell(): ShellRefs {
-        val col = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            clipToPadding = false
-        }
-
-        // Apple Music `fragment_player_lyrics_sheet` header (`paddingStart 32dp, paddingEnd 16dp, 60dp cover r=5dp`)
-        val headerRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(32), 0, dp(16), dp(4))
-        }
-
-        val coverThumb = RoundedCoverView(activity, cornerRadiusDp = 5f, elevationDp = 2f, strokeWidthDp = 2f).apply {
-            setOnClickListener { closeNeutronLyricsAndDismiss() }
-        }
-
-        val metaCol = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), 0, 0, 0)
-        }
-        val titleTv = makeMarqueeText(displaySettings.titleSizeSp.toFloat(), 0f, assets.getSystemTypefaceForWeight(800)).apply {
-            setPadding(0, dp(1), 0, dp(1))
-            setOnClickListener { LyricoLauncher.openSongTags(activity, currentSnapshot) }
-        }
-        val albumTv = makeMarqueeText(displaySettings.albumSizeSp.toFloat(), 0f, assets.getSystemTypefaceForWeight(700)).apply {
-            setPadding(0, dp(1), 0, dp(1))
-            setOnClickListener {
-                if (currentSnapshot.album.isNotBlank()) {
-                    LyricoLauncher.openAlbumPage(activity, currentSnapshot)
-                }
-            }
-        }
-        val artistTv = makeMarqueeText(displaySettings.artistSizeSp.toFloat(), 0f, assets.getSystemTypefaceForWeight(700)).apply {
-            setPadding(0, dp(1), 0, dp(1))
-            setOnClickListener {
-                if (currentSnapshot.artist.isNotBlank()) {
-                    LyricoLauncher.openArtistPage(activity, currentSnapshot)
-                }
-            }
-        }
-        metaCol.addView(titleTv)
-        metaCol.addView(albumTv)
-        metaCol.addView(artistTv)
-
-        val headerFavBtn = makeHeaderFavoriteButton().apply {
-            setPadding(dp(16), dp(16), dp(8), dp(16))
-        }
-        val headerMoreBtn = makeHeaderMoreButton().apply {
-            setPadding(0, dp(16), dp(16), dp(16))
-        }
-
-        headerRow.addView(coverThumb, LinearLayout.LayoutParams(dp(60), dp(60)))
-        headerRow.addView(
-            metaCol,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        headerRow.addView(headerFavBtn, LinearLayout.LayoutParams(dp(52), dp(60)))
-        headerRow.addView(headerMoreBtn, LinearLayout.LayoutParams(dp(44), dp(60)))
-        col.addView(headerRow)
-
-        // Overlay Stage: full-height `lyricSlot` + Apple Music `57.5%` bottom tap zone + bottom overlay `chromeBox`
-        val stageHost = FrameLayout(activity).apply {
-            clipChildren = false
-            clipToPadding = false
-        }
+        val compactInitPx = portraitCompactCoverPx.takeIf { it > 0 } ?: dp(60)
         val lyricSlot = FrameLayout(activity).apply {
             clipChildren = false
             clipToPadding = false
         }
-        stageHost.addView(
-            lyricSlot,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
 
-        val bottomTapZone = View(activity).apply {
-            visibility = View.GONE
-            isClickable = false
-        }
-        stageHost.addView(
-            bottomTapZone,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240), Gravity.BOTTOM)
-        )
-        stageHost.addOnLayoutChangeListener { _, _, t, _, b, _, oldT, _, oldB ->
-            val h = b - t
-            val oldH = oldB - oldT
-            if (h > 0 && h != oldH) {
-                val targetTapH = (h * 0.575f).toInt().coerceAtLeast(dp(190))
-                val lp = bottomTapZone.layoutParams as? FrameLayout.LayoutParams
-                if (lp != null && lp.height != targetTapH) {
-                    lp.height = targetTapH
-                    bottomTapZone.layoutParams = lp
-                }
-            }
-        }
-
-        // Apple Music Portrait Bottom Chrome (`player_controls_height_percent ~34.5%` overlaid cleanly)
+        // Apple Music Portrait Bottom Chrome (translucent over shared blurred backdrop)
         val chromeBox = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(0, dp(18), 0, 0)
-            isClickable = true
+            setPadding(0, dp(10), 0, 0)
+            isClickable = false
         }
-        chromeBox.addOnLayoutChangeListener { v, _, t, _, b, _, oldT, _, oldB ->
+        chromeBox.addOnLayoutChangeListener { _, _, t, _, b, _, oldT, _, oldB ->
             val ch = b - t
             if (ch > 0 && ch != (oldB - oldT)) {
                 portraitChromeHeightPx = ch
@@ -911,6 +881,22 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         cornerRow.addView(btnCornerVocal, LinearLayout.LayoutParams(dp(78), dp(46)))
         chromeBox.addView(cornerRow)
 
+        val controlsBody = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            isClickable = true
+        }
+        controlsBody.addOnLayoutChangeListener { _, _, t, _, b, _, oldT, _, oldB ->
+            val bh = b - t
+            if (bh > 0 && bh != (oldB - oldT)) {
+                portraitControlsBodyHeightPx = bh
+                updateQueueListInsets()
+                updateBottomFeatherForChrome(animate = false)
+                applyPortraitMorphFrame(refreshMarquee = false)
+            }
+        }
+
         // Comfortable Apple Music / Halcyon 40dp hit-height SeekBar (`paddingHorizontal 32dp`)
         val seekWrap = FrameLayout(activity).apply {
             setPadding(dp(32), 0, dp(32), 0)
@@ -922,7 +908,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             seekBar,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40), Gravity.CENTER_VERTICAL)
         )
-        chromeBox.addView(
+        controlsBody.addView(
             seekWrap,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
         )
@@ -936,7 +922,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         timeRow.addView(curTv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
         timeRow.addView(chipBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         timeRow.addView(totTv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
-        chromeBox.addView(timeRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)))
+        controlsBody.addView(timeRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)))
 
         // Transport Controls (`constraint_player_media_controls`: `play_pause 66x66dp` p=11dp, `rewind/ff 68x61dp` p=11dp, gap=40dp)
         val transportRow = LinearLayout(activity).apply {
@@ -965,7 +951,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         transportRow.addView(btnPrev, LinearLayout.LayoutParams(dp(68), dp(61)).apply { marginEnd = dp(40) })
         transportRow.addView(btnPlayPause, LinearLayout.LayoutParams(dp(66), dp(66)))
         transportRow.addView(btnNext, LinearLayout.LayoutParams(dp(68), dp(61)).apply { marginStart = dp(40) })
-        chromeBox.addView(transportRow)
+        controlsBody.addView(transportRow)
 
         // Footer Actions (`constraint_player_media_controls`: padding 16dp, marginBottom 14dp, gap 40dp around center)
         val footerRow = LinearLayout(activity).apply {
@@ -974,10 +960,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             setPadding(0, 0, 0, dp(14))
         }
         val btnFooterLyrics = makeIconButton("ic_nowplaying_lyricson", 28f, 28f) {
-            if (showQueuePage) {
-                setQueuePageVisible(false, animate = true)
+            if (isLyricsPage) {
+                setActivePage(NowPlayingPage.COVER, animate = true)
             } else {
-                closeNeutronLyricsAndDismiss()
+                setActivePage(NowPlayingPage.LYRICS, animate = true)
             }
         }.apply {
             setPadding(dp(16), dp(16), dp(16), dp(16))
@@ -989,39 +975,154 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         val btnFooterQueue = makeIconButton("ic_nowplaying_queue", 28f, 28f) {
-            revealPortraitChrome()
-            setQueuePageVisible(!showQueuePage, animate = true)
+            if (isQueuePage) {
+                setActivePage(NowPlayingPage.COVER, animate = true)
+            } else {
+                setActivePage(NowPlayingPage.QUEUE, animate = true)
+            }
         }.apply {
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         footerRow.addView(btnFooterLyrics, LinearLayout.LayoutParams(dp(60), dp(60)).apply { marginEnd = dp(43) })
         footerRow.addView(btnFooterCast, LinearLayout.LayoutParams(dp(60), dp(60)))
         footerRow.addView(btnFooterQueue, LinearLayout.LayoutParams(dp(60), dp(60)).apply { marginStart = dp(43) })
-        chromeBox.addView(footerRow)
+        controlsBody.addView(footerRow)
+        chromeBox.addView(controlsBody)
 
-        stageHost.addView(
+        val sharedMetaRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(32), 0, dp(16), 0)
+        }
+        val songHeader = SynchronizedSongHeaderView(activity, artistBeforeAlbum = false, centered = false).apply {
+            setPadding(0, 0, 0, 0)
+            setTypography(
+                titleSp = displaySettings.titleSizeSp,
+                albumSp = displaySettings.albumSizeSp,
+                artistSp = displaySettings.artistSizeSp,
+                titleTf = assets.getSystemTypefaceForWeight(800),
+                secondaryTf = assets.getSystemTypefaceForWeight(700)
+            )
+            setOnLineClickListeners(
+                onTitle = { LyricoLauncher.openSongTags(activity, currentSnapshot) },
+                onAlbum = {
+                    if (currentSnapshot.album.isNotBlank()) {
+                        LyricoLauncher.openAlbumPage(activity, currentSnapshot)
+                    }
+                },
+                onArtist = {
+                    if (currentSnapshot.artist.isNotBlank()) {
+                        LyricoLauncher.openArtistPage(activity, currentSnapshot)
+                    }
+                }
+            )
+        }
+        val headerFavBtn = makeHeaderFavoriteButton().apply {
+            setPadding(dp(16), dp(14), dp(8), dp(14))
+        }
+        val headerMoreBtn = makeHeaderMoreButton().apply {
+            setPadding(0, dp(14), dp(16), dp(14))
+        }
+        sharedMetaRow.addView(
+            songHeader,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        sharedMetaRow.addView(headerFavBtn, LinearLayout.LayoutParams(dp(52), dp(56)))
+        sharedMetaRow.addView(headerMoreBtn, LinearLayout.LayoutParams(dp(44), dp(56)))
+
+        val sharedCoverView = RoundedCoverView(activity, cornerRadiusDp = 12f, elevationDp = 18f, strokeWidthDp = 1.5f).apply {
+            pivotX = 0f
+            pivotY = 0f
+            setOnClickListener { closeNeutronLyricsAndDismiss() }
+        }
+
+        val portraitStage = object : FrameLayout(activity) {
+            init {
+                clipChildren = false
+                clipToPadding = false
+            }
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                val innerW = (measuredWidth - paddingLeft - paddingRight).coerceAtLeast(0)
+                val innerH = (measuredHeight - paddingTop - paddingBottom).coerceAtLeast(0)
+                if (innerW > 0 && innerH > 0) {
+                    val bodyH = controlsBody.measuredHeight.takeIf { it > 0 }
+                        ?: portraitControlsBodyHeightPx.takeIf { it > 0 }
+                        ?: dp(248)
+                    val metaH = sharedMetaRow.measuredHeight.takeIf { it > 0 } ?: dp(68)
+                    val heroRegionH = (innerH - bodyH - metaH - dp(28)).coerceAtLeast(dp(120))
+                    val targetFullSide = min(innerW - dp(64), (heroRegionH * 0.90f).toInt()).coerceAtLeast(dp(120))
+                    val coverLp = sharedCoverView.layoutParams as FrameLayout.LayoutParams
+                    if (coverLp.width != targetFullSide || coverLp.height != targetFullSide ||
+                        sharedCoverView.measuredWidth != targetFullSide || sharedCoverView.measuredHeight != targetFullSide
+                    ) {
+                        coverLp.width = targetFullSide
+                        coverLp.height = targetFullSide
+                        val spec = MeasureSpec.makeMeasureSpec(targetFullSide, MeasureSpec.EXACTLY)
+                        sharedCoverView.measure(spec, spec)
+                    }
+
+                    val compactPx = portraitCompactCoverPx.takeIf { it > 0 } ?: dp(60)
+                    val compactHeaderH = maxOf(compactPx, metaH)
+                    val desiredTopMargin = compactHeaderH + dp(4)
+                    val slotLp = lyricSlot.layoutParams as FrameLayout.LayoutParams
+                    if (slotLp.topMargin != desiredTopMargin) {
+                        slotLp.topMargin = desiredTopMargin
+                        val slotWSpec = MeasureSpec.makeMeasureSpec(innerW, MeasureSpec.EXACTLY)
+                        val slotHSpec = MeasureSpec.makeMeasureSpec((innerH - desiredTopMargin).coerceAtLeast(1), MeasureSpec.EXACTLY)
+                        lyricSlot.measure(slotWSpec, slotHSpec)
+                    }
+                }
+            }
+
+            override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+                super.onLayout(changed, left, top, right, bottom)
+                if (controlsBody.height > 0) {
+                    portraitControlsBodyHeightPx = controlsBody.height
+                }
+                applyPortraitMorphFrame(refreshMarquee = portraitMorphAnimator?.isRunning != true)
+            }
+        }
+
+        // Strict Z-order: content list behind header/controls -> bottom controls -> meta row -> shared cover on top
+        portraitStage.addView(
+            lyricSlot,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                topMargin = compactInitPx + dp(4)
+            }
+        )
+        portraitStage.addView(
             chromeBox,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         )
-        col.addView(
-            stageHost,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        portraitStage.addView(
+            sharedMetaRow,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+        )
+        portraitStage.addView(
+            sharedCoverView,
+            FrameLayout.LayoutParams(dp(280), dp(280), Gravity.TOP or Gravity.START)
         )
 
         wireSeekBar(seekBar, curTv, totTv, isPortrait = true)
 
         return ShellRefs(
-            root = col,
-            insetTarget = col,
+            root = portraitStage,
+            insetTarget = portraitStage,
             lyricSlot = lyricSlot,
-            portraitBottomTapZone = bottomTapZone,
+            portraitStage = portraitStage,
+            portraitMetaRow = sharedMetaRow,
+            portraitControlsBody = controlsBody,
+            landscapeLeftCol = null,
+            landscapeRightBox = null,
             portraitChromeContainer = chromeBox,
             portraitCornerActions = cornerRow,
             landscapeCornerActions = null,
-            coverView = coverThumb,
-            titleView = titleTv,
-            albumView = albumTv,
-            artistView = artistTv,
+            coverView = sharedCoverView,
+            songHeader = songHeader,
             headerFavoriteBtn = headerFavBtn,
             headerMoreBtn = headerMoreBtn,
             cornerTranslateBtn = btnCornerTrans,
@@ -1091,32 +1192,28 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, dp(8))
         }
-        val metaCol = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val titleTv = makeMarqueeText(displaySettings.titleSizeSp.toFloat(), 0f, assets.getSystemTypefaceForWeight(800)).apply {
-            setPadding(0, dp(1), 0, dp(1))
-            setOnClickListener { LyricoLauncher.openSongTags(activity, currentSnapshot) }
-        }
-        val artistTv = makeMarqueeText(displaySettings.artistSizeSp.toFloat(), 0f, assets.getSystemTypefaceForWeight(700)).apply {
-            setPadding(0, dp(1), 0, dp(1))
-            setOnClickListener {
-                if (currentSnapshot.artist.isNotBlank()) {
-                    LyricoLauncher.openArtistPage(activity, currentSnapshot)
+        val songHeader = SynchronizedSongHeaderView(activity, artistBeforeAlbum = true, centered = false).apply {
+            setTypography(
+                titleSp = displaySettings.titleSizeSp,
+                albumSp = displaySettings.albumSizeSp,
+                artistSp = displaySettings.artistSizeSp,
+                titleTf = assets.getSystemTypefaceForWeight(800),
+                secondaryTf = assets.getSystemTypefaceForWeight(700)
+            )
+            setOnLineClickListeners(
+                onTitle = { LyricoLauncher.openSongTags(activity, currentSnapshot) },
+                onAlbum = {
+                    if (currentSnapshot.album.isNotBlank()) {
+                        LyricoLauncher.openAlbumPage(activity, currentSnapshot)
+                    }
+                },
+                onArtist = {
+                    if (currentSnapshot.artist.isNotBlank()) {
+                        LyricoLauncher.openArtistPage(activity, currentSnapshot)
+                    }
                 }
-            }
+            )
         }
-        val albumTv = makeMarqueeText(displaySettings.albumSizeSp.toFloat(), 0f, assets.getSystemTypefaceForWeight(700)).apply {
-            setPadding(0, dp(1), 0, dp(1))
-            setOnClickListener {
-                if (currentSnapshot.album.isNotBlank()) {
-                    LyricoLauncher.openAlbumPage(activity, currentSnapshot)
-                }
-            }
-        }
-        metaCol.addView(titleTv)
-        metaCol.addView(artistTv)
-        metaCol.addView(albumTv)
 
         val headerFavBtn = makeHeaderFavoriteButton().apply {
             setPadding(dp(8), dp(12), dp(8), dp(12))
@@ -1126,7 +1223,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
 
         metaRow.addView(
-            metaCol,
+            songHeader,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             }
@@ -1180,17 +1277,21 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             gravity = Gravity.CENTER_VERTICAL
         }
         val btnFooterLyrics = makeIconButton("ic_nowplaying_lyricson", 28f, 28f) {
-            if (showQueuePage) {
-                setQueuePageVisible(false, animate = true)
+            if (isLyricsPage) {
+                setActivePage(NowPlayingPage.COVER, animate = true)
             } else {
-                closeNeutronLyricsAndDismiss()
+                setActivePage(NowPlayingPage.LYRICS, animate = true)
             }
         }
         val btnFooterCast = makeIconButton("ic_nowplaying_fullscreen_cast", 28f, 28f) {
             openSystemMediaOutput()
         }
         val btnFooterQueue = makeIconButton("ic_nowplaying_queue", 28f, 28f) {
-            setQueuePageVisible(!showQueuePage, animate = true)
+            if (isQueuePage) {
+                setActivePage(NowPlayingPage.COVER, animate = true)
+            } else {
+                setActivePage(NowPlayingPage.QUEUE, animate = true)
+            }
         }
         footerRow.addView(btnFooterLyrics, LinearLayout.LayoutParams(0, dp(58), 1f))
         footerRow.addView(btnFooterCast, LinearLayout.LayoutParams(0, dp(58), 1f))
@@ -1225,14 +1326,16 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             root = row,
             insetTarget = row,
             lyricSlot = rightBox,
-            portraitBottomTapZone = null,
+            portraitStage = null,
+            portraitMetaRow = null,
+            portraitControlsBody = null,
+            landscapeLeftCol = leftCol,
+            landscapeRightBox = rightBox,
             portraitChromeContainer = null,
             portraitCornerActions = null,
             landscapeCornerActions = cornerFloat,
             coverView = coverView,
-            titleView = titleTv,
-            albumView = albumTv,
-            artistView = artistTv,
+            songHeader = songHeader,
             headerFavoriteBtn = headerFavBtn,
             headerMoreBtn = headerMoreBtn,
             cornerTranslateBtn = btnCornerTrans,
@@ -1270,12 +1373,22 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
     }
 
+    private fun isTranslateBadgeLit(): Boolean {
+        val lrc = currentSnapshot.lyrics
+        return (lrc.hasTranslation && displaySettings.showTranslation) ||
+            (lrc.hasPronunciation && displaySettings.showRoma)
+    }
+
     private fun makeCornerTranslateButton(): HalcyonVectorIconView {
-        val initial = if (displaySettings.showTranslation) "ic_nowplaying_translateon" else "ic_nowplaying_translate"
+        val initial = if (isTranslateBadgeLit()) {
+            "ic_nowplaying_translateon"
+        } else {
+            "ic_nowplaying_translate"
+        }
         return HalcyonVectorIconView(activity, assets, initial, 36f, 36f).apply {
-            setOnClickListener {
+            setOnClickListener { btn ->
                 if (!isLandscapeMode) revealPortraitChrome()
-                updateDisplaySettings(displaySettings.copy(showTranslation = !displaySettings.showTranslation))
+                toggleTranslatePopup(btn)
             }
         }
     }
@@ -1293,7 +1406,11 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private fun updateCornerActionStates() {
         val shell = activeShell ?: return
         shell.cornerTranslateBtn.setDrawable(
-            if (displaySettings.showTranslation) "ic_nowplaying_translateon" else "ic_nowplaying_translate",
+            if (isTranslateBadgeLit()) {
+                "ic_nowplaying_translateon"
+            } else {
+                "ic_nowplaying_translate"
+            },
             36f,
             36f
         )
@@ -1304,14 +1421,245 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         )
     }
 
+    private fun toggleTranslatePopup(anchor: View) {
+        if (translatePopup != null) {
+            dismissTranslatePopup()
+        } else {
+            showTranslatePopup(anchor)
+        }
+    }
+
+    private fun dismissTranslatePopup() {
+        val p = translatePopup ?: return
+        translatePopup = null
+        rootView.removeView(p)
+        if (!isLandscapeMode) scheduleChromeAutoHide()
+    }
+
+    private fun showTranslatePopup(anchor: View) {
+        dismissTranslatePopup()
+        handler.removeCallbacks(chromeAutoHideRunnable)
+
+        val backdrop = FrameLayout(activity).apply {
+            isClickable = true
+            setOnClickListener { dismissTranslatePopup() }
+        }
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            elevation = dpF(12f)
+            isClickable = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(12f)
+                setColor(0xD4000000.toInt())
+            }
+        }
+
+        val rows = ArrayList<LinearLayout>()
+        val labelViews = ArrayList<TextView>()
+        val dividers = ArrayList<View>()
+
+        fun addPopupOption(
+            label: String,
+            iconName: String,
+            enabled: Boolean = true,
+            showDivider: Boolean = true,
+            onLongClick: (() -> Unit)? = null,
+            onClick: () -> Unit
+        ) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(13), dp(16), dp(13))
+                isEnabled = enabled
+                isClickable = enabled
+                if (enabled) {
+                    setOnClickListener {
+                        dismissTranslatePopup()
+                        onClick()
+                    }
+                    if (onLongClick != null) {
+                        setOnLongClickListener {
+                            dismissTranslatePopup()
+                            onLongClick()
+                            true
+                        }
+                    }
+                }
+            }
+            val iconView = HalcyonVectorIconView(activity, assets, iconName, 22f, 22f).apply {
+                setTint(0xFFFFFFFF.toInt(), if (enabled) 1.0f else 0.42f)
+            }
+            val labelTv = TextView(activity).apply {
+                text = label
+                typeface = assets.sfMedium
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTextColor(if (enabled) 0xFFFFFFFF.toInt() else 0x6BFFFFFF.toInt())
+                maxLines = 1
+                includeFontPadding = false
+            }
+            row.addView(
+                labelTv,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(20)
+                }
+            )
+            row.addView(iconView, LinearLayout.LayoutParams(dp(22), dp(22)))
+            card.addView(
+                row,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            rows.add(row)
+            labelViews.add(labelTv)
+            if (showDivider) {
+                val divH = (activity.resources.displayMetrics.density * 0.5f).roundToInt().coerceAtLeast(1)
+                val div = View(activity).apply { setBackgroundColor(0x28FFFFFF) }
+                card.addView(div, LinearLayout.LayoutParams(1, divH))
+                dividers.add(div)
+            }
+        }
+
+        val lrc = currentSnapshot.lyrics
+        val hasRoma = lrc.hasPronunciation
+        val romaActive = hasRoma && displaySettings.showRoma
+        addPopupOption(
+            label = if (romaActive) "隐藏发音" else "显示发音",
+            iconName = if (romaActive) "ic_hide_pronunciation" else "ic_pronunciation",
+            enabled = hasRoma
+        ) {
+            updateDisplaySettings(displaySettings.copy(showRoma = !displaySettings.showRoma))
+        }
+
+        val hasTrans = lrc.hasTranslation
+        val transActive = hasTrans && displaySettings.showTranslation
+        addPopupOption(
+            label = if (transActive) "隐藏翻译" else "显示翻译",
+            iconName = if (transActive) "ic_hide_translation" else "ic_translation",
+            enabled = hasTrans
+        ) {
+            updateDisplaySettings(displaySettings.copy(showTranslation = !displaySettings.showTranslation))
+        }
+
+        val translating = PlaybackStateStore.isAiTranslatingCurrentTrack()
+        val hasAi = lrc.hasAiTranslation
+        val aiEnabled = lrc.lines.isNotEmpty() || translating
+        addPopupOption(
+            label = when {
+                translating -> "取消 AI 翻译"
+                hasAi -> "重新 AI 翻译"
+                else -> "AI 翻译"
+            },
+            iconName = "ic_ai_translate",
+            enabled = aiEnabled,
+            showDivider = false,
+            onLongClick = { showMenuSheet(LyricSettingsSheet.PAGE_AI_TRANSLATE) }
+        ) {
+            triggerAiTranslationFromUi()
+        }
+
+        val cardLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.START
+        )
+        backdrop.addView(card, cardLp)
+
+        val anchorLoc = IntArray(2)
+        val rootLoc = IntArray(2)
+        anchor.getLocationInWindow(anchorLoc)
+        rootView.getLocationInWindow(rootLoc)
+        val anchorLeft = anchorLoc[0] - rootLoc[0]
+        val anchorTop = anchorLoc[1] - rootLoc[1]
+        val rootW = rootView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
+        val rootH = rootView.height.takeIf { it > 0 } ?: activity.resources.displayMetrics.heightPixels
+
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec((rootW - dp(64)).coerceAtLeast(dp(140)), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(rootH, View.MeasureSpec.AT_MOST)
+        )
+        val compactW = card.measuredWidth.coerceIn(dp(144), dp(196))
+
+        cardLp.width = compactW
+        for (r in rows) {
+            r.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        for (tv in labelViews) {
+            tv.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(20)
+            }
+        }
+        for (div in dividers) {
+            div.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, div.layoutParams.height)
+        }
+
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(compactW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(rootH, View.MeasureSpec.AT_MOST)
+        )
+        val cardH = card.measuredHeight
+
+        val visualLeft = anchorLeft + anchor.paddingLeft
+        val visualTop = anchorTop + anchor.paddingTop
+        val visualBottom = anchorTop + anchor.height - anchor.paddingBottom
+        val visualCenterX = visualLeft + (anchor.width - anchor.paddingLeft - anchor.paddingRight) * 0.5f
+        val leftPx = visualLeft.coerceIn(dp(16), (rootW - compactW - dp(16)).coerceAtLeast(dp(16)))
+        val openBelow = visualBottom + dp(4) + cardH <= rootH - insetBottom - dp(16)
+        val topPx = if (openBelow) visualBottom + dp(4) else (visualTop - cardH - dp(8)).coerceAtLeast(insetTop + dp(12))
+        cardLp.leftMargin = leftPx
+        cardLp.topMargin = topPx
+        card.pivotX = (visualCenterX - leftPx).coerceIn(0f, compactW.toFloat())
+        card.pivotY = if (openBelow) 0f else cardH.toFloat()
+        card.alpha = 0f
+        card.scaleX = 0.88f
+        card.scaleY = 0.88f
+
+        translatePopup = backdrop
+        rootView.addView(backdrop, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        card.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(180L)
+            .setInterpolator(appleMorphInterpolator)
+            .start()
+    }
+
+    private fun triggerAiTranslationFromUi() {
+        if (PlaybackStateStore.isAiTranslatingCurrentTrack()) {
+            PlaybackStateStore.cancelAiTranslation()
+            Toast.makeText(activity, "已取消 AI 翻译", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val lyrics = currentSnapshot.lyrics
+        if (lyrics.lines.isEmpty()) {
+            Toast.makeText(activity, "当前歌曲暂无歌词", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val aiCfg = AiTranslationConfigStore(activity).load()
+        if (!aiCfg.hasAnyEngine) {
+            Toast.makeText(activity, "请先配置 AI 接口或启用备用翻译引擎", Toast.LENGTH_SHORT).show()
+            showMenuSheet(LyricSettingsSheet.PAGE_AI_TRANSLATE)
+            return
+        }
+        if (!displaySettings.showTranslation) {
+            updateDisplaySettings(displaySettings.copy(showTranslation = true))
+        }
+        val force = lyrics.hasAiTranslation
+        Toast.makeText(activity, "正在翻译歌词...", Toast.LENGTH_SHORT).show()
+        PlaybackStateStore.triggerAiTranslation(activity, forceRefresh = force) { msg ->
+            if (dialog.isShowing) {
+                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private fun updateHeaderFavoriteState(shell: ShellRefs, onBg: Int) {
         val favorited = currentSnapshot.isFavorited
-        shell.headerFavoriteBtn.setDrawable(
-            if (favorited) "ic_nowplaying_favorited" else "ic_nowplaying_favorite",
-            28f,
-            28f
-        )
-        shell.headerFavoriteBtn.setTint(onBg, if (favorited) 1.0f else 0.92f)
+        val iconName = if (favorited) "ic_nowplaying_favorited" else "ic_nowplaying_favorite"
+        val tintAlpha = if (favorited) 1.0f else 0.92f
+        shell.headerFavoriteBtn.setDrawable(iconName, 28f, 28f)
+        shell.headerFavoriteBtn.setTint(onBg, tintAlpha)
     }
 
     private fun makeQualityInfoChip(): Triple<LinearLayout, HalcyonVectorIconView, TextView> {
@@ -1355,23 +1703,6 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             fontFeatureSettings = "tnum"
             includeFontPadding = false
             gravity = gravityFlags
-        }
-    }
-
-    private fun makeMarqueeText(sizeSp: Float, letterSpEm: Float, tf: Typeface = assets.sfMedium): TextView {
-        return TextView(activity).apply {
-            typeface = tf
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
-            letterSpacing = letterSpEm
-            includeFontPadding = false
-            maxLines = 1
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.MARQUEE
-            marqueeRepeatLimit = -1
-            isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(12))
-            isSelected = true
-            gravity = Gravity.START
         }
     }
 
@@ -1422,17 +1753,37 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun scheduleChromeAutoHide() {
         handler.removeCallbacks(chromeAutoHideRunnable)
-        if (!isLandscapeMode && !showQueuePage && dialog.isShowing && settingsSheet == null && previewSeekFraction == null) {
+        if (!isLandscapeMode && isLyricsPage && dialog.isShowing && settingsSheet == null && translatePopup == null && previewSeekFraction == null) {
             handler.postDelayed(chromeAutoHideRunnable, 4200L)
         }
+    }
+
+    private fun updateBottomFeatherForChrome(animate: Boolean) {
+        if (isLandscapeMode) {
+            lyricContainer.setBottomClearZone(0f, 16f, false)
+            queueFeatherWrap.setBottomClearZone(0f, 16f, false)
+            return
+        }
+        val baseControlsH = portraitControlsBodyHeightPx.takeIf { it > 0 } ?: dp(248)
+        val clearPx = if (portraitChromeVisible) (baseControlsH - dp(4)).coerceAtLeast(dp(180)).toFloat() else 0f
+        lyricContainer.setBottomClearZone(
+            clearPx = clearPx,
+            featherDp = if (portraitChromeVisible) 42f else 16f,
+            animate = animate
+        )
+        queueFeatherWrap.setBottomClearZone(
+            clearPx = clearPx,
+            featherDp = if (portraitChromeVisible) 34f else 16f,
+            animate = animate
+        )
     }
 
     private fun setPortraitChromeVisible(visible: Boolean, animate: Boolean) {
         portraitChromeVisible = visible
         val shell = activeShell ?: return
         val chrome = shell.portraitChromeContainer ?: return
-        val tapZone = shell.portraitBottomTapZone
-        tapZone?.visibility = View.GONE
+
+        updateBottomFeatherForChrome(animate)
 
         chrome.animate().cancel()
         val slideOffset = dpF(36f)
@@ -1475,7 +1826,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
     }
 
-    private fun showMenuSheet() {
+    private fun showMenuSheet(initialPage: String = "main") {
+        dismissTranslatePopup()
         if (settingsSheet != null) return
         handler.removeCallbacks(chromeAutoHideRunnable)
 
@@ -1516,7 +1868,12 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 dismissMenuSheet()
                 closeNeutronLyricsAndDismiss()
             },
-            onDismissRequest = { dismissMenuSheet() }
+            onDismissRequest = { dismissMenuSheet() },
+            initialPage = initialPage,
+            onTriggerAiTranslate = {
+                dismissMenuSheet()
+                triggerAiTranslationFromUi()
+            }
         )
         settingsSheet = sheet
         rootView.addView(
@@ -1562,18 +1919,23 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun applySettingsToUi(scrollAnchorChanged: Boolean = false) {
         val shell = activeShell
+        val titleTf = assets.getSystemTypefaceForWeight(800)
+        val secondaryTf = assets.getSystemTypefaceForWeight(700)
         if (shell != null) {
-            shell.titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, displaySettings.titleSizeSp.toFloat())
-            shell.albumView.setTextSize(TypedValue.COMPLEX_UNIT_SP, displaySettings.albumSizeSp.toFloat())
-            shell.artistView.setTextSize(TypedValue.COMPLEX_UNIT_SP, displaySettings.artistSizeSp.toFloat())
-            shell.titleView.typeface = assets.getSystemTypefaceForWeight(800)
-            shell.albumView.typeface = assets.getSystemTypefaceForWeight(700)
-            shell.artistView.typeface = assets.getSystemTypefaceForWeight(700)
+            shell.songHeader.setTypography(
+                titleSp = displaySettings.titleSizeSp,
+                albumSp = displaySettings.albumSizeSp,
+                artistSp = displaySettings.artistSizeSp,
+                titleTf = titleTf,
+                secondaryTf = secondaryTf
+            )
             updatePortraitHeaderMetrics(shell)
         }
         applyInsetsToActiveShell()
-        if (lyricListView.height > 0) {
-            applyLyricViewportPadding(lyricListView.height)
+        applyEmptyStateStyle()
+        val vh = lyricListView.height.takeIf { it > 0 } ?: lyricContainer.height
+        if (vh > 0) {
+            applyLyricViewportPadding(vh)
         }
         applyPerspectiveTransform()
         applyKeepScreenOnFlag()
@@ -1603,11 +1965,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                     displaySettings.artistSizeSp * 1.3f
                 ) * spScale + dp(8)
             ).roundToInt().coerceIn(dp(60), dp(112))
-        val coverLp = shell.coverView.layoutParams as? LinearLayout.LayoutParams
-        if (coverLp != null && (coverLp.width != targetCoverPx || coverLp.height != targetCoverPx)) {
-            coverLp.width = targetCoverPx
-            coverLp.height = targetCoverPx
-            shell.coverView.layoutParams = coverLp
+        if (portraitCompactCoverPx != targetCoverPx) {
+            portraitCompactCoverPx = targetCoverPx
+            shell.portraitStage?.requestLayout()
+            applyPortraitMorphFrame(refreshMarquee = portraitMorphAnimator?.isRunning != true)
         }
     }
 
@@ -1714,7 +2075,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         w.clearFlags(
             WindowManager.LayoutParams.FLAG_DIM_BEHIND
                 or WindowManager.LayoutParams.FLAG_FULLSCREEN
+                or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                or WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
         )
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         w.statusBarColor = Color.TRANSPARENT
         w.navigationBarColor = Color.TRANSPARENT
@@ -1758,6 +2122,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         syncDialogVisibility(PlaybackStateStore.isLyricsUiVisible)
         applyFullscreenFlag()
         applyHdrWindow()
+        updateSongHeaderMarqueeStates()
     }
 
     fun onPause() {
@@ -1769,10 +2134,15 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         waveAnimator.cancelAndReset(lyricListView)
         hdrHelper.release(dialog.window)
         backdropView.setPlaybackActive(active = false, playing = currentSnapshot.isPlaying)
+        updateSongHeaderMarqueeStates()
     }
 
     fun onDestroy() {
         isResumed = false
+        portraitMorphAnimator?.cancel()
+        portraitMorphAnimator = null
+        heroPlayScaleAnimator?.cancel()
+        heroPlayScaleAnimator = null
         handler.removeCallbacks(tickerRunnable)
         handler.removeCallbacks(chromeAutoHideRunnable)
         handler.removeCallbacks(blurResumeRunnable)
@@ -1801,7 +2171,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     override fun onQueueInvalidated() {
         handler.post {
-            if (showQueuePage && activeQueueTab == QueueTab.UP_NEXT) {
+            if (isQueuePage && activeQueueTab == QueueTab.UP_NEXT) {
                 refreshQueueTracks(reloadHistory = false)
             }
         }
@@ -1821,6 +2191,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                     scheduleChromeAutoHide()
                 }
                 applySettingsToUi(scrollAnchorChanged = false)
+                setActivePage(currentPage, animate = false)
+                updateHeroCoverPlayScale(currentSnapshot.isPlaying, animate = false)
                 updateLiveProgressAndHighlight(allowScroll = true)
                 lyricListView.post {
                     if (dialog.isShowing) {
@@ -1835,6 +2207,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             backdropView.setPlaybackActive(active = true, playing = currentSnapshot.isPlaying)
             applyHdrWindow()
             applyFullscreenFlag()
+            updateSongHeaderMarqueeStates()
             restartTickerIfNeeded()
         } else {
             dismissDialogOnly()
@@ -1842,49 +2215,163 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun dismissDialogOnly() {
+        portraitMorphAnimator?.cancel()
+        portraitMorphAnimator = null
+        heroPlayScaleAnimator?.cancel()
+        heroPlayScaleAnimator = null
+        portraitMorphListView = null
+        portraitMorphUsesCorner = false
         handler.removeCallbacks(tickerRunnable)
         handler.removeCallbacks(chromeAutoHideRunnable)
         handler.removeCallbacks(blurResumeRunnable)
         handler.removeCallbacks(recenterRunnable)
         waveAnimator.cancelAndReset(lyricListView)
+        dismissTranslatePopup()
         dismissMenuSheet()
         hdrHelper.release(dialog.window)
         backdropView.setPlaybackActive(active = false, playing = currentSnapshot.isPlaying)
         if (dialog.isShowing) {
             runCatching { dialog.dismiss() }
         }
+        updateSongHeaderMarqueeStates()
+    }
+
+    private fun updateSongHeaderMarqueeStates() {
+        activeShell?.songHeader?.setMarqueeActive(isResumed && dialog.isShowing)
     }
 
     private fun closeNeutronLyricsAndDismiss() {
         val nativeOpen = HookEntry.isNativeLyricsWidgetOpen() || PlaybackStateStore.isNativeLyricsOpen
         bypassedForCurrentOpen = false
-        setQueuePageVisible(false, animate = false)
         PlaybackStateStore.forceCloseOverlay()
         dismissDialogOnly()
+        setActivePage(NowPlayingPage.LYRICS, animate = false)
         if (nativeOpen) {
             PlaybackStateStore.closeNativeLyricsIfOpen(activity)
         }
     }
 
-    private fun setQueuePageVisible(visible: Boolean, animate: Boolean) {
-        val stateChanged = showQueuePage != visible
-        showQueuePage = visible
+    private fun morphLerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    private fun applyPortraitMorphFrame(refreshMarquee: Boolean) {
+        if (isLandscapeMode) return
+        val shell = activeShell ?: return
+        val stage = shell.portraitStage ?: return
+        val metaRow = shell.portraitMetaRow ?: return
+        val innerW = stage.width - stage.paddingLeft - stage.paddingRight
+        val innerH = stage.height - stage.paddingTop - stage.paddingBottom
+        val cover = shell.coverView
+        val heroFullSide = cover.width.toFloat()
+        if (innerW <= 0 || innerH <= 0 || heroFullSide <= 0f) return
+
+        val t = portraitMorphProgress.coerceIn(0f, 1f)
+        val bodyH = (shell.portraitControlsBody?.height?.takeIf { it > 0 }
+            ?: portraitControlsBodyHeightPx.takeIf { it > 0 }
+            ?: dp(248)).toFloat()
+        val metaH = (metaRow.height.takeIf { it > 0 } ?: dp(68)).toFloat()
+        val compactSide = portraitCompactCoverPx.toFloat().coerceAtLeast(dpF(60f))
+        val compactHeaderH = maxOf(compactSide, metaH)
+
+        // Hero Cover Page geometry (`t = 0f`)
+        val heroSide = heroFullSide * currentHeroPlayScale
+        val heroMetaY = (innerH - bodyH - metaH - dpF(8f)).coerceAtLeast(compactHeaderH + dpF(8f))
+        val heroRegionTop = dpF(8f)
+        val heroRegionH = (heroMetaY - dpF(12f) - heroRegionTop).coerceAtLeast(heroSide)
+        val heroX = (innerW - heroSide) * 0.5f
+        val heroY = heroRegionTop + (heroRegionH - heroSide) * 0.5f
+
+        // Compact Top Header geometry (`t = 1f`)
+        val compactX = dpF(32f)
+        val compactY = ((compactHeaderH - compactSide) * 0.5f).coerceAtLeast(0f)
+        val compactMetaY = ((compactHeaderH - metaH) * 0.5f).coerceAtLeast(0f)
+        val compactShiftX = compactSide + dpF(10f)
+
+        val curSide = morphLerp(heroSide, compactSide, t)
+        val scale = (curSide / heroFullSide).coerceAtLeast(0.05f)
+        cover.pivotX = 0f
+        cover.pivotY = 0f
+        cover.scaleX = scale
+        cover.scaleY = scale
+        cover.translationX = morphLerp(heroX, compactX, t)
+        cover.translationY = morphLerp(heroY, compactY, t)
+        cover.elevation = morphLerp(dpF(18f), dpF(2f), t)
+        cover.setCornerRadiusDp(morphLerp(12f, 5f, t) / scale)
+
+        metaRow.translationY = morphLerp(heroMetaY, compactMetaY, t)
+        val curShiftX = compactShiftX * t
+        shell.songHeader.translationX = curShiftX
+        shell.songHeader.setViewportRightTrimPx(curShiftX, refreshMarquee = refreshMarquee)
+
+        val listView = portraitMorphListView
+        if (listView != null) {
+            if (portraitMorphOpening) {
+                listView.alpha = ((t - 0.16f) / 0.84f).coerceIn(0f, 1f)
+                listView.translationY = (1f - t) * dpF(42f)
+            } else {
+                listView.alpha = ((t - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                listView.translationY = (1f - t) * dpF(28f)
+            }
+        }
+        if (portraitMorphUsesCorner) {
+            val corner = shell.portraitCornerActions
+            if (corner != null) {
+                if (portraitMorphOpening) {
+                    corner.alpha = ((t - 0.32f) / 0.68f).coerceIn(0f, 1f)
+                    corner.translationY = (1f - t) * dpF(14f)
+                } else {
+                    corner.alpha = ((t - 0.45f) / 0.55f).coerceIn(0f, 1f)
+                    corner.translationY = (1f - t) * dpF(12f)
+                }
+            }
+        }
+    }
+
+    private fun setActivePage(page: NowPlayingPage, animate: Boolean) {
+        dismissTranslatePopup()
+        val prevPage = currentPage
+        val stateChanged = prevPage != page
+        currentPage = page
         val shell = activeShell
         if (shell != null) {
             updateFooterPageIcons(shell, currentPalette.onBackground)
-            shell.portraitCornerActions?.visibility = if (visible) View.GONE else View.VISIBLE
-            shell.landscapeCornerActions?.visibility = if (visible) View.GONE else View.VISIBLE
+            shell.landscapeCornerActions?.visibility = if (page == NowPlayingPage.LYRICS) View.VISIBLE else View.GONE
+
             if (!isLandscapeMode) {
-                if (visible) {
-                    handler.removeCallbacks(chromeAutoHideRunnable)
-                    setPortraitChromeVisible(true, animate = true)
+                when (page) {
+                    NowPlayingPage.COVER -> {
+                        handler.removeCallbacks(chromeAutoHideRunnable)
+                        setPortraitChromeVisible(true, animate = stateChanged && animate)
+                    }
+                    NowPlayingPage.QUEUE -> {
+                        handler.removeCallbacks(chromeAutoHideRunnable)
+                        setPortraitChromeVisible(true, animate = stateChanged && animate)
+                    }
+                    NowPlayingPage.LYRICS -> {
+                        setPortraitChromeVisible(true, animate = stateChanged && animate)
+                        scheduleChromeAutoHide()
+                    }
+                }
+            } else {
+                val rootRow = shell.root as? LinearLayout
+                val leftCol = shell.landscapeLeftCol
+                val rightBox = shell.landscapeRightBox
+                if (page == NowPlayingPage.COVER) {
+                    rightBox?.visibility = View.GONE
+                    rootRow?.gravity = Gravity.CENTER
+                    if (leftCol != null) {
+                        val availW = rootView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
+                        val targetW = (availW * 0.55f).toInt().coerceIn(dp(340), dp(480))
+                        leftCol.layoutParams = LinearLayout.LayoutParams(targetW, ViewGroup.LayoutParams.MATCH_PARENT)
+                    }
                 } else {
-                    scheduleChromeAutoHide()
+                    rightBox?.visibility = View.VISIBLE
+                    rootRow?.gravity = Gravity.CENTER_VERTICAL
+                    leftCol?.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.40f)
                 }
             }
         }
 
-        if (visible) {
+        if (page == NowPlayingPage.QUEUE) {
             updateQueueListInsets()
             refreshQueueTracks()
             updateQueueModeButtons()
@@ -1892,59 +2379,318 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             updateQueueListInsets()
         }
 
-        val incoming = if (visible) queueContainer else lyricContainer
-        val outgoing = if (visible) lyricContainer else queueContainer
-
-        incoming.animate().cancel()
-        outgoing.animate().cancel()
-
-        if (!animate || !stateChanged || !dialog.isShowing) {
-            outgoing.visibility = View.GONE
-            outgoing.alpha = 1f
-            outgoing.translationY = 0f
-            incoming.visibility = View.VISIBLE
-            incoming.alpha = 1f
-            incoming.translationY = 0f
-            return
+        if (page == NowPlayingPage.COVER && !isLandscapeMode) {
+            updateHeroCoverPlayScale(currentSnapshot.isPlaying, animate = false)
         }
+        updateSongHeaderMarqueeStates()
 
-        val shiftPx = dpF(16f)
-        outgoing.animate()
-            .alpha(0f)
-            .translationY(if (visible) -shiftPx else shiftPx)
-            .setDuration(180L)
-            .setInterpolator(DecelerateInterpolator())
-            .withEndAction {
-                if (showQueuePage == visible) {
+        if (!isLandscapeMode) {
+            lyricContainer.animate().cancel()
+            queueContainer.animate().cancel()
+            shell?.portraitCornerActions?.animate()?.cancel()
+
+            if (!animate || !stateChanged || !dialog.isShowing) {
+                portraitMorphAnimator?.cancel()
+                portraitMorphAnimator = null
+                portraitMorphListView = null
+                portraitMorphUsesCorner = false
+                portraitMorphProgress = if (page == NowPlayingPage.COVER) 0f else 1f
+
+                lyricContainer.visibility = if (page == NowPlayingPage.LYRICS) View.VISIBLE else View.GONE
+                lyricContainer.alpha = 1f
+                lyricContainer.translationY = 0f
+
+                queueContainer.visibility = if (page == NowPlayingPage.QUEUE) View.VISIBLE else View.GONE
+                queueContainer.alpha = 1f
+                queueContainer.translationY = 0f
+
+                shell?.portraitCornerActions?.let { c ->
+                    c.visibility = if (page == NowPlayingPage.LYRICS) View.VISIBLE else View.GONE
+                    c.alpha = 1f
+                    c.translationY = 0f
+                }
+                applyPortraitMorphFrame(refreshMarquee = true)
+                return
+            }
+
+            if (page == NowPlayingPage.COVER) {
+                // LYRICS / QUEUE -> COVER: shrink list out smoothly as cover expands into center
+                portraitMorphAnimator?.cancel()
+                val outgoingList = if (prevPage == NowPlayingPage.QUEUE) queueContainer else lyricContainer
+                val otherList = if (prevPage == NowPlayingPage.QUEUE) lyricContainer else queueContainer
+                otherList.visibility = View.GONE
+                otherList.alpha = 1f
+                otherList.translationY = 0f
+                outgoingList.visibility = View.VISIBLE
+                val hadCorner = prevPage == NowPlayingPage.LYRICS
+                shell?.portraitCornerActions?.let { c ->
+                    if (!hadCorner) {
+                        c.visibility = View.GONE
+                        c.alpha = 1f
+                        c.translationY = 0f
+                    }
+                }
+                portraitMorphListView = outgoingList
+                portraitMorphUsesCorner = hadCorner
+                portraitMorphOpening = false
+
+                val start = portraitMorphProgress
+                portraitMorphAnimator = ValueAnimator.ofFloat(start, 0f).apply {
+                    duration = (500L * start).toLong().coerceIn(200L, 500L)
+                    interpolator = appleMorphInterpolator
+                    var cancelled = false
+                    addUpdateListener { anim ->
+                        portraitMorphProgress = anim.animatedValue as Float
+                        applyPortraitMorphFrame(refreshMarquee = false)
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: Animator) {
+                            cancelled = true
+                        }
+
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (!cancelled) {
+                                portraitMorphAnimator = null
+                                portraitMorphProgress = 0f
+                                portraitMorphListView = null
+                                portraitMorphUsesCorner = false
+                                outgoingList.visibility = View.GONE
+                                outgoingList.alpha = 1f
+                                outgoingList.translationY = 0f
+                                shell?.portraitCornerActions?.let { c ->
+                                    c.visibility = View.GONE
+                                    c.alpha = 1f
+                                    c.translationY = 0f
+                                }
+                                applyPortraitMorphFrame(refreshMarquee = true)
+                            }
+                        }
+                    })
+                    start()
+                }
+            } else if (portraitMorphProgress < 0.999f) {
+                // COVER -> LYRICS / QUEUE: shrink cover cleanly into top header as list glides in
+                portraitMorphAnimator?.cancel()
+                val targetList = if (page == NowPlayingPage.QUEUE) queueContainer else lyricContainer
+                val otherList = if (page == NowPlayingPage.QUEUE) lyricContainer else queueContainer
+                otherList.visibility = View.GONE
+                otherList.alpha = 1f
+                otherList.translationY = 0f
+                targetList.visibility = View.VISIBLE
+                val showCorner = page == NowPlayingPage.LYRICS
+                shell?.portraitCornerActions?.let { c ->
+                    c.visibility = if (showCorner) View.VISIBLE else View.GONE
+                    c.alpha = if (showCorner) 0f else 1f
+                    c.translationY = 0f
+                }
+                if (page == NowPlayingPage.LYRICS && !isManualScrolling) {
+                    val focusPos = currentTargetFocusAdapterPos()
+                    if (focusPos >= 0 && lyricListView.height > 0) {
+                        scrollToLineAnchored(focusPos, smooth = false)
+                    }
+                }
+                portraitMorphListView = targetList
+                portraitMorphUsesCorner = showCorner
+                portraitMorphOpening = true
+                applyPortraitMorphFrame(refreshMarquee = false)
+
+                val start = portraitMorphProgress
+                portraitMorphAnimator = ValueAnimator.ofFloat(start, 1f).apply {
+                    duration = (500L * (1f - start)).toLong().coerceIn(200L, 500L)
+                    interpolator = appleMorphInterpolator
+                    var cancelled = false
+                    addUpdateListener { anim ->
+                        portraitMorphProgress = anim.animatedValue as Float
+                        applyPortraitMorphFrame(refreshMarquee = false)
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: Animator) {
+                            cancelled = true
+                        }
+
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (!cancelled) {
+                                portraitMorphAnimator = null
+                                portraitMorphProgress = 1f
+                                portraitMorphListView = null
+                                portraitMorphUsesCorner = false
+                                targetList.alpha = 1f
+                                targetList.translationY = 0f
+                                shell?.portraitCornerActions?.let { c ->
+                                    c.alpha = 1f
+                                    c.translationY = 0f
+                                }
+                                applyPortraitMorphFrame(refreshMarquee = true)
+                            }
+                        }
+                    })
+                    start()
+                }
+            } else {
+                // LYRICS <-> QUEUE at settled top header
+                portraitMorphProgress = 1f
+                portraitMorphListView = null
+                portraitMorphUsesCorner = false
+                applyPortraitMorphFrame(refreshMarquee = false)
+
+                val incoming = if (page == NowPlayingPage.QUEUE) queueContainer else lyricContainer
+                val outgoing = if (page == NowPlayingPage.QUEUE) lyricContainer else queueContainer
+                val shiftPx = dpF(18f)
+
+                if (page == NowPlayingPage.LYRICS && !isManualScrolling) {
+                    val focusPos = currentTargetFocusAdapterPos()
+                    if (focusPos >= 0 && lyricListView.height > 0) {
+                        scrollToLineAnchored(focusPos, smooth = false)
+                    }
+                }
+
+                incoming.visibility = View.VISIBLE
+                incoming.alpha = 0f
+                incoming.translationY = shiftPx
+                incoming.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(260L)
+                    .setInterpolator(appleMorphInterpolator)
+                    .start()
+
+                if (outgoing.visibility == View.VISIBLE) {
+                    outgoing.animate()
+                        .alpha(0f)
+                        .translationY(-dpF(14f))
+                        .setDuration(200L)
+                        .setInterpolator(appleMorphInterpolator)
+                        .withEndAction {
+                            val expected = if (currentPage == NowPlayingPage.QUEUE) queueContainer else lyricContainer
+                            if (outgoing !== expected || currentPage == NowPlayingPage.COVER) {
+                                outgoing.visibility = View.GONE
+                                outgoing.alpha = 1f
+                                outgoing.translationY = 0f
+                            }
+                        }
+                        .start()
+                } else {
                     outgoing.visibility = View.GONE
                     outgoing.alpha = 1f
                     outgoing.translationY = 0f
                 }
-            }
-            .start()
 
-        incoming.visibility = View.VISIBLE
-        incoming.alpha = 0f
-        incoming.translationY = if (visible) shiftPx else -shiftPx
-        incoming.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(260L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
+                shell?.portraitCornerActions?.let { c ->
+                    if (page == NowPlayingPage.LYRICS) {
+                        c.visibility = View.VISIBLE
+                        c.alpha = 0f
+                        c.translationY = dpF(8f)
+                        c.animate()
+                            .alpha(1f)
+                            .translationY(0f)
+                            .setDuration(200L)
+                            .setInterpolator(appleMorphInterpolator)
+                            .start()
+                    } else if (c.visibility == View.VISIBLE) {
+                        c.animate()
+                            .alpha(0f)
+                            .setDuration(150L)
+                            .setInterpolator(appleMorphInterpolator)
+                            .withEndAction {
+                                if (currentPage != NowPlayingPage.LYRICS) {
+                                    c.visibility = View.GONE
+                                    c.alpha = 1f
+                                    c.translationY = 0f
+                                }
+                            }
+                            .start()
+                    } else {
+                        c.visibility = View.GONE
+                    }
+                }
+            }
+            return
+        }
+
+        // Landscape mode transitions (Left column always holds Cover/Meta/Controls; right slot swaps Lyrics/Queue)
+        val targetView: View? = when (page) {
+            NowPlayingPage.COVER -> null
+            NowPlayingPage.QUEUE -> queueContainer
+            NowPlayingPage.LYRICS -> lyricContainer
+        }
+        val allPages = listOf(lyricContainer, queueContainer)
+        for (v in allPages) {
+            v.animate().cancel()
+        }
+        if (!animate || !stateChanged || !dialog.isShowing) {
+            for (v in allPages) {
+                if (v === targetView) {
+                    v.visibility = View.VISIBLE
+                    v.alpha = 1f
+                    v.translationY = 0f
+                } else {
+                    v.visibility = View.GONE
+                    v.alpha = 1f
+                    v.translationY = 0f
+                }
+            }
+            return
+        }
+
+        val shiftPx = dpF(16f)
+        for (v in allPages) {
+            if (v === targetView) {
+                v.visibility = View.VISIBLE
+                v.alpha = 0f
+                v.translationY = shiftPx
+                v.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(260L)
+                    .setInterpolator(appleMorphInterpolator)
+                    .start()
+            } else if (v.visibility == View.VISIBLE) {
+                v.animate()
+                    .alpha(0f)
+                    .translationY(-shiftPx)
+                    .setDuration(180L)
+                    .setInterpolator(appleMorphInterpolator)
+                    .withEndAction {
+                        val activeTarget: View? = when (currentPage) {
+                            NowPlayingPage.COVER -> null
+                            NowPlayingPage.QUEUE -> queueContainer
+                            NowPlayingPage.LYRICS -> lyricContainer
+                        }
+                        if (v !== activeTarget) {
+                            v.visibility = View.GONE
+                            v.alpha = 1f
+                            v.translationY = 0f
+                        }
+                    }
+                    .start()
+            } else {
+                v.visibility = View.GONE
+                v.alpha = 1f
+                v.translationY = 0f
+            }
+        }
     }
 
     private fun updateFooterPageIcons(shell: ShellRefs, onBg: Int) {
-        if (showQueuePage) {
-            shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyrics", 28f, 28f)
-            shell.footerLyricsBtn.setTint(onBg, 0.72f)
-            shell.footerQueueBtn.setDrawable("ic_nowplaying_queueon", 28f, 28f)
-            shell.footerQueueBtn.setTint(onBg, 0.94f)
-        } else {
-            shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyricson", 28f, 28f)
-            shell.footerLyricsBtn.setTint(onBg, 0.94f)
-            shell.footerQueueBtn.setDrawable("ic_nowplaying_queue", 28f, 28f)
-            shell.footerQueueBtn.setTint(onBg, 0.72f)
+        when (currentPage) {
+            NowPlayingPage.COVER -> {
+                shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyrics", 28f, 28f)
+                shell.footerLyricsBtn.setTint(onBg, 0.65f)
+                shell.footerQueueBtn.setDrawable("ic_nowplaying_queue", 28f, 28f)
+                shell.footerQueueBtn.setTint(onBg, 0.65f)
+            }
+            NowPlayingPage.QUEUE -> {
+                shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyrics", 28f, 28f)
+                shell.footerLyricsBtn.setTint(onBg, 0.72f)
+                shell.footerQueueBtn.setDrawable("ic_nowplaying_queueon", 28f, 28f)
+                shell.footerQueueBtn.setTint(onBg, 0.94f)
+            }
+            NowPlayingPage.LYRICS -> {
+                shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyricson", 28f, 28f)
+                shell.footerLyricsBtn.setTint(onBg, 0.94f)
+                shell.footerQueueBtn.setDrawable("ic_nowplaying_queue", 28f, 28f)
+                shell.footerQueueBtn.setTint(onBg, 0.72f)
+            }
         }
         shell.footerAirplayBtn.setTint(onBg, 0.72f)
     }
@@ -2176,9 +2922,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun updateQueueListInsets() {
-        val bottomPad = if (!isLandscapeMode && showQueuePage) {
-            val cornerSubtract = activeShell?.portraitCornerActions?.height?.takeIf { it > 0 } ?: 0
-            (portraitChromeHeightPx - cornerSubtract).coerceAtLeast(dp(180)) + dp(10)
+        val bottomPad = if (!isLandscapeMode && isQueuePage) {
+            val base = portraitControlsBodyHeightPx.takeIf { it > 0 } ?: dp(248)
+            (base + dp(12)).coerceAtLeast(dp(180))
         } else {
             dp(14)
         }
@@ -2187,6 +2933,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun updateQueueModeButtons() {
         val shuffleOn = currentSnapshot.shuffleEnabled
+        queueShuffleIcon.setDrawable("nowplaying_shuffle", 38f, 38f)
         (queueShufflePill.background as? GradientDrawable)?.setColor(
             if (shuffleOn) 0xF0FFFFFF.toInt() else 0x28FFFFFF
         )
@@ -2196,28 +2943,23 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         val repeatActive = repeatMode != RepeatMode.OFF
         queueRepeatIcon.setDrawable(
             when (repeatMode) {
-                RepeatMode.ONE -> "ic_nowplaying_repeatone"
-                RepeatMode.ALL -> "ic_nowplaying_repeat"
-                RepeatMode.OFF -> "ic_nowplaying_repeat"
+                RepeatMode.ONE -> "nowplaying_repeatone"
+                RepeatMode.ALL, RepeatMode.OFF -> "nowplaying_repeat"
             },
-            24f,
-            24f
+            38f,
+            38f
         )
         (queueRepeatPill.background as? GradientDrawable)?.setColor(
             if (repeatActive) 0xF0FFFFFF.toInt() else 0x28FFFFFF
         )
         queueRepeatIcon.setTint(if (repeatActive) 0xFF1A1A1A.toInt() else 0xF0FFFFFF.toInt(), 1.0f)
 
+        queueAutoPlayIcon.setDrawable("nowplaying_autoplay", 38f, 38f)
         (queueAutoPlayPill.background as? GradientDrawable)?.setColor(
-            if (repeatActive) 0x30FFFFFF else 0x1CFFFFFF
-        )
-        queueAutoPlayIcon.setDrawable(
-            if (repeatActive) "ic_nowplaying_autoplay_on" else "ic_nowplaying_autoplay",
-            24f,
-            24f
+            if (repeatActive) 0xF0FFFFFF.toInt() else 0x28FFFFFF
         )
         queueAutoPlayIcon.setTint(
-            if (repeatActive) 0xF0FFFFFF.toInt() else 0x80FFFFFF.toInt(),
+            if (repeatActive) 0xFF1A1A1A.toInt() else 0xF0FFFFFF.toInt(),
             1.0f
         )
     }
@@ -2243,7 +2985,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         when (activeQueueTab) {
             QueueTab.HISTORY -> {
                 queueListView.dragEnabled = false
-                val hist = rawHistoryItems
+                val hist = rawHistoryItems.filterNot {
+                    LyricResolver.isPlaceholderTrackMeta(it.title, it.artist, it.filePath)
+                }
                 queueAdapter.submit(hist.map { QueueDisplayRow.TrackRow(it) }, showDrag = false)
                 queueEmptyView.text = "暂无播放历史"
                 queueEmptyView.visibility = if (hist.isEmpty()) View.VISIBLE else View.GONE
@@ -2268,33 +3012,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun applyPaletteToShell(shell: ShellRefs, p: HalcyonPalette) {
         rootView.setBackgroundColor(p.middle)
-        val scrimColor = p.bottom
-        shell.portraitChromeContainer?.background = PaintDrawable().apply {
-            shape = RectShape()
-            shaderFactory = object : ShapeDrawable.ShaderFactory() {
-                override fun resize(width: Int, height: Int): Shader {
-                    return LinearGradient(
-                        0f,
-                        0f,
-                        0f,
-                        height.toFloat().coerceAtLeast(1f),
-                        intArrayOf(
-                            0x00000000,
-                            HalcyonPalette.withAlpha(scrimColor, 0.56f),
-                            HalcyonPalette.withAlpha(scrimColor, 0.92f),
-                            HalcyonPalette.withAlpha(scrimColor, 0.98f),
-                            HalcyonPalette.withAlpha(scrimColor, 1.00f)
-                        ),
-                        floatArrayOf(0f, 0.16f, 0.30f, 0.48f, 1.0f),
-                        Shader.TileMode.CLAMP
-                    )
-                }
-            }
-        }
+        shell.portraitChromeContainer?.background = null
         val onBg = p.onBackground
-        shell.titleView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.96f))
-        shell.albumView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.66f))
-        shell.artistView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.72f))
+        shell.songHeader.setContentColor(onBg, albumAlpha = 0.66f)
         shell.timeCurrentView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
         shell.timeTotalView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
         shell.qualityChipText.setTextColor(HalcyonPalette.withAlpha(onBg, 0.72f))
@@ -2333,6 +3053,45 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
     }
 
+    private fun updateHeroCoverPlayScale(playing: Boolean, animate: Boolean) {
+        val target = if (playing) 1.0f else 0.85f
+        val changed = lastHeroPlayingScale != playing
+        if (!changed && !animate) return
+        lastHeroPlayingScale = playing
+        heroPlayScaleAnimator?.cancel()
+        heroPlayScaleAnimator = null
+        val shouldAnimate = animate && changed && dialog.isShowing && !isLandscapeMode && portraitMorphProgress < 0.99f
+        if (shouldAnimate) {
+            val start = currentHeroPlayScale
+            heroPlayScaleAnimator = ValueAnimator.ofFloat(start, target).apply {
+                duration = 360L
+                interpolator = appleMorphInterpolator
+                var cancelled = false
+                addUpdateListener { anim ->
+                    currentHeroPlayScale = anim.animatedValue as Float
+                    applyPortraitMorphFrame(refreshMarquee = false)
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                    }
+
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (!cancelled) {
+                            heroPlayScaleAnimator = null
+                            currentHeroPlayScale = target
+                            applyPortraitMorphFrame(refreshMarquee = false)
+                        }
+                    }
+                })
+                start()
+            }
+        } else {
+            currentHeroPlayScale = target
+            applyPortraitMorphFrame(refreshMarquee = false)
+        }
+    }
+
     private fun applySnapshot(snapshot: PlaybackSnapshot, forceScroll: Boolean) {
         val shell = activeShell ?: return
         val trackChanged = snapshot.guid != currentSnapshot.guid || snapshot.title != currentSnapshot.title
@@ -2340,40 +3099,41 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         val lyricsChanged = snapshot.lyrics !== currentSnapshot.lyrics
         currentSnapshot = snapshot
 
-        shell.titleView.text = snapshot.title.ifBlank { "未播放歌曲" }
-        if (snapshot.album.isNotBlank()) {
-            shell.albumView.text = snapshot.album
-            shell.albumView.visibility = View.VISIBLE
-        } else {
-            shell.albumView.text = ""
-            shell.albumView.visibility = View.GONE
-        }
-        shell.artistView.text = snapshot.artist.ifBlank { "Neutron Music Player" }
+        val titleDisplay = snapshot.title.ifBlank { "未播放歌曲" }
+        val artistDisplay = snapshot.artist.ifBlank { "Neutron Music Player" }
+        shell.songHeader.setContent(titleDisplay, snapshot.album, artistDisplay)
         updatePortraitHeaderMetrics(shell)
+        updateHeroCoverPlayScale(
+            snapshot.isPlaying,
+            animate = dialog.isShowing && !isLandscapeMode && portraitMorphProgress < 0.99f
+        )
         if (trackChanged) {
             val offsetKey = LyricSettingsStore.trackOffsetKey(snapshot.guid, snapshot.title, snapshot.artist)
             currentTrackOffsetKey = offsetKey
             trackOffsetMs = settingsStore.getTrackOffsetMs(offsetKey)
         }
         if (trackChanged && dialog.isShowing) {
-            val headerViews = listOfNotNull(
-                shell.coverView,
-                shell.titleView,
-                shell.albumView.takeIf { it.visibility == View.VISIBLE },
-                shell.artistView
-            )
+            val headerViews = listOf(shell.coverView, shell.songHeader)
             for (v in headerViews) {
                 v.animate().cancel()
                 v.alpha = 0.40f
-                v.scaleX = 0.96f
-                v.scaleY = 0.96f
-                v.animate()
-                    .alpha(1f)
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .setDuration(240L)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
+                if (isLandscapeMode) {
+                    v.scaleX = 0.96f
+                    v.scaleY = 0.96f
+                    v.animate()
+                        .alpha(1f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(240L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                } else {
+                    v.animate()
+                        .alpha(1f)
+                        .setDuration(240L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                }
             }
         }
         shell.btnPlayPause.setDrawable(
@@ -2388,7 +3148,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         updateHeaderFavoriteState(shell, currentPalette.onBackground)
         updateQueueModeButtons()
 
-        if ((trackChanged || shuffleChanged) && showQueuePage) {
+        if ((trackChanged || shuffleChanged) && isQueuePage) {
             if (trackChanged) {
                 refreshQueueTracks(reloadHistory = true)
             } else if (!PlaybackStateStore.isShuffleTransitionInProgress()) {
@@ -2434,7 +3194,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private fun restartTickerIfNeeded() {
         handler.removeCallbacks(tickerRunnable)
         if (isResumed && dialog.isShowing && currentSnapshot.isPlaying) {
-            val interval = if (currentSnapshot.lyrics.synced && (activeLineIndex >= 0 || adapter.hasActiveInterlude())) 16L else 80L
+            val interval = if (currentSnapshot.lyrics.synced &&
+                (activeLineIndex >= 0 || adapter.getActiveLineIndices().isNotEmpty() || adapter.hasActiveInterlude())
+            ) 16L else 80L
             handler.postDelayed(tickerRunnable, interval)
         }
     }
@@ -2459,21 +3221,28 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         if (lines.isEmpty() || !currentSnapshot.lyrics.synced) return
 
         val lyricPosMs = (posMs - trackOffsetMs).coerceAtLeast(0L)
+        val endTimes = adapter.getEndTimesMs()
         val targetInterlude = adapter.findActiveInterlude(lyricPosMs)
-        val rawLineIdx = PlaybackStateStore.findActiveLineIndex(lines, lyricPosMs)
+        val rawLineIdx = PlaybackStateStore.findActiveLineIndex(lines, lyricPosMs, endTimes)
         val visualLineIdx = if (targetInterlude != null) -1 else rawLineIdx
+        val activeIndices = computeActiveLineIndices(lines, endTimes, visualLineIdx, lyricPosMs, targetInterlude != null)
         val focusAdapterPos = if (targetInterlude != null) {
             targetInterlude.nextLineIndex
         } else if (rawLineIdx >= 0) {
-            rawLineIdx
+            var earliestSameTs = rawLineIdx
+            while (earliestSameTs > 0 && lines[earliestSameTs - 1].timeMs == lines[rawLineIdx].timeMs) {
+                earliestSameTs--
+            }
+            earliestSameTs
         } else {
             -1
         }
 
         val focusChanged = focusAdapterPos != activeFocusAdapterPos || adapter.currentInterlude() != targetInterlude
+        val activeSetChanged = activeIndices != adapter.getActiveLineIndices()
         activeLineIndex = visualLineIdx
         activeFocusAdapterPos = focusAdapterPos
-        adapter.updatePlaybackState(lyricPosMs, visualLineIdx, targetInterlude)
+        adapter.updatePlaybackState(lyricPosMs, visualLineIdx, activeIndices, targetInterlude)
 
         val shouldAutoScroll = !isManualScrolling && SystemClock.uptimeMillis() >= userScrollingUntilMs
         if (focusChanged) {
@@ -2481,14 +3250,16 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 scrollToLineAnchored(focusAdapterPos, smooth = !allowScroll)
             }
         } else {
-            dispatchVisibleWordProgress(lyricPosMs, visualLineIdx, targetInterlude)
+            if (!activeSetChanged) {
+                dispatchVisibleWordProgress(lyricPosMs, activeIndices, targetInterlude)
+            }
             if (allowScroll && dialog.isShowing && focusAdapterPos >= 0 && shouldAutoScroll) {
                 scrollToLineAnchored(focusAdapterPos, smooth = false)
             }
         }
     }
 
-    private fun dispatchVisibleWordProgress(posMs: Long, activeLineIdx: Int, interlude: LyricInterlude?) {
+    private fun dispatchVisibleWordProgress(posMs: Long, activeIndices: Set<Int>, interlude: LyricInterlude?) {
         val count = lyricListView.childCount
         for (i in 0 until count) {
             val child = lyricListView.getChildAt(i) ?: continue
@@ -2498,7 +3269,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 continue
             }
             val holder = tag as? RowHolder ?: continue
-            if (holder.boundLineIndex == activeLineIdx) {
+            if (holder.boundLineIndex in activeIndices) {
                 if (holder.wordView.visibility == View.VISIBLE) {
                     holder.wordView.updatePlaybackTime(posMs, active = true)
                 }
@@ -2556,6 +3327,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         private var interludes: List<LyricInterlude> = emptyList()
         private var activeInterlude: LyricInterlude? = null
         private var activeLineIdx: Int = -1
+        private var activeLineIndices: Set<Int> = emptySet()
         private var isSyncedLyrics: Boolean = true
         private var contentColor: Int = Color.WHITE
         private var isPlaying: Boolean = false
@@ -2565,6 +3337,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         private var compactLandscape: Boolean = false
         private var currentPosMs: Long = 0L
 
+        fun getEndTimesMs(): LongArray = endTimesMs
+        fun getActiveLineIndices(): Set<Int> = activeLineIndices
         fun currentInterlude(): LyricInterlude? = activeInterlude
         fun hasActiveInterlude(): Boolean = activeInterlude != null
         fun findActiveInterlude(posMs: Long): LyricInterlude? = interludes.firstOrNull { it.isActiveAt(posMs) }
@@ -2602,20 +3376,27 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         fun submit(newItems: List<LyricLine>, active: Int, playing: Boolean, synced: Boolean) {
             items = newItems
             isSyncedLyrics = synced
-            endTimesMs = LongArray(newItems.size) { i ->
-                resolvePrimaryLineEndMs(newItems[i], newItems.getOrNull(i + 1))
-            }
+            endTimesMs = computeLineEndTimes(newItems)
             interludes = if (synced && newItems.isNotEmpty()) computeLyricInterludes(newItems) else emptyList()
             activeInterlude = null
             activeLineIdx = active
+            activeLineIndices = if (active in newItems.indices) setOf(active) else emptySet()
             isPlaying = playing
             notifyDataSetChanged()
         }
 
-        fun updatePlaybackState(posMs: Long, activeLine: Int, interlude: LyricInterlude?) {
+        fun updatePlaybackState(
+            posMs: Long,
+            activeLine: Int,
+            activeIndices: Set<Int>,
+            interlude: LyricInterlude?
+        ) {
             currentPosMs = posMs
-            val changed = activeLineIdx != activeLine || activeInterlude != interlude
+            val changed = activeLineIdx != activeLine ||
+                activeLineIndices != activeIndices ||
+                activeInterlude != interlude
             activeLineIdx = activeLine
+            activeLineIndices = activeIndices
             activeInterlude = interlude
             if (changed) {
                 notifyDataSetChanged()
@@ -2699,7 +3480,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 dotsView.setPadding(padH, dp(6), padH, dp(10))
                 val gap = activeInterlude
                 if (gap != null) {
-                    dotsView.bind(gap, currentPosMs, contentColor, settings.lyricAlign)
+                    val interludeAlign = resolveDuetAlign(items.getOrNull(gap.nextLineIndex)?.agent)
+                    dotsView.bind(gap, currentPosMs, contentColor, interludeAlign)
                     dotsView.onSeekGap = { targetMs ->
                         if (settings.clickSeek) {
                             clearManualScrollLock()
@@ -2762,20 +3544,15 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                     setLineSpacing(0f, 1.0f)
                 }
 
-                root.addView(romaTopTv)
-                root.addView(mainTv)
-                root.addView(
-                    wordView,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                )
-                root.addView(romaBottomTv)
-                root.addView(transTv)
-                root.addView(
-                    bgWordView,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                )
-                root.addView(bgStaticTv)
-                root.addView(bgTransTv)
+                val matchWrap = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                root.addView(romaTopTv, LinearLayout.LayoutParams(matchWrap))
+                root.addView(mainTv, LinearLayout.LayoutParams(matchWrap))
+                root.addView(wordView, LinearLayout.LayoutParams(matchWrap))
+                root.addView(romaBottomTv, LinearLayout.LayoutParams(matchWrap))
+                root.addView(transTv, LinearLayout.LayoutParams(matchWrap))
+                root.addView(bgWordView, LinearLayout.LayoutParams(matchWrap))
+                root.addView(bgStaticTv, LinearLayout.LayoutParams(matchWrap))
+                root.addView(bgTransTv, LinearLayout.LayoutParams(matchWrap))
 
                 holder = RowHolder(
                     romaTop = romaTopTv,
@@ -2805,9 +3582,14 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
             val line = items[lineIdx]
             val endMs = endTimesMs.getOrElse(lineIdx) { line.timeMs + 4000L }
-            val isActive = lineIdx == activeLineIdx
+            val isActive = lineIdx in activeLineIndices
             val anchor = anchorAdapterPos()
-            val dist = if (anchor >= 0) abs(position - anchor) else 1
+            val dist = when {
+                isActive -> 0
+                activeLineIndices.isNotEmpty() -> activeLineIndices.minOf { abs(lineIdx - it) }
+                anchor >= 0 -> abs(position - anchor)
+                else -> 1
+            }
 
             val effectiveAlign = resolveDuetAlign(line.agent)
             val gravityMode = gravityForAlign(effectiveAlign)
@@ -2833,8 +3615,11 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 if (settings.fontWeight >= 700) 600 else settings.fontWeight
             )
 
-            // Primary lyric text / karaoke word sweep
-            if (isSyncedLyrics) {
+            // Primary lyric text / karaoke word sweep (hide cleanly for accompaniment-only x-bg lines)
+            if (line.text.isBlank() && !line.backgroundText.isNullOrBlank()) {
+                holder.main.visibility = View.GONE
+                holder.wordView.visibility = View.GONE
+            } else if (isSyncedLyrics) {
                 holder.main.visibility = View.GONE
                 holder.wordView.visibility = View.VISIBLE
                 holder.wordView.onWordClick = { wordBeginMs ->
@@ -2911,8 +3696,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             if (bgText != null && isSyncedLyrics && line.backgroundWords.isNotEmpty()) {
                 holder.bgStatic.visibility = View.GONE
                 holder.bgWordView.visibility = View.VISIBLE
-                val bgStart = line.backgroundWords.first().beginMs
-                val bgEnd = line.backgroundWords.maxOfOrNull { it.endMs } ?: endMs
+                val bgStart = line.backgroundStartMs.takeIf { it >= 0L } ?: line.backgroundWords.first().beginMs
+                val bgEnd = line.backgroundEndMs.takeIf { it > bgStart }
+                    ?: line.backgroundWords.maxOfOrNull { it.endMs }
+                    ?: endMs
                 holder.bgWordView.bind(
                     text = bgText,
                     words = line.backgroundWords,

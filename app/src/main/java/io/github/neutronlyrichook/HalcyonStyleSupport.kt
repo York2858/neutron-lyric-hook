@@ -934,6 +934,15 @@ class RoundedCoverView(
         invalidate()
     }
 
+    fun setCornerRadiusDp(radiusDp: Float) {
+        val clamped = radiusDp.coerceAtLeast(0f)
+        if (abs(clamped - cornerRadiusDp) > 0.05f) {
+            cornerRadiusDp = clamped
+            invalidateOutline()
+            invalidate()
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -983,11 +992,48 @@ class EdgeFeatherFrameLayout(
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
     private var cachedHeight = -1
+    private var currentBottomFeatherDp: Float = bottomEdgeDp
+    private var currentBottomClearPx: Float = 0f
+    private var clearZoneAnimator: ValueAnimator? = null
     var onTouchObserver: ((MotionEvent) -> Unit)? = null
 
     init {
         setWillNotDraw(false)
         setLayerType(LAYER_TYPE_HARDWARE, null)
+    }
+
+    fun setBottomClearZone(clearPx: Float, featherDp: Float = bottomEdgeDp, animate: Boolean = true) {
+        val targetClear = clearPx.coerceAtLeast(0f)
+        val targetFeather = featherDp.coerceAtLeast(4f)
+        clearZoneAnimator?.cancel()
+        clearZoneAnimator = null
+
+        if (abs(currentBottomClearPx - targetClear) < 0.5f && abs(currentBottomFeatherDp - targetFeather) < 0.2f) {
+            return
+        }
+
+        if (!animate || height <= 0) {
+            currentBottomClearPx = targetClear
+            currentBottomFeatherDp = targetFeather
+            rebuildMaskAndEffect()
+            invalidate()
+            return
+        }
+
+        val startClear = currentBottomClearPx
+        val startFeather = currentBottomFeatherDp
+        clearZoneAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 220L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                currentBottomClearPx = startClear + (targetClear - startClear) * f
+                currentBottomFeatherDp = startFeather + (targetFeather - startFeather) * f
+                rebuildMaskAndEffect()
+                invalidate()
+            }
+            start()
+        }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -1000,6 +1046,50 @@ class EdgeFeatherFrameLayout(
         return handled
     }
 
+    override fun onDetachedFromWindow() {
+        clearZoneAnimator?.cancel()
+        clearZoneAnimator = null
+        super.onDetachedFromWindow()
+    }
+
+    private fun rebuildMaskAndEffect() {
+        val h = height.toFloat()
+        if (h <= 2f || width <= 0) return
+
+        val topPx = topEdgeDp * density
+        val bottomFeatherPx = currentBottomFeatherDp * density
+        val topFrac = (topPx / h).coerceIn(0.005f, 0.22f)
+        val clearFrac = (currentBottomClearPx / h).coerceIn(0f, 0.58f)
+        val botFadeEnd = (1f - clearFrac).coerceIn(topFrac + 0.04f, 1f)
+        val maxFeatherFrac = (botFadeEnd - topFrac - 0.02f).coerceAtLeast(0.01f)
+        val botFrac = (bottomFeatherPx / h).coerceIn(0.005f, min(0.24f, maxFeatherFrac))
+        val botFadeStart = (botFadeEnd - botFrac).coerceAtLeast(topFrac + 0.01f)
+
+        val shaderPositions = if (botFadeEnd < 0.999f) {
+            floatArrayOf(0f, topFrac, botFadeStart, botFadeEnd, 1f)
+        } else {
+            floatArrayOf(0f, topFrac, botFadeStart, 1f)
+        }
+        val shaderColors = if (botFadeEnd < 0.999f) {
+            intArrayOf(Color.TRANSPARENT, Color.WHITE, Color.WHITE, Color.TRANSPARENT, Color.TRANSPARENT)
+        } else {
+            intArrayOf(Color.TRANSPARENT, Color.WHITE, Color.WHITE, Color.TRANSPARENT)
+        }
+        maskPaint.shader = LinearGradient(0f, 0f, 0f, h, shaderColors, shaderPositions, Shader.TileMode.CLAMP)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            setRenderEffect(
+                createEdgeRenderEffect(
+                    height = h,
+                    topFrac = topFrac,
+                    botFadeStart = botFadeStart,
+                    botFadeEnd = botFadeEnd,
+                    radius = 2.8f * density
+                )
+            )
+        }
+    }
+
     override fun dispatchDraw(canvas: Canvas) {
         super.dispatchDraw(canvas)
         val h = height.toFloat()
@@ -1008,25 +1098,7 @@ class EdgeFeatherFrameLayout(
 
         if (cachedHeight != height) {
             cachedHeight = height
-            val topFrac = ((topEdgeDp * density) / h).coerceIn(0.01f, 0.22f)
-            val bottomFrac = ((bottomEdgeDp * density) / h).coerceIn(0.01f, 0.22f)
-            maskPaint.shader = LinearGradient(
-                0f,
-                0f,
-                0f,
-                h,
-                intArrayOf(
-                    Color.TRANSPARENT,
-                    Color.WHITE,
-                    Color.WHITE,
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0f, topFrac, 1f - bottomFrac, 1f),
-                Shader.TileMode.CLAMP
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setRenderEffect(createEdgeRenderEffect(h, topEdgeDp * density, bottomEdgeDp * density, 2.8f * density))
-            }
+            rebuildMaskAndEffect()
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             canvas.drawRect(0f, 0f, w, h, maskPaint)
@@ -1035,16 +1107,14 @@ class EdgeFeatherFrameLayout(
 
     private fun createEdgeRenderEffect(
         height: Float,
-        topPx: Float,
-        bottomPx: Float,
+        topFrac: Float,
+        botFadeStart: Float,
+        botFadeEnd: Float,
         radius: Float
     ): RenderEffect {
-        val topFrac = (topPx / height.coerceAtLeast(1f)).coerceIn(0f, 0.24f)
-        val botFrac = (bottomPx / height.coerceAtLeast(1f)).coerceIn(0f, 0.24f)
-
         fun buildMask(soft: Boolean): RenderEffect {
-            val positions = ArrayList<Float>()
-            val colors = ArrayList<Int>()
+            val positions = ArrayList<Float>(20)
+            val colors = ArrayList<Int>(20)
             fun alpha(t: Float): Float {
                 val fade = t * t * (3f - 2f * t)
                 return if (soft) fade * (1f - fade) else fade * fade
@@ -1054,10 +1124,16 @@ class EdgeFeatherFrameLayout(
                 positions.add(topFrac * t)
                 colors.add(Color.argb((alpha(t) * 255f).roundToInt(), 255, 255, 255))
             }
-            for (step in 8 downTo 0) {
-                val t = step / 8f
-                positions.add(1f - botFrac * t)
+            val span = (botFadeEnd - botFadeStart).coerceAtLeast(0.005f)
+            for (step in 0..8) {
+                val frac = step / 8f
+                val t = 1f - frac
+                positions.add(botFadeStart + span * frac)
                 colors.add(Color.argb((alpha(t) * 255f).roundToInt(), 255, 255, 255))
+            }
+            if (botFadeEnd < 0.999f) {
+                positions.add(1f)
+                colors.add(Color.TRANSPARENT)
             }
             val shader = LinearGradient(
                 0f, 0f, 0f, height,

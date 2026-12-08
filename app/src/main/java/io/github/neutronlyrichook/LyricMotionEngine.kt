@@ -333,14 +333,14 @@ fun computeLyricInterludes(lines: List<LyricLine>): List<LyricInterlude> {
     if (lines.isEmpty()) return emptyList()
     val minGapMs = 7_000L
     val out = ArrayList<LyricInterlude>()
+    val endTimes = computeLineEndTimes(lines)
     lines.first().takeIf { it.timeMs >= minGapMs }?.let { first ->
         out.add(LyricInterlude(startMs = 0L, endMs = first.timeMs, nextLineIndex = 0))
     }
     var coveredUntil = 0L
     for (i in 1 until lines.size) {
-        val prev = lines[i - 1]
+        val prevEnd = endTimes[i - 1]
         val next = lines[i]
-        val prevEnd = resolvePrimaryLineEndMs(prev, next)
         coveredUntil = max(coveredUntil, prevEnd)
         if (next.timeMs - coveredUntil >= minGapMs) {
             out.add(LyricInterlude(startMs = coveredUntil, endMs = next.timeMs, nextLineIndex = i))
@@ -349,25 +349,117 @@ fun computeLyricInterludes(lines: List<LyricLine>): List<LyricInterlude> {
     return out
 }
 
-fun resolvePrimaryLineEndMs(line: LyricLine, nextLine: LyricLine?): Long {
-    val nextStart = nextLine?.timeMs?.takeIf { it > line.timeMs }
-    val wordEnd = line.words.maxOfOrNull { it.endMs }
+fun resolvePrimaryLineEndMs(
+    line: LyricLine,
+    followingLine: LyricLine?,
+    hasSameTimestampPartner: Boolean = false
+): Long {
+    val nextStart = followingLine?.timeMs?.takeIf { it > line.timeMs }
     val bgWordEnd = line.backgroundWords.maxOfOrNull { it.endMs }
-    val bgEnd = bgWordEnd
-    val rawEnd = when {
-        wordEnd != null && bgEnd != null -> max(wordEnd, bgEnd)
+    val bgTimedEnd = listOfNotNull(
+        line.backgroundEndMs.takeIf { it > line.timeMs },
+        bgWordEnd
+    ).maxOrNull()
+
+    if (line.text.isBlank() && !line.backgroundText.isNullOrBlank()) {
+        val bgOnlyEnd = bgTimedEnd
+            ?: line.endTimeMs.takeIf { it > line.timeMs }
+            ?: nextStart
+            ?: (line.timeMs + 4_000L)
+        val cappedBgOnly = if (nextStart != null && bgOnlyEnd > nextStart) nextStart else bgOnlyEnd
+        return cappedBgOnly.coerceAtLeast(line.timeMs + 1L)
+    }
+
+    val wordEnd = line.words.maxOfOrNull { it.endMs }
+    val mainEnd = when {
+        wordEnd != null && bgTimedEnd != null -> max(wordEnd, bgTimedEnd)
         wordEnd != null -> wordEnd
-        bgEnd != null -> bgEnd
+        bgTimedEnd != null -> bgTimedEnd
         line.endTimeMs > line.timeMs -> line.endTimeMs
         else -> null
     }
     val capped = when {
-        nextStart == null -> rawEnd
-        rawEnd == null -> nextStart
-        rawEnd > nextStart && line.words.isEmpty() -> nextStart
-        else -> rawEnd
+        nextStart == null -> mainEnd
+        mainEnd == null -> nextStart
+        mainEnd > nextStart &&
+            !preservesPrimaryOverlapWith(line, followingLine, mainEnd, hasSameTimestampPartner) -> nextStart
+        else -> mainEnd
     }
     return (capped ?: (line.timeMs + 4_000L)).coerceAtLeast(line.timeMs + 1L)
+}
+
+private fun preservesPrimaryOverlapWith(
+    line: LyricLine,
+    followingLine: LyricLine?,
+    sungEndMs: Long,
+    hasSameTimestampPartner: Boolean
+): Boolean {
+    val nextStart = followingLine?.timeMs ?: return false
+    if (sungEndMs <= nextStart) return false
+    if (line.isTtml) return true
+    if (line.words.isNotEmpty() && followingLine.words.isNotEmpty()) return true
+    if (!followingLine.isTtml && hasSameTimestampPartner) return true
+
+    val curAgent = line.agent?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return false
+    val nextAgent = followingLine.agent?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return false
+    if (curAgent == nextAgent) return false
+    val oppositeDuet = (curAgent == "v1" && nextAgent == "v2") || (curAgent == "v2" && nextAgent == "v1")
+    if (!oppositeDuet) return false
+
+    val curText = normalizedDuetText(line)
+    val nextText = normalizedDuetText(followingLine)
+    return curText.isNotBlank() && curText == nextText
+}
+
+private val DUET_WS_REGEX = Regex("""\s+""")
+
+private fun normalizedDuetText(line: LyricLine): String = buildString {
+    append(line.text)
+    if (!line.backgroundText.isNullOrBlank()) append(line.backgroundText)
+}.lowercase().replace(DUET_WS_REGEX, "")
+
+fun computeLineEndTimes(lines: List<LyricLine>): LongArray {
+    if (lines.isEmpty()) return LongArray(0)
+    return LongArray(lines.size) { i ->
+        val line = lines[i]
+        var following: LyricLine? = null
+        for (j in (i + 1) until lines.size) {
+            if (lines[j].timeMs > line.timeMs) {
+                following = lines[j]
+                break
+            }
+        }
+        val sameTs = (i > 0 && lines[i - 1].timeMs == line.timeMs) ||
+            (i + 1 < lines.size && lines[i + 1].timeMs == line.timeMs)
+        resolvePrimaryLineEndMs(line, following, sameTs)
+    }
+}
+
+fun computeActiveLineIndices(
+    lines: List<LyricLine>,
+    endTimesMs: LongArray,
+    primaryActiveIdx: Int,
+    posMs: Long,
+    hasActiveInterlude: Boolean
+): Set<Int> {
+    if (hasActiveInterlude || lines.isEmpty()) return emptySet()
+    val result = LinkedHashSet<Int>(4)
+    if (primaryActiveIdx in lines.indices) {
+        result.add(primaryActiveIdx)
+    }
+    for (i in lines.indices) {
+        val line = lines[i]
+        val sameTs = (i > 0 && lines[i - 1].timeMs == line.timeMs) ||
+            (i + 1 < lines.size && lines[i + 1].timeMs == line.timeMs)
+        val simultaneous = !line.isTtml && (line.words.isNotEmpty() || sameTs)
+        if ((line.isTtml || line.isDuetLine || simultaneous) &&
+            posMs >= line.timeMs &&
+            posMs < endTimesMs.getOrElse(i) { line.timeMs + 4_000L }
+        ) {
+            result.add(i)
+        }
+    }
+    return result
 }
 
 /**

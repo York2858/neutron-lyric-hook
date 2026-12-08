@@ -15,6 +15,7 @@ import java.lang.ref.WeakReference
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 object PlaybackStateStore {
@@ -29,9 +30,19 @@ object PlaybackStateStore {
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val lyricExecutor = Executors.newSingleThreadExecutor()
     private val queueExecutor = Executors.newSingleThreadExecutor()
+    private val aiTranslateExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val historyLock = Any()
     private val sessionHistory = ArrayDeque<QueueTrackItem>()
+
+    @Volatile
+    private var activeAiCancelFlag: AtomicBoolean? = null
+
+    @Volatile
+    private var activeAiTrackKey: String? = null
+
+    @Volatile
+    private var isAiTranslating: Boolean = false
 
     @Volatile
     private var serviceRef: WeakReference<Any>? = null
@@ -327,7 +338,7 @@ object PlaybackStateStore {
     }
 
     private fun recordSessionHistory(prev: PlaybackSnapshot) {
-        if (prev.guid == 0L || prev.title.isBlank() || prev.title == "-/-") return
+        if (prev.guid == 0L || LyricResolver.isPlaceholderTrackMeta(prev.title, prev.artist)) return
         synchronized(historyLock) {
             val iter = sessionHistory.iterator()
             while (iter.hasNext()) {
@@ -410,8 +421,14 @@ object PlaybackStateStore {
                 keyTitle.contains(current.title, ignoreCase = true)
             if (matchesCurrent && current.title.isNotBlank()) {
                 val curLyrics = current.lyrics
+                val curPlaceholder = LyricResolver.isPlaceholderLyrics(curLyrics)
+                val lpPlaceholder = LyricResolver.isPlaceholderLyrics(parsed)
                 val shouldUpgrade = curLyrics.lines.isEmpty() ||
-                    (!curLyrics.hasWordTiming && parsed.hasWordTiming)
+                    (!lpPlaceholder &&
+                        (curPlaceholder ||
+                            ((!curLyrics.hasDuet || parsed.hasDuet) &&
+                                ((!curLyrics.hasWordTiming && parsed.hasWordTiming) ||
+                                    (!curLyrics.hasDuet && parsed.hasDuet)))))
                 if (shouldUpgrade) {
                     val upgraded = parsed.copy(
                         qualityLabel = curLyrics.qualityLabel,
@@ -436,19 +453,137 @@ object PlaybackStateStore {
                     title.contains(localProviderTitle, ignoreCase = true) ||
                     localProviderTitle.contains(title, ignoreCase = true)
                 )
-            if (lpMatches && cachedLp != null &&
-                (resolved.lines.isEmpty() || (!resolved.hasWordTiming && cachedLp.hasWordTiming))
-            ) {
-                resolved = cachedLp.copy(
-                    qualityLabel = resolved.qualityLabel,
-                    isLossless = resolved.isLossless
-                )
+            val resolvedPlaceholder = LyricResolver.isPlaceholderLyrics(resolved)
+            if (lpMatches && cachedLp != null) {
+                val lpPlaceholder = LyricResolver.isPlaceholderLyrics(cachedLp)
+                val shouldUseCachedLp = resolved.lines.isEmpty() ||
+                    (!lpPlaceholder &&
+                        (resolvedPlaceholder ||
+                            ((!resolved.hasDuet || cachedLp.hasDuet) &&
+                                ((!resolved.hasWordTiming && cachedLp.hasWordTiming) ||
+                                    (!resolved.hasDuet && cachedLp.hasDuet)))))
+                if (shouldUseCachedLp) {
+                    resolved = cachedLp.copy(
+                        qualityLabel = resolved.qualityLabel,
+                        isLossless = resolved.isLossless
+                    )
+                }
             }
             val current = snapshot
             if (current.guid == guid && current.title == title) {
-                val updated = current.copy(lyrics = resolved)
+                var finalResolved = resolved
+                if (context != null && finalResolved.lines.isNotEmpty()) {
+                    LyricAiTranslator.applyCachedIfAvailable(context, title, artist, finalResolved)?.let {
+                        finalResolved = it
+                    }
+                }
+                val updated = current.copy(lyrics = finalResolved)
                 snapshot = updated
                 notifyListeners(updated)
+
+                if (context != null && finalResolved.lines.isNotEmpty() && !finalResolved.hasAiTranslation) {
+                    val aiCfg = AiTranslationConfigStore(context).load()
+                    if (aiCfg.autoTranslate && aiCfg.hasAnyEngine) {
+                        triggerAiTranslation(context, forceRefresh = false, onStatus = null)
+                    }
+                }
+            }
+        }
+    }
+
+    fun isAiTranslatingCurrentTrack(): Boolean {
+        if (!isAiTranslating) return false
+        val s = snapshot
+        return activeAiTrackKey == "${s.guid}:${s.title}"
+    }
+
+    fun cancelAiTranslation() {
+        activeAiCancelFlag?.set(true)
+        activeAiCancelFlag = null
+        activeAiTrackKey = null
+        isAiTranslating = false
+    }
+
+    fun triggerAiTranslation(
+        context: Context,
+        forceRefresh: Boolean = false,
+        onStatus: ((String) -> Unit)? = null
+    ) {
+        val appCtx = context.applicationContext ?: context
+        val snap = snapshot
+        val baseLyrics = snap.lyrics
+        if (baseLyrics.lines.isEmpty()) {
+            onStatus?.let { cb -> mainHandler.post { cb("当前歌曲暂无歌词") } }
+            return
+        }
+        cancelAiTranslation()
+        val cancelFlag = AtomicBoolean(false)
+        val trackKey = "${snap.guid}:${snap.title}"
+        activeAiCancelFlag = cancelFlag
+        activeAiTrackKey = trackKey
+        isAiTranslating = true
+
+        aiTranslateExecutor.execute {
+            val config = AiTranslationConfigStore(appCtx).load()
+            try {
+                val res = LyricAiTranslator.translateLyrics(
+                    context = appCtx,
+                    title = snap.title,
+                    artist = snap.artist,
+                    lyrics = baseLyrics,
+                    config = config,
+                    forceRefresh = forceRefresh,
+                    cancelFlag = cancelFlag,
+                    onPartial = { partialItems ->
+                        if (cancelFlag.get()) return@translateLyrics
+                        val cur = snapshot
+                        if (cur.guid == snap.guid && cur.title == snap.title) {
+                            val updatedLyrics = LyricAiTranslator.applyTranslations(
+                                lyrics = baseLyrics,
+                                items = partialItems,
+                                clearExistingFirst = forceRefresh,
+                                markAi = true
+                            )
+                            val next = cur.copy(lyrics = updatedLyrics)
+                            snapshot = next
+                            notifyListeners(next)
+                        }
+                    }
+                )
+                if (!cancelFlag.get() && res.items.isNotEmpty()) {
+                    val cur = snapshot
+                    if (cur.guid == snap.guid && cur.title == snap.title) {
+                        val updatedLyrics = LyricAiTranslator.applyTranslations(
+                            lyrics = baseLyrics,
+                            items = res.items,
+                            clearExistingFirst = forceRefresh,
+                            markAi = true
+                        )
+                        val next = cur.copy(lyrics = updatedLyrics)
+                        snapshot = next
+                        notifyListeners(next)
+                    }
+                }
+                val msg = when {
+                    cancelFlag.get() -> null
+                    res.items.isNotEmpty() -> "${res.engineLabel} 完成（${res.items.size} 行）"
+                    !res.skippedReason.isNullOrBlank() -> res.skippedReason
+                    !res.errorMessage.isNullOrBlank() -> res.errorMessage
+                    else -> "翻译未产生可用结果"
+                }
+                if (msg != null && onStatus != null) {
+                    mainHandler.post { onStatus(msg) }
+                }
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: triggerAiTranslation failed: ${t.message}")
+                val errMsg = LyricAiTranslator.redactSecret(t.message ?: "AI 翻译失败", config.apiKey)
+                onStatus?.let { cb -> mainHandler.post { cb(errMsg) } }
+            } finally {
+                if (activeAiCancelFlag === cancelFlag) {
+                    isAiTranslating = false
+                    activeAiCancelFlag = null
+                    activeAiTrackKey = null
+                }
             }
         }
     }
@@ -459,22 +594,36 @@ object PlaybackStateStore {
         }
     }
 
-    fun findActiveLineIndex(lines: List<LyricLine>, posMs: Long): Int {
+    fun findActiveLineIndex(
+        lines: List<LyricLine>,
+        posMs: Long,
+        precomputedEndTimesMs: LongArray? = null
+    ): Int {
         if (lines.isEmpty()) return -1
         if (lines[0].timeMs < 0L) return -1
-        var lo = 0
-        var hi = lines.lastIndex
-        var ans = -1
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (lines[mid].timeMs <= posMs) {
-                ans = mid
-                lo = mid + 1
-            } else {
-                hi = mid - 1
+        val endTimes = precomputedEndTimesMs?.takeIf { it.size == lines.size } ?: computeLineEndTimes(lines)
+        for (i in lines.indices.reversed()) {
+            val line = lines[i]
+            val visible = line.text.isNotBlank() ||
+                !line.backgroundText.isNullOrBlank() ||
+                !line.translation.isNullOrBlank() ||
+                !line.pronunciation.isNullOrBlank()
+            if (!visible) continue
+            if (posMs >= line.timeMs && posMs < endTimes[i]) {
+                return i
             }
         }
-        return ans
+        for (i in lines.indices.reversed()) {
+            val line = lines[i]
+            val visible = line.text.isNotBlank() ||
+                !line.backgroundText.isNullOrBlank() ||
+                !line.translation.isNullOrBlank() ||
+                !line.pronunciation.isNullOrBlank()
+            if (visible && posMs >= line.timeMs) {
+                return i
+            }
+        }
+        return -1
     }
 
     fun seekTo(targetMs: Long) {

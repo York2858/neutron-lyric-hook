@@ -4,16 +4,20 @@ import android.app.Activity
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 /**
@@ -34,7 +38,9 @@ class LyricSettingsSheet(
     private val onResetDefaults: () -> LyricDisplaySettings,
     private val onSwitchToOriginalNeutron: () -> Unit,
     private val onExitLyrics: () -> Unit,
-    private val onDismissRequest: () -> Unit
+    private val onDismissRequest: () -> Unit,
+    initialPage: String = PAGE_MAIN,
+    private val onTriggerAiTranslate: () -> Unit = {}
 ) {
     private val density = activity.resources.displayMetrics.density
     private fun dp(v: Int): Int = (v * density + 0.5f).toInt()
@@ -42,7 +48,11 @@ class LyricSettingsSheet(
 
     private var settings: LyricDisplaySettings = initialSettings
     private var offsetMs: Int = initialOffsetMs.coerceIn(-5000, 5000)
-    private var currentPage: String = PAGE_MAIN
+    private var currentPage: String = initialPage
+    private val aiConfigStore = AiTranslationConfigStore(activity)
+    private var aiConfig: AiTranslationConfig = aiConfigStore.load()
+    private val aiIoExecutor = Executors.newSingleThreadExecutor()
+    private var modalOverlay: FrameLayout? = null
 
     val view: FrameLayout
     private val sheetContainer: LinearLayout
@@ -146,6 +156,10 @@ class LyricSettingsSheet(
     }
 
     fun handleBack(): Boolean {
+        if (modalOverlay != null) {
+            dismissModal()
+            return true
+        }
         if (currentPage != PAGE_MAIN) {
             switchPage(PAGE_MAIN)
             return true
@@ -177,6 +191,7 @@ class LyricSettingsSheet(
         pageTitleView.text = when (currentPage) {
             PAGE_STYLE -> "歌词样式"
             PAGE_BACKGROUND -> "歌词背景"
+            PAGE_AI_TRANSLATE -> "AI 翻译"
             else -> "歌词显示"
         }
 
@@ -184,6 +199,7 @@ class LyricSettingsSheet(
             PAGE_MAIN -> buildMainPage()
             PAGE_STYLE -> buildStylePage()
             PAGE_BACKGROUND -> buildBackgroundPage()
+            PAGE_AI_TRANSLATE -> buildAiTranslatePage()
         }
 
         if (resetScroll) {
@@ -226,7 +242,8 @@ class LyricSettingsSheet(
             updateSettings { it.copy(perspective = checked) }
         }
         addArrow(card1, "歌词样式") { switchPage(PAGE_STYLE) }
-        addArrow(card1, "歌词背景", showDivider = false) { switchPage(PAGE_BACKGROUND) }
+        addArrow(card1, "歌词背景") { switchPage(PAGE_BACKGROUND) }
+        addArrow(card1, "AI 翻译", showDivider = false) { switchPage(PAGE_AI_TRANSLATE) }
         addCard(card1)
 
         val card2 = createCard()
@@ -818,10 +835,428 @@ class LyricSettingsSheet(
         if (showDivider) addDivider(parent)
     }
 
+    private fun updateAiConfig(refreshPage: Boolean = true, transform: (AiTranslationConfig) -> AiTranslationConfig) {
+        val next = transform(aiConfig)
+        if (next == aiConfig) return
+        aiConfig = next
+        aiConfigStore.save(next)
+        if (refreshPage) {
+            val savedY = scrollView.scrollY
+            renderPage(resetScroll = false)
+            scrollView.post { scrollView.scrollTo(0, savedY) }
+        }
+    }
+
+    private fun maskApiKey(key: String): String {
+        val t = key.trim()
+        if (t.isEmpty()) return "未配置"
+        if (t.length <= 8) return "****"
+        return "${t.take(5)}****${t.takeLast(4)}"
+    }
+
+    private fun buildAiTranslatePage() {
+        val card1 = createCard()
+        addArrow(
+            parent = card1,
+            title = "Base URL",
+            summary = aiConfig.baseUrl.ifBlank { LyricAiTranslator.DEFAULT_OPENAI_BASE_URL }
+        ) {
+            showEditModal(
+                title = "OpenAI 兼容接口地址",
+                initialValue = aiConfig.baseUrl,
+                hint = "支持 http:// 或 https://，如 ${LyricAiTranslator.DEFAULT_OPENAI_BASE_URL}",
+                defaultResetValue = LyricAiTranslator.DEFAULT_OPENAI_BASE_URL
+            ) { v ->
+                updateAiConfig { it.copy(baseUrl = v.trim().ifBlank { LyricAiTranslator.DEFAULT_OPENAI_BASE_URL }) }
+            }
+        }
+        addArrow(
+            parent = card1,
+            title = "API Key",
+            summary = maskApiKey(aiConfig.apiKey)
+        ) {
+            showEditModal(
+                title = "API Key",
+                initialValue = aiConfig.apiKey,
+                hint = "sk-...（本地 HTTP 接口可留空）",
+                isSecret = true
+            ) { v ->
+                updateAiConfig { it.copy(apiKey = v.trim()) }
+            }
+        }
+        addArrow(
+            parent = card1,
+            title = "模型名称",
+            summary = aiConfig.model.ifBlank { "未填写" }
+        ) {
+            showEditModal(
+                title = "模型名称",
+                initialValue = aiConfig.model,
+                hint = "例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash"
+            ) { v ->
+                updateAiConfig { it.copy(model = v.trim()) }
+            }
+        }
+        addActionRow(
+            parent = card1,
+            title = "拉取可用模型列表",
+            textColor = 0xFF66A6FF.toInt(),
+            showDivider = false
+        ) {
+            if (aiConfig.baseUrl.isBlank()) {
+                Toast.makeText(activity, "请先填写 Base URL", Toast.LENGTH_SHORT).show()
+                return@addActionRow
+            }
+            Toast.makeText(activity, "正在获取模型列表...", Toast.LENGTH_SHORT).show()
+            val url = aiConfig.baseUrl
+            val key = aiConfig.apiKey
+            aiIoExecutor.execute {
+                val res = LyricAiTranslator.fetchAvailableModels(url, key)
+                view.post {
+                    res.onSuccess { list ->
+                        if (list.isEmpty()) {
+                            Toast.makeText(activity, "接口未返回可用模型", Toast.LENGTH_SHORT).show()
+                        } else {
+                            showChoiceModal("选择模型（${list.size}）", list, aiConfig.model) { picked ->
+                                updateAiConfig { it.copy(model = picked) }
+                            }
+                        }
+                    }.onFailure { err ->
+                        val msg = LyricAiTranslator.redactSecret(err.message ?: "获取失败", key)
+                        Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        addCard(card1)
+
+        val card2 = createCard()
+        val langPresets = listOf("简体中文", "繁體中文", "English", "日本語", "한국어", "自定义...")
+        addArrow(
+            parent = card2,
+            title = "目标语言",
+            summary = aiConfig.targetLanguage
+        ) {
+            showChoiceModal("选择目标语言", langPresets, aiConfig.targetLanguage) { picked ->
+                if (picked == "自定义...") {
+                    showEditModal(
+                        title = "自定义目标语言",
+                        initialValue = aiConfig.targetLanguage,
+                        hint = "简体中文 / English / ja ..."
+                    ) { custom ->
+                        if (custom.isNotBlank()) {
+                            updateAiConfig { it.copy(targetLanguage = custom.trim()) }
+                        }
+                    }
+                } else {
+                    updateAiConfig { it.copy(targetLanguage = picked) }
+                }
+            }
+        }
+        addArrow(
+            parent = card2,
+            title = "翻译风格提示词",
+            summary = aiConfig.stylePrompt.replace('\n', ' ').take(42)
+        ) {
+            showEditModal(
+                title = "翻译风格提示词（Lyricon 协议风格）",
+                initialValue = aiConfig.stylePrompt,
+                hint = "留空则使用默认歌词风格",
+                multiline = true,
+                defaultResetValue = LyricAiTranslator.DEFAULT_STYLE_PROMPT
+            ) { v ->
+                updateAiConfig {
+                    it.copy(stylePrompt = v.ifBlank { LyricAiTranslator.DEFAULT_STYLE_PROMPT })
+                }
+            }
+        }
+        addToggle(card2, "自动忽略纯中文歌曲", aiConfig.ignoreChinese) { checked ->
+            updateAiConfig(refreshPage = false) { it.copy(ignoreChinese = checked) }
+        }
+        addToggle(card2, "切歌自动 AI 翻译", aiConfig.autoTranslate) { checked ->
+            updateAiConfig(refreshPage = false) { it.copy(autoTranslate = checked) }
+        }
+        addSlider(
+            parent = card2,
+            title = "Temperature（×10，默认 7 = 0.7）",
+            value = (aiConfig.temperature * 10f).roundToInt(),
+            min = 0,
+            max = 20,
+            step = 1
+        ) { v ->
+            updateAiConfig(refreshPage = false) { it.copy(temperature = v / 10f) }
+        }
+        addSlider(
+            parent = card2,
+            title = "Top P（×10，默认 10 = 1.0）",
+            value = (aiConfig.topP * 10f).roundToInt(),
+            min = 0,
+            max = 10,
+            step = 1,
+            showDivider = false
+        ) { v ->
+            updateAiConfig(refreshPage = false) { it.copy(topP = v / 10f) }
+        }
+        addCard(card2)
+
+        val card3 = createCard()
+        addToggle(card3, "Google 翻译兜底（10s 超时/失败时启用）", aiConfig.googleFallback) { checked ->
+            updateAiConfig(refreshPage = false) { it.copy(googleFallback = checked) }
+        }
+        addArrow(
+            parent = card3,
+            title = "Google 翻译地址",
+            summary = aiConfig.googleBaseUrl
+        ) {
+            showEditModal(
+                title = "Google 翻译地址",
+                initialValue = aiConfig.googleBaseUrl,
+                hint = LyricAiTranslator.DEFAULT_GOOGLE_URL,
+                defaultResetValue = LyricAiTranslator.DEFAULT_GOOGLE_URL
+            ) { v ->
+                updateAiConfig { it.copy(googleBaseUrl = v.trim().ifBlank { LyricAiTranslator.DEFAULT_GOOGLE_URL }) }
+            }
+        }
+        addToggle(card3, "Bing 翻译兜底（国内直连备用）", aiConfig.bingFallback) { checked ->
+            updateAiConfig(refreshPage = false) { it.copy(bingFallback = checked) }
+        }
+        addArrow(
+            parent = card3,
+            title = "Bing 翻译地址",
+            summary = aiConfig.bingBaseUrl,
+            showDivider = false
+        ) {
+            showEditModal(
+                title = "Bing 翻译地址",
+                initialValue = aiConfig.bingBaseUrl,
+                hint = LyricAiTranslator.DEFAULT_BING_URL,
+                defaultResetValue = LyricAiTranslator.DEFAULT_BING_URL
+            ) { v ->
+                updateAiConfig { it.copy(bingBaseUrl = v.trim().ifBlank { LyricAiTranslator.DEFAULT_BING_URL }) }
+            }
+        }
+        addCard(card3)
+
+        val cacheCount = LyricAiTranslator.getCacheCount(activity)
+        val card4 = createCard()
+        addActionRow(card4, "立即 AI 翻译当前歌曲", 0xF0FFFFFF.toInt()) {
+            onTriggerAiTranslate()
+        }
+        addActionRow(card4, "清空 AI 翻译缓存（当前 $cacheCount 条）", 0xFFFF6B6B.toInt(), showDivider = false) {
+            LyricAiTranslator.clearCache(activity)
+            Toast.makeText(activity, "已清空 AI 翻译缓存", Toast.LENGTH_SHORT).show()
+            renderPage(resetScroll = false)
+        }
+        addCard(card4)
+    }
+
+    private fun dismissModal() {
+        val m = modalOverlay ?: return
+        modalOverlay = null
+        view.removeView(m)
+    }
+
+    private fun showEditModal(
+        title: String,
+        initialValue: String,
+        hint: String,
+        multiline: Boolean = false,
+        isSecret: Boolean = false,
+        defaultResetValue: String? = null,
+        onConfirm: (String) -> Unit
+    ) {
+        dismissModal()
+        val overlay = FrameLayout(activity).apply {
+            setBackgroundColor(0xA6000000.toInt())
+            isClickable = true
+            setOnClickListener { dismissModal() }
+        }
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+            isClickable = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(18f)
+                setColor(0xFA1E222A.toInt())
+                setStroke(dp(1), 0x24FFFFFF)
+            }
+        }
+        val titleTv = TextView(activity).apply {
+            text = title
+            typeface = assets.sfSemibold
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, dp(12))
+        }
+        card.addView(titleTv)
+
+        val editText = EditText(activity).apply {
+            setText(initialValue)
+            this.hint = hint
+            setTextColor(Color.WHITE)
+            setHintTextColor(0x66FFFFFF)
+            typeface = assets.sfRegular
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(10f)
+                setColor(0x1EFFFFFF)
+            }
+            if (multiline) {
+                isSingleLine = false
+                minLines = 4
+                maxLines = 8
+                gravity = Gravity.TOP or Gravity.START
+            } else {
+                isSingleLine = true
+                inputType = if (isSecret) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                }
+            }
+            setSelection(text?.length ?: 0)
+        }
+        card.addView(editText, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        if (defaultResetValue != null) {
+            val resetBtn = TextView(activity).apply {
+                text = "恢复默认"
+                typeface = assets.sfMedium
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextColor(0x99FFFFFF.toInt())
+                setPadding(dp(8), dp(8), dp(12), dp(8))
+                setOnClickListener { editText.setText(defaultResetValue) }
+            }
+            btnRow.addView(resetBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        val cancelBtn = TextView(activity).apply {
+            text = "取消"
+            typeface = assets.sfMedium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(0xAAFFFFFF.toInt())
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener { dismissModal() }
+        }
+        val saveBtn = TextView(activity).apply {
+            text = "保存"
+            typeface = assets.sfSemibold
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(10f)
+                setColor(COLOR_ACTIVE_BLUE)
+            }
+            setOnClickListener {
+                val value = editText.text?.toString().orEmpty()
+                dismissModal()
+                onConfirm(value)
+            }
+        }
+        btnRow.addView(cancelBtn)
+        btnRow.addView(saveBtn)
+        card.addView(btnRow)
+
+        val modalW = if (isLandscape) dp(420) else ViewGroup.LayoutParams.MATCH_PARENT
+        overlay.addView(
+            card,
+            FrameLayout.LayoutParams(modalW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+                leftMargin = dp(24)
+                rightMargin = dp(24)
+            }
+        )
+        modalOverlay = overlay
+        view.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    private fun showChoiceModal(
+        title: String,
+        options: List<String>,
+        currentValue: String,
+        onSelect: (String) -> Unit
+    ) {
+        dismissModal()
+        val overlay = FrameLayout(activity).apply {
+            setBackgroundColor(0xA6000000.toInt())
+            isClickable = true
+            setOnClickListener { dismissModal() }
+        }
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(12))
+            isClickable = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(18f)
+                setColor(0xFA1E222A.toInt())
+                setStroke(dp(1), 0x24FFFFFF)
+            }
+        }
+        val titleTv = TextView(activity).apply {
+            text = title
+            typeface = assets.sfSemibold
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextColor(Color.WHITE)
+            setPadding(dp(6), 0, dp(6), dp(10))
+        }
+        card.addView(titleTv)
+
+        val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        for (opt in options) {
+            val active = opt.equals(currentValue, ignoreCase = true)
+            val row = TextView(activity).apply {
+                text = if (active) "✓  $opt" else opt
+                typeface = if (active) assets.sfSemibold else assets.sfRegular
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTextColor(if (active) 0xFF66A6FF.toInt() else 0xF0FFFFFF.toInt())
+                setPadding(dp(12), dp(11), dp(12), dp(11))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dpF(10f)
+                    setColor(if (active) 0x24267FF3 else 0x00000000)
+                }
+                setOnClickListener {
+                    dismissModal()
+                    onSelect(opt)
+                }
+            }
+            listCol.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        val maxListH = (activity.resources.displayMetrics.heightPixels * 0.52f).roundToInt()
+        val scroll = ScrollView(activity).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(listCol)
+        }
+        card.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            if (options.size > 8) height = maxListH
+        })
+
+        val modalW = if (isLandscape) dp(420) else ViewGroup.LayoutParams.MATCH_PARENT
+        overlay.addView(
+            card,
+            FrameLayout.LayoutParams(modalW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+                leftMargin = dp(24)
+                rightMargin = dp(24)
+            }
+        )
+        modalOverlay = overlay
+        view.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
     companion object {
         private const val PAGE_MAIN = "main"
         private const val PAGE_STYLE = "style"
         private const val PAGE_BACKGROUND = "background"
+        const val PAGE_AI_TRANSLATE = "ai_translate"
         private const val COLOR_ACTIVE_BLUE = 0xFF267FF3.toInt()
         private const val COLOR_INACTIVE_TRACK = 0xFF515151.toInt()
     }
