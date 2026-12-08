@@ -3,6 +3,9 @@ package io.github.neutronlyrichook
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaMetadata
+import android.media.Rating
+import android.media.session.MediaSession
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -97,7 +100,65 @@ object PlaybackStateStore {
     @Volatile
     private var prefetchedLiveQueueAtMs: Long = 0L
 
+    @Volatile
+    private var mediaSessionRef: WeakReference<MediaSession>? = null
+
+    @Volatile
+    private var heartTypeAppliedSessionHash: Int = 0
+
+    @Volatile
+    private var lastMediaMetadata: MediaMetadata? = null
+
+    @Volatile
+    private var lastSyncedHeartState: Boolean? = null
+
     fun isShuffleTransitionInProgress(): Boolean = shuffleTransitionTarget != null
+
+    fun onMediaSessionObserved(session: MediaSession) {
+        mediaSessionRef = WeakReference(session)
+        val idHash = System.identityHashCode(session)
+        if (heartTypeAppliedSessionHash != idHash) {
+            heartTypeAppliedSessionHash = idHash
+            HookEntry.applyHeartRatingType(session)
+        }
+    }
+
+    fun decorateMediaMetadataWithHeart(orig: MediaMetadata): MediaMetadata {
+        lastMediaMetadata = orig
+        val metaTitle = runCatching { orig.getString(MediaMetadata.METADATA_KEY_TITLE) }.getOrNull().orEmpty()
+        val isFav = if (metaTitle.isBlank() || snapshot.title.isBlank() || metaTitle == snapshot.title) {
+            snapshot.isFavorited
+        } else {
+            val origRating = runCatching {
+                orig.getRating(MediaMetadata.METADATA_KEY_USER_RATING)
+                    ?: orig.getRating(MediaMetadata.METADATA_KEY_RATING)
+            }.getOrNull()
+            if (origRating != null && origRating.ratingStyle == Rating.RATING_5_STARS && origRating.isRated) {
+                origRating.starRating >= 5f
+            } else {
+                snapshot.isFavorited
+            }
+        }
+        lastSyncedHeartState = isFav
+        return MediaMetadata.Builder(orig)
+            .putRating(MediaMetadata.METADATA_KEY_USER_RATING, Rating.newHeartRating(isFav))
+            .build()
+    }
+
+    private fun syncMediaSessionFavoriteRating(force: Boolean = false) {
+        val block = Runnable {
+            val session = mediaSessionRef?.get() ?: return@Runnable
+            val baseMeta = lastMediaMetadata ?: return@Runnable
+            val isFav = snapshot.isFavorited
+            if (!force && lastSyncedHeartState == isFav) return@Runnable
+            val updatedMeta = MediaMetadata.Builder(baseMeta)
+                .putRating(MediaMetadata.METADATA_KEY_USER_RATING, Rating.newHeartRating(isFav))
+                .build()
+            lastSyncedHeartState = isFav
+            HookEntry.pushHeartRatingToMediaSession(session, updatedMeta)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
+    }
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -247,6 +308,9 @@ object PlaybackStateStore {
         }
         snapshot = updated
         notifyListeners(updated)
+        if (trackChanged || updated.isFavorited != previous.isFavorited) {
+            syncMediaSessionFavoriteRating(force = trackChanged)
+        }
 
         if (trackChanged && modes.first) {
             queueExecutor.execute {
@@ -316,6 +380,7 @@ object PlaybackStateStore {
         val updated = current.copy(rating = normalized)
         snapshot = updated
         notifyListeners(updated)
+        syncMediaSessionFavoriteRating()
     }
 
     fun onUserRatingCommand(service: Any, rating: Int) {
@@ -327,6 +392,7 @@ object PlaybackStateStore {
             snapshot = updated
             notifyListeners(updated)
         }
+        syncMediaSessionFavoriteRating()
         AudioTagWriter.writeRatingAsync(service as? Context, current.guid, normalized, current.title)
     }
 
@@ -472,17 +538,25 @@ object PlaybackStateStore {
     }
 
     fun toggleFavoriteRating() {
-        val service = serviceRef?.get() ?: return
-        val current = snapshot
-        val targetRating = if (current.isFavorited) 0 else 5
-        try {
-            XposedHelpers.callMethod(service, "U3", 33, targetRating)
-            val updated = current.copy(rating = targetRating)
-            snapshot = updated
-            notifyListeners(updated)
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: toggleFavoriteRating failed: ${t.message}")
+        setFavoriteRating(!snapshot.isFavorited)
+    }
+
+    fun setFavoriteRating(favorited: Boolean) {
+        val block = Runnable {
+            val service = serviceRef?.get() ?: return@Runnable
+            val current = snapshot
+            val targetRating = if (favorited) 5 else 0
+            try {
+                XposedHelpers.callMethod(service, "U3", 33, targetRating)
+                val updated = current.copy(rating = targetRating)
+                snapshot = updated
+                notifyListeners(updated)
+                syncMediaSessionFavoriteRating(force = true)
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: setFavoriteRating($favorited) failed: ${t.message}")
+            }
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
     }
 
     private fun findNeutronMPClass(cl: ClassLoader?): Class<*>? {

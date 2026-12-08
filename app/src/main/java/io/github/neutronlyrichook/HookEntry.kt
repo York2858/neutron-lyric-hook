@@ -6,13 +6,18 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.MediaMetadata
+import android.media.Rating
 import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Handler
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
+import java.lang.reflect.Method
+import java.util.Collections
 import java.util.WeakHashMap
 
 class HookEntry : IXposedHookLoadPackage {
@@ -20,6 +25,7 @@ class HookEntry : IXposedHookLoadPackage {
         private const val TAG = "NeutronLyricHook"
         private const val MODULE_PKG = "io.github.neutronlyrichook"
         private const val TARGET_PKG = "com.neutroncode.mp"
+        private const val SYSTEMUI_PKG = "com.android.systemui"
         private val controllers = WeakHashMap<Activity, LyricOverlayController>()
 
         @Volatile
@@ -27,6 +33,28 @@ class HookEntry : IXposedHookLoadPackage {
 
         @Volatile
         private var nativeHooked = false
+
+        private val isInternalMediaSessionUpdate = ThreadLocal.withInitial { false }
+        private val hookedCallbackOnSetRating = Collections.synchronizedSet(HashSet<Method>())
+
+        fun pushHeartRatingToMediaSession(session: MediaSession, metadata: MediaMetadata) {
+            isInternalMediaSessionUpdate.set(true)
+            try {
+                runCatching { session.setRatingType(Rating.RATING_HEART) }
+                runCatching { session.setMetadata(metadata) }
+            } finally {
+                isInternalMediaSessionUpdate.set(false)
+            }
+        }
+
+        fun applyHeartRatingType(session: MediaSession) {
+            isInternalMediaSessionUpdate.set(true)
+            try {
+                runCatching { session.setRatingType(Rating.RATING_HEART) }
+            } finally {
+                isInternalMediaSessionUpdate.set(false)
+            }
+        }
 
         @JvmStatic
         external fun nativeInstall(): Boolean
@@ -142,22 +170,143 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        if (lpparam.packageName == SYSTEMUI_PKG) {
+            hookSystemUiFluidCloudFavorite(lpparam.classLoader)
+            return
+        }
         if (lpparam.packageName != TARGET_PKG) return
         XposedBridge.log("$TAG: Loaded in ${lpparam.packageName} (${lpparam.processName})")
 
         hookService(lpparam.classLoader)
         hookCoreActivity(lpparam.classLoader)
-        hookMediaSessionMetadata()
+        hookMediaSession()
     }
 
-    private fun hookMediaSessionMetadata() {
+    private fun hookSystemUiFluidCloudFavorite(cl: ClassLoader) {
+        val selectorCls = XposedHelpers.findClassIfExists(
+            "com.oplus.systemui.media.controls.pipeline.MediaActionPrioritySelectorImpl",
+            cl
+        ) ?: return
+        val rule0Cls = XposedHelpers.findClassIfExists(
+            "com.oplus.systemui.media.controls.pipeline.MediaActionPrioritySelectorImpl\$ActionRule\$Rule0",
+            cl
+        )
+        val configCls = XposedHelpers.findClassIfExists(
+            "com.oplus.systemui.media.controls.pipeline.OplusActionConfig",
+            cl
+        )
+
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                selectorCls,
+                "supportOplusActionConfig",
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (param.args[0] == TARGET_PKG) {
+                            param.result = true
+                        }
+                    }
+                }
+            )
+        }.onFailure {
+            XposedBridge.log("$TAG: SystemUI supportOplusActionConfig hook failed: ${it.message}")
+        }
+
+        if (configCls != null) {
+            val heartKey = runCatching {
+                XposedHelpers.getStaticObjectField(configCls, "HEART_ACTION_KEY") as? String
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "oplusLike"
+            runCatching {
+                XposedHelpers.findAndHookMethod(
+                    selectorCls,
+                    "getActionConfigListforPkg",
+                    String::class.java,
+                    MediaMetadata::class.java,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (param.args[0] == TARGET_PKG) {
+                                val cfg = XposedHelpers.newInstance(configCls, heartKey, null)
+                                param.result = Collections.singletonList(cfg)
+                            }
+                        }
+                    }
+                )
+            }.onFailure {
+                XposedBridge.log("$TAG: SystemUI getActionConfigListforPkg hook failed: ${it.message}")
+            }
+        }
+
+        if (rule0Cls != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(
+                    selectorCls,
+                    "handlePkgRule",
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (param.args.isEmpty() || param.args[0] != TARGET_PKG) return
+                            val rule0 = runCatching {
+                                XposedHelpers.getStaticObjectField(rule0Cls, "INSTANCE")
+                            }.getOrNull() ?: return
+                            val target = param.thisObject ?: return
+                            for (fieldName in arrayOf("pkgRule", "pkgRuleQs")) {
+                                @Suppress("UNCHECKED_CAST")
+                                val existing = runCatching {
+                                    XposedHelpers.getObjectField(target, fieldName) as? Map<String, Any?>
+                                }.getOrNull()
+                                if (existing == null || !existing.containsKey(TARGET_PKG)) {
+                                    val updated = LinkedHashMap<String, Any?>(existing?.size?.plus(1) ?: 1)
+                                    if (existing != null) updated.putAll(existing)
+                                    updated[TARGET_PKG] = Collections.singletonList(rule0)
+                                    XposedHelpers.setObjectField(target, fieldName, updated)
+                                }
+                            }
+                        }
+                    }
+                )
+            }.onFailure {
+                XposedBridge.log("$TAG: SystemUI handlePkgRule hook failed: ${it.message}")
+            }
+        }
+
+        XposedBridge.log("$TAG: SystemUI Fluid Cloud favorite hooks installed")
+    }
+
+    private fun hookMediaSession() {
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                MediaSession::class.java,
+                "setRatingType",
+                Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (isInternalMediaSessionUpdate.get() == true) return
+                        val session = param.thisObject as? MediaSession ?: return
+                        PlaybackStateStore.onMediaSessionObserved(session)
+                        param.args[0] = Rating.RATING_HEART
+                    }
+                }
+            )
+        }.onFailure {
+            XposedBridge.log("$TAG: MediaSession.setRatingType hook failed: ${it.message}")
+        }
+
         runCatching {
             XposedHelpers.findAndHookMethod(
                 MediaSession::class.java,
                 "setMetadata",
                 MediaMetadata::class.java,
                 object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (isInternalMediaSessionUpdate.get() == true) return
+                        val session = param.thisObject as? MediaSession ?: return
+                        val meta = param.args[0] as? MediaMetadata ?: return
+                        PlaybackStateStore.onMediaSessionObserved(session)
+                        param.args[0] = PlaybackStateStore.decorateMediaMetadataWithHeart(meta)
+                    }
+
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        if (isInternalMediaSessionUpdate.get() == true) return
                         val meta = param.args[0] as? MediaMetadata ?: return
                         val lyricInfo = runCatching { meta.getString("lyricInfo") }.getOrNull()
                         if (!lyricInfo.isNullOrBlank()) {
@@ -171,6 +320,72 @@ class HookEntry : IXposedHookLoadPackage {
             )
         }.onFailure {
             XposedBridge.log("$TAG: MediaSession.setMetadata hook failed: ${it.message}")
+        }
+
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                MediaSession::class.java,
+                "setPlaybackState",
+                PlaybackState::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (isInternalMediaSessionUpdate.get() == true) return
+                        val session = param.thisObject as? MediaSession
+                        if (session != null) {
+                            PlaybackStateStore.onMediaSessionObserved(session)
+                        }
+                        val state = param.args[0] as? PlaybackState ?: return
+                        if ((state.actions and PlaybackState.ACTION_SET_RATING) == 0L) {
+                            param.args[0] = PlaybackState.Builder(state)
+                                .setActions(state.actions or PlaybackState.ACTION_SET_RATING)
+                                .build()
+                        }
+                    }
+                }
+            )
+        }.onFailure {
+            XposedBridge.log("$TAG: MediaSession.setPlaybackState hook failed: ${it.message}")
+        }
+
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                MediaSession::class.java,
+                "setCallback",
+                MediaSession.Callback::class.java,
+                Handler::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val session = param.thisObject as? MediaSession
+                        if (session != null) {
+                            PlaybackStateStore.onMediaSessionObserved(session)
+                        }
+                        val cb = param.args[0] as? MediaSession.Callback ?: return
+                        val m = XposedHelpers.findMethodExactIfExists(
+                            cb.javaClass,
+                            "onSetRating",
+                            Rating::class.java
+                        ) ?: return
+                        if (hookedCallbackOnSetRating.add(m)) {
+                            XposedBridge.hookMethod(
+                                m,
+                                object : XC_MethodHook() {
+                                    override fun beforeHookedMethod(p: MethodHookParam) {
+                                        val rating = p.args[0] as? Rating ?: return
+                                        if (rating.ratingStyle == Rating.RATING_HEART) {
+                                            val targetFav = rating.isRated && rating.hasHeart()
+                                            XposedBridge.log("$TAG: MediaSession onSetRating(HEART) -> fav=$targetFav")
+                                            PlaybackStateStore.setFavoriteRating(targetFav)
+                                            p.result = null
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            )
+        }.onFailure {
+            XposedBridge.log("$TAG: MediaSession.setCallback hook failed: ${it.message}")
         }
     }
 
