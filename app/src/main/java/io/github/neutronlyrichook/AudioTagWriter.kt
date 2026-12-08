@@ -16,6 +16,7 @@ import java.util.concurrent.Executors
 object AudioTagWriter {
     private const val TAG = "NeutronLyricHook"
     private val writerExecutor = Executors.newSingleThreadExecutor()
+    private val writeLock = Any()
 
     fun writeRatingAsync(context: Context?, guid: Long, rating: Int, trackTitle: String = "") {
         if (guid == 0L) return
@@ -46,28 +47,35 @@ object AudioTagWriter {
         }
     }
 
-    internal fun writeRatingToFile(file: File, rating: Int): Boolean {
+    internal fun writeRatingToFile(file: File, rating: Int): Boolean =
+        writeTagsToFile(file, rating = rating, lyrics = null)
+
+    internal fun writeLyricsToFile(file: File, lyrics: String): Boolean =
+        writeTagsToFile(file, rating = null, lyrics = lyrics)
+
+    private fun writeTagsToFile(file: File, rating: Int?, lyrics: String?): Boolean = synchronized(writeLock) {
+        if (rating == null && lyrics == null) return@synchronized false
         val ext = file.extension.lowercase()
         val magic = ByteArray(12)
         val readCount = FileInputStream(file).use { it.read(magic) }
-        if (readCount < 4) return false
+        if (readCount < 4) return@synchronized false
 
-        return when {
+        when {
             magic[0] == 'f'.code.toByte() && magic[1] == 'L'.code.toByte() &&
                 magic[2] == 'a'.code.toByte() && magic[3] == 'C'.code.toByte() ->
-                writeFlacRating(file, rating)
+                writeFlacTags(file, rating, lyrics)
 
             readCount >= 8 && magic[4] == 'f'.code.toByte() && magic[5] == 't'.code.toByte() &&
                 magic[6] == 'y'.code.toByte() && magic[7] == 'p'.code.toByte() ->
-                writeMp4Rating(file, rating)
+                writeMp4Tags(file, rating, lyrics)
 
             magic[0] == 'I'.code.toByte() && magic[1] == 'D'.code.toByte() &&
                 magic[2] == '3'.code.toByte() ->
-                writeId3v2Rating(file, rating)
+                writeId3v2Tags(file, rating, lyrics)
 
-            ext == "mp3" -> writeId3v2Rating(file, rating)
-            ext in setOf("m4a", "mp4", "m4b", "aac", "alac") -> writeMp4Rating(file, rating)
-            ext == "flac" -> writeFlacRating(file, rating)
+            ext == "mp3" -> writeId3v2Tags(file, rating, lyrics)
+            ext in setOf("m4a", "mp4", "m4b", "aac", "alac") -> writeMp4Tags(file, rating, lyrics)
+            ext == "flac" -> writeFlacTags(file, rating, lyrics)
             else -> false
         }
     }
@@ -78,7 +86,7 @@ object AudioTagWriter {
 
     private data class FlacBlock(val type: Int, val data: ByteArray)
 
-    private fun writeFlacRating(file: File, rating: Int): Boolean {
+    private fun writeFlacTags(file: File, rating: Int?, lyrics: String?): Boolean {
         val totalLen = file.length()
         if (totalLen < 8L) return false
 
@@ -112,7 +120,8 @@ object AudioTagWriter {
         val vorbisIdx = blocks.indexOfFirst { it.type == 4 }
         val updatedVorbisPayload = buildFlacVorbisComment(
             existing = if (vorbisIdx >= 0) blocks[vorbisIdx].data else null,
-            rating = rating
+            rating = rating,
+            lyrics = lyrics
         )
 
         val nonPadding = ArrayList<FlacBlock>()
@@ -169,7 +178,7 @@ object AudioTagWriter {
         out.write(payload)
     }
 
-    private fun buildFlacVorbisComment(existing: ByteArray?, rating: Int): ByteArray {
+    private fun buildFlacVorbisComment(existing: ByteArray?, rating: Int?, lyrics: String?): ByteArray {
         var vendor = "NeutronMP".toByteArray(StandardCharsets.UTF_8)
         val comments = ArrayList<String>()
 
@@ -189,16 +198,19 @@ object AudioTagWriter {
                         buf.get(cBytes)
                         val str = String(cBytes, StandardCharsets.UTF_8)
                         val key = str.substringBefore('=').uppercase()
-                        if (key != "RATING" && !key.startsWith("RATING:")) {
-                            comments.add(str)
-                        }
+                        if (rating != null && (key == "RATING" || key.startsWith("RATING:"))) continue
+                        if (lyrics != null && (key == "LYRICS" || key == "SYNCEDLYRICS" || key == "UNSYNCEDLYRICS")) continue
+                        comments.add(str)
                     }
                 }
             }
         }
 
-        if (rating > 0) {
+        if (rating != null && rating > 0) {
             comments.add("RATING=${rating * 20}")
+        }
+        if (lyrics != null) {
+            comments.add("LYRICS=$lyrics")
         }
 
         val out = ByteArrayOutputStream()
@@ -217,7 +229,7 @@ object AudioTagWriter {
     // MP3 / ID3v2: POPM frame ("NeutronMP\0" + rating byte + 4-byte playcount)
     // -------------------------------------------------------------------------
 
-    private fun writeId3v2Rating(file: File, rating: Int): Boolean {
+    private fun writeId3v2Tags(file: File, rating: Int?, lyrics: String?): Boolean {
         val len = file.length()
         val hasId3 = RandomAccessFile(file, "r").use { raf ->
             if (len < 10L) false else {
@@ -228,16 +240,19 @@ object AudioTagWriter {
         }
 
         if (!hasId3) {
-            if (rating <= 0) return true
-            val popmFrame = buildPopmFrame(majorVersion = 3, rating = rating)
-            val tagBodySize = popmFrame.size + 1024
+            if ((rating == null || rating <= 0) && lyrics == null) return true
+            val frames = ByteArrayOutputStream()
+            if (rating != null && rating > 0) frames.write(buildPopmFrame(majorVersion = 3, rating = rating))
+            if (lyrics != null) frames.write(buildUsltFrame(majorVersion = 3, lyrics = lyrics))
+            val frameBytes = frames.toByteArray()
+            val tagBodySize = frameBytes.size + 1024
             val out = ByteArrayOutputStream(10 + tagBodySize)
             out.write("ID3".toByteArray(StandardCharsets.US_ASCII))
             out.write(3) // v2.3
             out.write(0)
             out.write(0)
             writeSynchsafeInt(out, tagBodySize)
-            out.write(popmFrame)
+            out.write(frameBytes)
             out.write(ByteArray(1024))
             return rewriteWithPrefix(file, 0L, out.toByteArray())
         }
@@ -301,14 +316,19 @@ object AudioTagWriter {
             if (fSize < 0 || pos + 10 + fSize > oldTagBytes.size) {
                 return false
             }
-            if (frameId != "POPM") {
-                framesOut.write(oldTagBytes, pos, 10 + fSize)
+            if (frameId != "POPM" || rating == null) {
+                if (frameId != "USLT" || lyrics == null) {
+                    framesOut.write(oldTagBytes, pos, 10 + fSize)
+                }
             }
             pos += 10 + fSize
         }
 
-        if (rating > 0) {
+        if (rating != null && rating > 0) {
             framesOut.write(buildPopmFrame(majorVersion, rating))
+        }
+        if (lyrics != null) {
+            framesOut.write(buildUsltFrame(majorVersion, lyrics))
         }
 
         val newFrames = framesOut.toByteArray()
@@ -363,13 +383,33 @@ object AudioTagWriter {
         }.toByteArray()
     }
 
+    private fun buildUsltFrame(majorVersion: Int, lyrics: String): ByteArray {
+        val text = lyrics.toByteArray(StandardCharsets.UTF_8)
+        val payload = ByteArrayOutputStream(5 + text.size).apply {
+            write(3) // UTF-8
+            write('e'.code)
+            write('n'.code)
+            write('g'.code)
+            write(0) // empty content descriptor
+            write(text)
+        }.toByteArray()
+
+        return ByteArrayOutputStream(10 + payload.size).apply {
+            write("USLT".toByteArray(StandardCharsets.ISO_8859_1))
+            if (majorVersion == 4) writeSynchsafeInt(this, payload.size) else writeBeInt(this, payload.size)
+            write(0)
+            write(0)
+            write(payload)
+        }.toByteArray()
+    }
+
     // -------------------------------------------------------------------------
     // MP4 / M4A: moov -> udta -> meta -> ilst -> ----:com.apple.iTunes:RATING
     // -------------------------------------------------------------------------
 
     private data class AtomRef(val type: String, val start: Long, val size: Long, val headerSize: Int)
 
-    private fun writeMp4Rating(file: File, rating: Int): Boolean {
+    private fun writeMp4Tags(file: File, rating: Int?, lyrics: String?): Boolean {
         val fileLen = file.length()
         if (fileLen < 16L) return false
 
@@ -388,11 +428,9 @@ object AudioTagWriter {
             raf.readFully(oldMoov)
         }
 
-        val ratingStr = if (rating > 0) (rating * 20).toString() else null
-
         // Try fast in-place update inside existing moov padding (`free` atom) first!
         val moovChildren = readAtomsInBytes(oldMoov, moovAtom.headerSize, oldMoov.size)
-        val newMoov = rebuildMoovWithRating(oldMoov, moovAtom.headerSize, moovChildren, ratingStr)
+        val newMoov = rebuildMoovWithTags(oldMoov, moovAtom.headerSize, moovChildren, rating, lyrics)
             ?: return false
 
         val freeTopRightAfterMoov = topAtoms.firstOrNull {
@@ -450,11 +488,12 @@ object AudioTagWriter {
         }
     }
 
-    private fun rebuildMoovWithRating(
+    private fun rebuildMoovWithTags(
         moovBytes: ByteArray,
         childrenStart: Int,
         moovChildren: List<AtomRef>,
-        ratingStr: String?
+        rating: Int?,
+        lyrics: String?
     ): ByteArray? {
         val udta = moovChildren.firstOrNull { it.type == "udta" }
         val newUdtaBytes = if (udta != null) {
@@ -463,7 +502,8 @@ object AudioTagWriter {
             val meta = udtaChildren.firstOrNull { it.type == "meta" }
             val newMeta = buildMetaAtom(
                 if (meta != null) udtaPayload.copyOfRange(meta.start.toInt(), (meta.start + meta.size).toInt()) else null,
-                ratingStr
+                rating,
+                lyrics
             ) ?: return null
             val childrenOut = ByteArrayOutputStream()
             var wroteMeta = false
@@ -478,7 +518,7 @@ object AudioTagWriter {
             if (!wroteMeta) childrenOut.write(newMeta)
             wrapBox("udta", childrenOut.toByteArray())
         } else {
-            val newMeta = buildMetaAtom(null, ratingStr) ?: return null
+            val newMeta = buildMetaAtom(null, rating, lyrics) ?: return null
             wrapBox("udta", newMeta)
         }
 
@@ -524,9 +564,14 @@ object AudioTagWriter {
         return body
     }
 
-    private fun buildMetaAtom(existingMetaAtom: ByteArray?, ratingStr: String?): ByteArray? {
+    private fun buildMetaAtom(existingMetaAtom: ByteArray?, rating: Int?, lyrics: String?): ByteArray? {
+        val ratingStr = if (rating != null && rating > 0) (rating * 20).toString() else null
+        val touchesRating = rating != null
+        val touchesLyrics = lyrics != null
+        if (!touchesRating && !touchesLyrics) return existingMetaAtom
+
         if (existingMetaAtom == null) {
-            if (ratingStr == null) return null
+            if (ratingStr == null && lyrics == null) return null
             val hdlr = ByteArrayOutputStream(33).apply {
                 write(ByteArray(4)) // version/flags
                 write(ByteArray(4)) // pre_defined
@@ -535,8 +580,10 @@ object AudioTagWriter {
                 write(ByteArray(8)) // reserved
                 write(0) // name null
             }.toByteArray()
-            val ratingAtom = buildFreeformRatingAtom(ratingStr)
-            val ilst = wrapBox("ilst", ratingAtom)
+            val ilstOut = ByteArrayOutputStream()
+            if (ratingStr != null) ilstOut.write(buildFreeformRatingAtom(ratingStr))
+            if (lyrics != null) ilstOut.write(buildLyricAtom(lyrics))
+            val ilst = wrapBox("ilst", ilstOut.toByteArray())
             val metaBody = ByteArrayOutputStream().apply {
                 write(ByteArray(4)) // meta version/flags
                 write(wrapBox("hdlr", hdlr))
@@ -558,7 +605,10 @@ object AudioTagWriter {
             val ilstOut = ByteArrayOutputStream()
             for (item in items) {
                 val itemBytes = existingMetaAtom.copyOfRange(item.start.toInt(), (item.start + item.size).toInt())
-                if (item.type == "----" && isFreeformItunesRatingAtom(itemBytes, item.headerSize)) {
+                if (touchesRating && item.type == "----" && isFreeformItunesRatingAtom(itemBytes, item.headerSize)) {
+                    continue
+                }
+                if (touchesLyrics && item.type == "\u00A9lyr") {
                     continue
                 }
                 ilstOut.write(itemBytes)
@@ -566,10 +616,16 @@ object AudioTagWriter {
             if (ratingStr != null) {
                 ilstOut.write(buildFreeformRatingAtom(ratingStr))
             }
+            if (lyrics != null) {
+                ilstOut.write(buildLyricAtom(lyrics))
+            }
             wrapBox("ilst", ilstOut.toByteArray())
         } else {
-            if (ratingStr == null) return existingMetaAtom
-            wrapBox("ilst", buildFreeformRatingAtom(ratingStr))
+            if (ratingStr == null && lyrics == null) return existingMetaAtom
+            val ilstOut = ByteArrayOutputStream()
+            if (ratingStr != null) ilstOut.write(buildFreeformRatingAtom(ratingStr))
+            if (lyrics != null) ilstOut.write(buildLyricAtom(lyrics))
+            wrapBox("ilst", ilstOut.toByteArray())
         }
 
         val nonFreeMetaChildrenSize = 4 + metaChildren.sumOf {
@@ -641,6 +697,16 @@ object AudioTagWriter {
             write(mean); write(name); write(data)
         }.toByteArray()
         return wrapBox("----", inner)
+    }
+
+    private fun buildLyricAtom(lyrics: String): ByteArray {
+        // ©lyr atom: UTF-8 'data' box payload (version/flags=1, locale=0)
+        val dataPayload = ByteArrayOutputStream().apply {
+            write(0); write(0); write(0); write(1) // type = 1 (UTF-8)
+            write(0); write(0); write(0); write(0) // locale = 0
+            write(lyrics.toByteArray(StandardCharsets.UTF_8))
+        }.toByteArray()
+        return wrapBox("\u00A9lyr", wrapBox("data", dataPayload))
     }
 
     private fun shiftMp4ChunkOffsets(buf: ByteArray, start: Int, end: Int, delta: Long): ByteArray {

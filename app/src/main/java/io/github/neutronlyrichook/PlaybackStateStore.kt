@@ -290,6 +290,18 @@ object PlaybackStateStore {
         }
 
         val previous = snapshot
+        if (trackChanged && (previous.guid != 0L || previous.title.isNotBlank())) {
+            val appCtx = (service as? android.content.Context)?.applicationContext
+            if (appCtx != null) {
+                val previousKey = LyricSettingsStore.trackOffsetKey(previous.guid, previous.title, previous.artist)
+                if (previousKey.isNotBlank()) {
+                    val previousOffset = LyricSettingsStore(appCtx).getTrackOffsetMs(previousKey)
+                    if (previousOffset != 0) {
+                        LyricOffsetBaker.bakeOnTrackChange(appCtx, previous, previousOffset)
+                    }
+                }
+            }
+        }
         if (trackChanged) {
             HookEntry.getLiveActiveContainer()?.let { (liveGuid, liveType, _) ->
                 if (liveType > 0 && (liveGuid != 0L || liveType in setOf(6, 19, 20, 27))) {

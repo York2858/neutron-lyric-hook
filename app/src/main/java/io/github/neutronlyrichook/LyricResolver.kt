@@ -179,8 +179,16 @@ object LyricResolver {
             }
         }
 
-        return bestLocal?.copy(qualityLabel = qualityLabel, isLossless = isLossless)
-            ?: ParsedLyrics.EMPTY.copy(qualityLabel = qualityLabel, isLossless = isLossless)
+        return bestLocal?.copy(
+            qualityLabel = qualityLabel,
+            isLossless = isLossless,
+            audioPath = audioFile?.absolutePath
+        )
+            ?: ParsedLyrics.EMPTY.copy(
+                qualityLabel = qualityLabel,
+                isLossless = isLossless,
+                audioPath = audioFile?.absolutePath
+            )
     }
 
     internal fun isPlaceholderLyrics(lyrics: ParsedLyrics): Boolean {
@@ -208,16 +216,17 @@ object LyricResolver {
     private fun parseLyricFile(file: File): ParsedLyrics? {
         return runCatching {
             val raw = readTextAutoEncoding(file.readBytes())
-            if (file.extension.equals("ttml", ignoreCase = true)) {
+            val parsed = if (file.extension.equals("ttml", ignoreCase = true)) {
                 parseTtml(raw, source = "TTML")
             } else {
-                val parsed = parseLyricText(raw, source = "LRC")
-                if (parsed.hasWordTiming && parsed.source == "LRC") {
-                    parsed.copy(source = "逐字 LRC")
+                val lrc = parseLyricText(raw, source = "LRC")
+                if (lrc.hasWordTiming && lrc.source == "LRC") {
+                    lrc.copy(source = "逐字 LRC")
                 } else {
-                    parsed
+                    lrc
                 }
             }
+            parsed.copy(sourcePath = file.absolutePath)
         }.getOrNull()
     }
 
@@ -1901,6 +1910,8 @@ object LyricResolver {
     }
 
     // --- Pure Kotlin Embedded Tag Readers (MP4/M4A, FLAC, ID3v2 MP3) ---
+
+    internal fun readEmbeddedLyrics(file: File): String? = extractEmbeddedLyrics(file)
 
     private fun extractEmbeddedLyrics(file: File): String? {
         return try {

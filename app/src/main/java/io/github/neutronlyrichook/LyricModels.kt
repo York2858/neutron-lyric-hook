@@ -34,7 +34,11 @@ data class ParsedLyrics(
     val source: String,
     val qualityLabel: String = "",
     val isLossless: Boolean = false,
-    val hasAiTranslation: Boolean = false
+    val hasAiTranslation: Boolean = false,
+    /** Sidecar lyric file that produced these lines (null for embedded / DB / provider lyrics). */
+    val sourcePath: String? = null,
+    /** Audio file that owns these lyrics (used for embedded-tag writes). */
+    val audioPath: String? = null
 ) {
     val hasWordTiming: Boolean
         get() = lines.any { it.hasExplicitWordTiming || it.words.size > 1 || (it.words.size == 1 && it.words[0].endMs > it.words[0].beginMs) }
