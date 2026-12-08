@@ -24,7 +24,7 @@ class LyricTranslationWriterTest {
             "lrc"
         )
         assertEquals(
-            "[00:10.00]Hello\n[00:12.00]World\n[00:10.000]你好\n[00:12.000]世界\n",
+            "[00:10.00]Hello\n[00:12.00]World\n[00:10.000]\u200B你好\n[00:12.000]\u200B世界\n",
             out
         )
     }
@@ -56,6 +56,6 @@ class LyricTranslationWriterTest {
             lyrics(LyricLine(9_500L, "Hello", translation = "你好")),
             "lrc"
         )
-        assertTrue(out.contains("[00:10.000]你好"))
+        assertTrue(out.contains("[00:10.000]\u200B你好"))
     }
 }

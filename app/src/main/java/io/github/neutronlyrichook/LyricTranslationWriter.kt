@@ -42,7 +42,9 @@ object LyricTranslationWriter {
             val translation = line.translation?.replace(NEWLINE, " ")?.trim().orEmpty()
             if (translation.isEmpty() || translation == line.text.trim()) continue
             val rawTime = (line.timeMs + existingOffset).coerceAtLeast(0L)
-            val candidate = LyricTimelineShifter.formatLrcTimestamp(rawTime) + translation
+            // U+200B is invisible in normal lyric viewers but lets our parser mark this as an
+            // explicit translation line instead of guessing it as a pronunciation line.
+            val candidate = LyricTimelineShifter.formatLrcTimestamp(rawTime) + "\u200B" + translation
             if (raw.contains(candidate)) continue
             out.append(candidate).append(newline)
         }

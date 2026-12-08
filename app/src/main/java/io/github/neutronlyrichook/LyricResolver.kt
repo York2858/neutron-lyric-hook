@@ -61,6 +61,7 @@ object LyricResolver {
 
     private val TIME_TAG_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
     private val OFFSET_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*]""", RegexOption.IGNORE_CASE)
+    private val TRANSLATION_LINE_PREFIX_REGEX = Regex("(?:\u200B|【译】|\\[译]|\\[trans])\\s*(.*)$", RegexOption.IGNORE_CASE)
     private val META_TAG_REGEX = Regex("""^\[(?:ti|ar|al|au|by|offset|re|ve|length|id|kana|trans|roma):.*]$""", RegexOption.IGNORE_CASE)
     private val INLINE_WORD_TIME_REGEX = Regex("""<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>""")
     private val BG_WRAPPER_REGEX = Regex("""^\[bg:\s*(.*)]$""", RegexOption.IGNORE_CASE)
@@ -1262,6 +1263,25 @@ object LyricResolver {
             var bodyRaw = line.substring(pos).trim()
             if (bodyRaw.isEmpty()) continue
 
+            val translationMatch = TRANSLATION_LINE_PREFIX_REGEX.matchEntire(bodyRaw)
+            if (translationMatch != null) {
+                val translationText = translationMatch.groupValues[1].trim()
+                if (translationText.isNotEmpty()) {
+                    for (t in distinctLeadingTimes) {
+                        entries.add(
+                            LrcEntry(
+                                timeMs = (t - offsetMs).coerceAtLeast(0L),
+                                endTimeMs = -1L,
+                                text = "",
+                                words = emptyList(),
+                                translation = translationText
+                            )
+                        )
+                    }
+                }
+                continue
+            }
+
             var isBgLine = false
             BG_WRAPPER_REGEX.matchEntire(bodyRaw)?.let { bgM ->
                 isBgLine = true
@@ -1512,6 +1532,13 @@ object LyricResolver {
             val t = e.text.trim()
             if (t.isNotEmpty() && t != primaryText && t !in transParts && e.backgroundText.isNullOrBlank()) {
                 transParts.add(t)
+            }
+            val explicitTranslation = e.translation?.trim()
+            if (!explicitTranslation.isNullOrEmpty() &&
+                explicitTranslation != primaryText &&
+                explicitTranslation !in transParts
+            ) {
+                transParts.add(explicitTranslation)
             }
         }
         val bgCandidate = group.firstOrNull { it !== primary && !it.backgroundText.isNullOrBlank() }
