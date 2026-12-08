@@ -149,7 +149,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
     }
 
-    // Auto-hiding Portrait bottom chrome matching Halcyon AppleMusicLyricsSessionPage
+    // Portrait bottom chrome visibility (hidden on physical swipe DOWN >= 48dp, revealed on physical swipe UP >= 10dp)
     private var portraitChromeVisible = true
     private var portraitChromeGeneration = 0
     private val chromeAutoHideRunnable = Runnable {
@@ -157,6 +157,117 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             setPortraitChromeVisible(false, animate = true)
         }
     }
+
+    private inner class PortraitChromeSwipeTracker(private val isQueue: Boolean) {
+        private val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
+        private val hideDownThresholdPx = dpF(48f)
+        private val showUpThresholdPx = dpF(10f)
+
+        private var activePointerId = MotionEvent.INVALID_POINTER_ID
+        private var downX = 0f
+        private var downY = 0f
+        private var lastY = 0f
+        private var downAccumPx = 0f
+        private var upAccumPx = 0f
+        private var horizontalDominant = false
+        private var verticalEngaged = false
+
+        fun reset() {
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            downAccumPx = 0f
+            upAccumPx = 0f
+            horizontalDominant = false
+            verticalEngaged = false
+        }
+
+        fun onTouch(ev: MotionEvent) {
+            if (isLandscapeMode ||
+                !dialog.isShowing ||
+                settingsSheet != null ||
+                previewSeekFraction != null ||
+                (isQueue && queueListView.draggingPosition != AdapterView.INVALID_POSITION)
+            ) {
+                reset()
+                return
+            }
+
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    activePointerId = ev.getPointerId(0)
+                    downX = ev.x
+                    downY = ev.y
+                    lastY = ev.y
+                    downAccumPx = 0f
+                    upAccumPx = 0f
+                    horizontalDominant = false
+                    verticalEngaged = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (activePointerId == MotionEvent.INVALID_POINTER_ID) return
+                    val idx = ev.findPointerIndex(activePointerId)
+                    if (idx < 0) return
+                    val curX = ev.getX(idx)
+                    val curY = ev.getY(idx)
+                    val dy = curY - lastY
+                    lastY = curY
+
+                    if (!verticalEngaged) {
+                        val totalDx = abs(curX - downX)
+                        val totalDy = abs(curY - downY)
+                        if (totalDx > touchSlop && totalDx > totalDy * 1.2f) {
+                            horizontalDominant = true
+                        } else if (totalDy > touchSlop * 0.5f) {
+                            verticalEngaged = true
+                        }
+                    }
+                    if (horizontalDominant) return
+
+                    if (dy > 0f) {
+                        // Finger sliding physically DOWN: hide bottom controls after threshold
+                        downAccumPx += dy
+                        upAccumPx = 0f
+                        if (downAccumPx >= hideDownThresholdPx) {
+                            downAccumPx = 0f
+                            if (portraitChromeVisible) {
+                                handler.removeCallbacks(chromeAutoHideRunnable)
+                                setPortraitChromeVisible(false, animate = true)
+                            }
+                        }
+                    } else if (dy < 0f) {
+                        // Finger sliding physically UP: show bottom controls immediately
+                        upAccumPx += -dy
+                        downAccumPx = 0f
+                        if (upAccumPx >= showUpThresholdPx) {
+                            upAccumPx = 0f
+                            if (!portraitChromeVisible) {
+                                revealPortraitChrome()
+                            } else if (!showQueuePage) {
+                                scheduleChromeAutoHide()
+                            }
+                        }
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val upIdx = ev.actionIndex
+                    if (ev.getPointerId(upIdx) == activePointerId) {
+                        val nextIdx = if (upIdx == 0) 1 else 0
+                        if (nextIdx < ev.pointerCount) {
+                            activePointerId = ev.getPointerId(nextIdx)
+                            lastY = ev.getY(nextIdx)
+                            downX = ev.getX(nextIdx)
+                            downY = ev.getY(nextIdx)
+                        } else {
+                            reset()
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> reset()
+            }
+        }
+    }
+
+    private val lyricChromeSwipeTracker = PortraitChromeSwipeTracker(isQueue = false)
+    private val queueChromeSwipeTracker = PortraitChromeSwipeTracker(isQueue = true)
 
     private var insetLeft = 0
     private var insetTop = 0
@@ -277,18 +388,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            onTouchObserver = { ev -> lyricChromeSwipeTracker.onTouch(ev) }
             addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
                 if ((r - l) != (oldR - oldL) || (b - t) != (oldB - oldT)) {
                     applyPerspectiveTransform()
                 }
             }
         }
-
-        val lyricTapSlop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
-        var lyricDownX = 0f
-        var lyricDownY = 0f
-        var lyricMoved = false
-        var suppressNextItemClick = false
 
         lyricListView = ListView(activity).apply {
             divider = null
@@ -299,55 +405,17 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             clipChildren = false
             setSelector(android.R.color.transparent)
             adapter = this@LyricOverlayController.adapter
-            setOnTouchListener { _, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        lyricDownX = ev.x
-                        lyricDownY = ev.y
-                        lyricMoved = false
-                        suppressNextItemClick = false
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (!lyricMoved && (abs(ev.x - lyricDownX) > lyricTapSlop || abs(ev.y - lyricDownY) > lyricTapSlop)) {
-                            lyricMoved = true
-                        }
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        if (!lyricMoved && !isLandscapeMode && !showQueuePage) {
-                            val hitPos = pointToPosition(ev.x.toInt(), ev.y.toInt())
-                            if (!portraitChromeVisible) {
-                                // Apple Music `tap_target_guideline = 0.425` (lower 57.5% or blank space toggles controls back ON)
-                                if (ev.y >= height * 0.425f || hitPos == AdapterView.INVALID_POSITION) {
-                                    suppressNextItemClick = true
-                                    revealPortraitChrome()
-                                }
-                            } else if (hitPos == AdapterView.INVALID_POSITION) {
-                                suppressNextItemClick = true
-                                togglePortraitChrome()
-                            }
-                        }
-                    }
-                }
-                false
-            }
             setOnItemClickListener { _, _, position, _ ->
-                if (suppressNextItemClick) {
-                    suppressNextItemClick = false
-                    return@setOnItemClickListener
-                }
                 if (this@LyricOverlayController.adapter.isInterludePosition(position)) {
                     val gap = this@LyricOverlayController.adapter.getInterludeAt(position)
                     if (gap != null && displaySettings.clickSeek) {
                         clearManualScrollLock()
                         val targetMs = (gap.startMs + (gap.endMs - gap.startMs) / 2L).coerceAtMost(gap.endMs - 1L)
                         PlaybackStateStore.seekAndPlay((targetMs + trackOffsetMs).coerceAtLeast(0L))
-                    } else if (!isLandscapeMode && !showQueuePage) {
-                        togglePortraitChrome()
                     }
                     return@setOnItemClickListener
                 }
                 if (!displaySettings.clickSeek) {
-                    if (!isLandscapeMode && !showQueuePage) togglePortraitChrome()
                     return@setOnItemClickListener
                 }
                 val line = this@LyricOverlayController.adapter.getLineAtAdapterPos(position) ?: return@setOnItemClickListener
@@ -369,12 +437,6 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                         if (!keepLinesSharp) {
                             keepLinesSharp = true
                             this@LyricOverlayController.adapter.setKeepLinesSharp(true)
-                        }
-                        if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL &&
-                            !isLandscapeMode && !showQueuePage && portraitChromeVisible
-                        ) {
-                            handler.removeCallbacks(chromeAutoHideRunnable)
-                            setPortraitChromeVisible(false, animate = true)
                         }
                     } else if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_IDLE) {
                         if (isManualScrolling) {
@@ -419,12 +481,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             setTextColor(0x88FFFFFF.toInt())
             gravity = Gravity.CENTER
             setPadding(dp(32), 0, dp(32), 0)
+            isClickable = true
             visibility = View.GONE
-            setOnClickListener {
-                if (!isLandscapeMode && !showQueuePage) {
-                    togglePortraitChrome()
-                }
-            }
         }
 
         lyricContainer.addView(
@@ -566,7 +624,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         queueBreadcrumbBar.addView(queueBreadcrumbCount)
         queueContainer.addView(queueBreadcrumbBar)
 
-        val queueFeatherWrap = EdgeFeatherFrameLayout(activity, topEdgeDp = 6f, bottomEdgeDp = 16f)
+        val queueFeatherWrap = EdgeFeatherFrameLayout(activity, topEdgeDp = 6f, bottomEdgeDp = 16f).apply {
+            onTouchObserver = { ev -> queueChromeSwipeTracker.onTouch(ev) }
+        }
         queueListView = QueueDragReorderListView(activity).apply {
             divider = null
             dividerHeight = 0
@@ -593,6 +653,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             setTextColor(0x73FFFFFF)
             gravity = Gravity.CENTER
+            isClickable = true
             visibility = View.GONE
         }
         queueFeatherWrap.addView(
@@ -841,11 +902,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         val btnCornerTrans = makeCornerTranslateButton().apply {
             setPadding(dp(32), dp(10), dp(10), 0)
         }
-        val cornerSpacer = View(activity).apply {
-            setOnClickListener {
-                if (!showQueuePage) togglePortraitChrome()
-            }
-        }
+        val cornerSpacer = View(activity)
         val btnCornerVocal = makeCornerVocalButton().apply {
             setPadding(dp(10), dp(10), dp(32), 0)
         }
@@ -1363,16 +1420,6 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         scheduleChromeAutoHide()
     }
 
-    private fun togglePortraitChrome() {
-        if (isLandscapeMode || showQueuePage) return
-        if (portraitChromeVisible) {
-            handler.removeCallbacks(chromeAutoHideRunnable)
-            setPortraitChromeVisible(false, animate = true)
-        } else {
-            revealPortraitChrome()
-        }
-    }
-
     private fun scheduleChromeAutoHide() {
         handler.removeCallbacks(chromeAutoHideRunnable)
         if (!isLandscapeMode && !showQueuePage && dialog.isShowing && settingsSheet == null && previewSeekFraction == null) {
@@ -1388,7 +1435,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         tapZone?.visibility = View.GONE
 
         chrome.animate().cancel()
-        val slideOffset = dpF(10f)
+        val slideOffset = dpF(36f)
         if (visible) {
             if (chrome.visibility != View.VISIBLE) {
                 chrome.alpha = if (animate) 0f else 1f

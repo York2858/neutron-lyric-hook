@@ -983,10 +983,21 @@ class EdgeFeatherFrameLayout(
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
     private var cachedHeight = -1
+    var onTouchObserver: ((MotionEvent) -> Unit)? = null
 
     init {
         setWillNotDraw(false)
         setLayerType(LAYER_TYPE_HARDWARE, null)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(ev)
+        val observer = onTouchObserver
+        if (observer != null) {
+            observer.invoke(ev)
+            return true
+        }
+        return handled
     }
 
     override fun dispatchDraw(canvas: Canvas) {
