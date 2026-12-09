@@ -6,11 +6,16 @@ import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.Rating
 import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcel
 import android.os.SystemClock
+import android.widget.Toast
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
+import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArraySet
@@ -20,6 +25,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 object PlaybackStateStore {
     private const val TAG = "NeutronLyricHook"
+    private const val FAVORITE_CHANGED_EVENT = "io.github.neutronlyrichook.event.FAVORITE_CHANGED"
+    private const val FAVORITE_CONFIRMATION_TIMEOUT_MS = 3_000L
 
     interface Listener {
         fun onSnapshotChanged(snapshot: PlaybackSnapshot)
@@ -114,28 +121,79 @@ object PlaybackStateStore {
     @Volatile
     private var mediaSessionRef: WeakReference<MediaSession>? = null
 
+    private class PendingFavoriteAnnouncement(
+        session: MediaSession,
+        val guid: Long,
+        val rating: Int
+    ) {
+        val session = WeakReference(session)
+        val expiresAt = SystemClock.elapsedRealtime() + FAVORITE_CONFIRMATION_TIMEOUT_MS
+    }
+
+    @Volatile
+    private var pendingFavoriteAnnouncement: PendingFavoriteAnnouncement? = null
+
     @Volatile
     private var heartTypeAppliedSessionHash: Int = 0
 
     @Volatile
-    private var lastMediaMetadata: MediaMetadata? = null
+    private var lastSyncedHeartState: Boolean? = null
+
+    // --- lyricInfo published on the player's own MediaSession (ColorOS bridge contract) ---
+
+    internal const val LYRIC_INFO_KEY = LockscreenMediaCommand.LYRIC_INFO
+    private const val LOCKSCREEN_ACTION_OWNER = "io.github.neutronlyrichook.lockscreen_translation"
+    private const val MAX_METADATA_BYTES = 512 * 1024
+    private const val LYRIC_INFO_OFFSET_DEBOUNCE_MS = 150L
+
+    private data class LyricPublication(
+        val session: WeakReference<MediaSession>,
+        val trackKey: String,
+        val json: String,
+        val translated: Boolean
+    )
 
     @Volatile
-    private var lastSyncedHeartState: Boolean? = null
+    private var lyricPublication: LyricPublication? = null
+
+    @Volatile
+    private var lockscreenHeartSession: WeakReference<MediaSession>? = null
+
+    @Volatile
+    private var lyricInfoLastLyrics: ParsedLyrics? = null
+
+    @Volatile
+    private var lyricInfoLastSnapshotIdentity: String = ""
+
+    @Volatile
+    private var lyricInfoTrackIdentity: String = ""
+
+    @Volatile
+    private var lyricInfoGeneration: Int = 0
+
+    @Volatile
+    private var lyricInfoOffsetHintKey: String = ""
+
+    @Volatile
+    private var lyricInfoOffsetHintMs: Int = 0
+
+    private val lyricInfoPublishRunnable = Runnable { publishLyricInfoNow() }
 
     fun isShuffleTransitionInProgress(): Boolean = shuffleTransitionTarget != null
 
     fun onMediaSessionObserved(session: MediaSession) {
+        val previous = mediaSessionRef?.get()
+        if (previous === session || (previous?.isActive == true && !session.isActive)) return
         mediaSessionRef = WeakReference(session)
         val idHash = System.identityHashCode(session)
         if (heartTypeAppliedSessionHash != idHash) {
             heartTypeAppliedSessionHash = idHash
             HookEntry.applyHeartRatingType(session)
         }
+        if (snapshot.title.isNotBlank()) scheduleLyricInfoPublish(0L)
     }
 
     fun decorateMediaMetadataWithHeart(orig: MediaMetadata): MediaMetadata {
-        lastMediaMetadata = orig
         val metaTitle = runCatching { orig.getString(MediaMetadata.METADATA_KEY_TITLE) }.getOrNull().orEmpty()
         val isFav = if (metaTitle.isBlank() || snapshot.title.isBlank() || metaTitle == snapshot.title) {
             snapshot.isFavorited
@@ -159,7 +217,8 @@ object PlaybackStateStore {
     private fun syncMediaSessionFavoriteRating(force: Boolean = false) {
         val block = Runnable {
             val session = mediaSessionRef?.get() ?: return@Runnable
-            val baseMeta = lastMediaMetadata ?: return@Runnable
+            val baseMeta = session.controller.metadata ?: return@Runnable
+            if (!metadataMatchesSnapshot(baseMeta, snapshot)) return@Runnable
             val isFav = snapshot.isFavorited
             if (!force && lastSyncedHeartState == isFav) return@Runnable
             val updatedMeta = MediaMetadata.Builder(baseMeta)
@@ -169,6 +228,249 @@ object PlaybackStateStore {
             HookEntry.pushHeartRatingToMediaSession(session, updatedMeta)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
+    }
+
+    internal fun ownsLyricInfo(json: String): Boolean =
+        runCatching { JSONObject(json).optString("source") == LyricInfoPayload.SOURCE }.getOrDefault(false)
+
+    fun retainPublishedLyrics(session: MediaSession, meta: MediaMetadata): MediaMetadata {
+        val existing = meta.getString(LYRIC_INFO_KEY).orEmpty()
+        if (existing.isNotBlank() && !ownsLyricInfo(existing)) return meta
+        val snap = snapshot
+        val cached = lyricPublication?.takeIf {
+            it.session.get() === session && it.trackKey == LyricInfoPayload.trackKey(snap) &&
+                metadataMatchesSnapshot(meta, snap)
+        }
+        if (cached == null) {
+            return if (existing.isBlank()) meta else MediaMetadata.Builder(meta).putString(LYRIC_INFO_KEY, null).build()
+        }
+        if (existing == cached.json) return meta
+        return metadataWithLyrics(meta, cached.json) ?: meta
+    }
+
+    fun onHostMetadataPublished(session: MediaSession) {
+        if (mediaSessionRef?.get() === session) scheduleLyricInfoPublish(0L)
+    }
+
+    fun onHostPlaybackStatePublished(session: MediaSession) {
+        if (mediaSessionRef?.get() === session) NeutronLyriconPublisher.onPlaybackStateChanged(session)
+    }
+
+    internal fun handleLockscreenCommand(session: MediaSession, action: String, track: LockscreenMediaCommand.Track) {
+        mainHandler.post {
+            if (mediaSessionRef?.get() !== session) return@post
+            val metadata = session.controller.metadata ?: return@post
+            if (LockscreenMediaCommand.track(metadata) != track) return@post
+            if (action == LockscreenMediaCommand.BIND_HEART) {
+                if (lockscreenHeartSession?.get() !== session) {
+                    lockscreenHeartSession = WeakReference(session)
+                    refreshLockscreenActions(session)
+                }
+                return@post
+            }
+            if (!metadataMatchesSnapshot(metadata, snapshot)) return@post
+            if (action == LockscreenMediaCommand.TOGGLE_HEART) {
+                setFavoriteRating(!snapshot.isFavorited, session)
+                return@post
+            }
+            val context = (serviceRef?.get() as? Context)?.applicationContext ?: return@post
+            if (isAiTranslatingCurrentTrack()) {
+                Toast.makeText(context, "正在翻译当前歌曲", Toast.LENGTH_SHORT).show()
+                return@post
+            }
+            Toast.makeText(context, "正在请求歌词翻译", Toast.LENGTH_SHORT).show()
+            triggerAiTranslation(context) { message ->
+                if (mediaSessionRef?.get() === session &&
+                    session.controller.metadata?.let(LockscreenMediaCommand::track) == track
+                ) {
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun decorateLockscreenActions(session: MediaSession, state: PlaybackState): PlaybackState {
+        val publication = lyricPublication
+        val translationAction = state.customActions.firstOrNull { it.action == LockscreenMediaCommand.BRIDGE_TRANSLATION }
+        val ours = translationAction?.extras?.getBoolean(LOCKSCREEN_ACTION_OWNER) == true
+        val shouldAdd = lockscreenHeartSession?.get() === session &&
+            publication?.session?.get() === session && publication.translated &&
+            publication.trackKey == LyricInfoPayload.trackKey(snapshot)
+        val actions = state.actions or PlaybackState.ACTION_SET_RATING
+        if (!shouldAdd && ours) {
+            return PlaybackState.Builder()
+                .setState(state.state, state.position, state.playbackSpeed, state.lastPositionUpdateTime)
+                .setBufferedPosition(state.bufferedPosition)
+                .setActions(actions)
+                .setErrorMessage(state.errorMessage)
+                .setActiveQueueItemId(state.activeQueueItemId)
+                .setExtras(state.extras)
+                .apply { state.customActions.filterNot { it === translationAction }.forEach(::addCustomAction) }
+                .build()
+        }
+        if (shouldAdd && translationAction == null) {
+            val action = PlaybackState.CustomAction.Builder(
+                LockscreenMediaCommand.BRIDGE_TRANSLATION, "翻译", android.R.drawable.ic_menu_manage
+            ).setExtras(Bundle().apply { putBoolean(LOCKSCREEN_ACTION_OWNER, true) }).build()
+            return PlaybackState.Builder(state).setActions(actions).addCustomAction(action).build()
+        }
+        return if (actions == state.actions) state else PlaybackState.Builder(state).setActions(actions).build()
+    }
+
+    private fun refreshLockscreenActions(session: MediaSession) {
+        if (lockscreenHeartSession?.get() !== session) return
+        runCatching {
+            val state = session.controller.playbackState ?: return
+            val next = decorateLockscreenActions(session, state)
+            if (next !== state) session.setPlaybackState(next)
+        }.onFailure {
+            XposedBridge.log("$TAG: lockscreen action refresh failed: ${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun updateLyricPublication(session: MediaSession, next: LyricPublication?) {
+        val previous = lyricPublication
+        lyricPublication = next
+        if ((previous?.translated == true) != (next?.translated == true) ||
+            (next?.translated == true && previous?.session?.get() !== session)
+        ) refreshLockscreenActions(session)
+    }
+
+    /**
+     * Live lyric offset (including drag preview) for the current track. The offset is
+     * also written into the published timeline so ColorOS keeps in sync in real time.
+     */
+    fun updateActiveLyricOffset(offsetKey: String, offsetMs: Int) {
+        val clamped = offsetMs.coerceIn(-5000, 5000)
+        if (offsetKey == lyricInfoOffsetHintKey && clamped == lyricInfoOffsetHintMs) return
+        lyricInfoOffsetHintKey = offsetKey
+        lyricInfoOffsetHintMs = clamped
+        if (offsetKey.isNotBlank()) {
+            scheduleLyricInfoPublish(LYRIC_INFO_OFFSET_DEBOUNCE_MS)
+        }
+    }
+
+    private fun scheduleLyricInfoPublish(delayMs: Long) {
+        mainHandler.removeCallbacks(lyricInfoPublishRunnable)
+        if (delayMs <= 0L) {
+            mainHandler.post(lyricInfoPublishRunnable)
+        } else {
+            mainHandler.postDelayed(lyricInfoPublishRunnable, delayMs)
+        }
+    }
+
+    private fun maybePublishLyricInfoForSnapshot(s: PlaybackSnapshot) {
+        val identity = LyricInfoPayload.trackKey(s)
+        if (s.lyrics === lyricInfoLastLyrics && identity == lyricInfoLastSnapshotIdentity) return
+        lyricInfoLastLyrics = s.lyrics
+        lyricInfoLastSnapshotIdentity = identity
+        scheduleLyricInfoPublish(0L)
+    }
+
+    private fun publishLyricInfoNow() {
+        val session = mediaSessionRef?.get() ?: return
+        val base = runCatching { session.controller.metadata }.getOrNull()
+        if (base == null) {
+            updateLyricPublication(session, null)
+            return
+        }
+        val snap = snapshot
+        val hostJson = base.getString(LYRIC_INFO_KEY).orEmpty()
+        if (!metadataMatchesSnapshot(base, snap)) {
+            updateLyricPublication(session, null)
+            return
+        }
+
+        val offsetMs = currentLyricOffsetMs(snap)
+        val forceNoLyric = LyricResolver.isPlaceholderLyrics(snap.lyrics)
+        val mediaId = base.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.takeIf { it.isNotBlank() }
+        (serviceRef?.get() as? Context)?.applicationContext?.let { context ->
+            NeutronLyriconPublisher.updateSong(context, session, snap, mediaId, offsetMs, !forceNoLyric) {
+                val current = snapshot
+                mediaSessionRef?.get() === session && current.guid == snap.guid &&
+                    current.title == snap.title && current.lyrics === snap.lyrics
+            }
+        }
+        if (hostJson.isNotBlank() && !ownsLyricInfo(hostJson)) {
+            updateLyricPublication(session, null)
+            return
+        }
+
+        val identity = LyricInfoPayload.trackKey(snap)
+        if (identity != lyricInfoTrackIdentity) {
+            lyricInfoTrackIdentity = identity
+            lyricInfoGeneration++
+        }
+
+        if (hostJson.isBlank() && (forceNoLyric || snap.lyrics.lines.none { it.timeMs >= 0 && it.text.isNotBlank() })) {
+            updateLyricPublication(session, null)
+            return
+        }
+
+        fun encode(includeRawLyric: Boolean) = LyricInfoPayload.build(
+            snap, offsetMs, lyricInfoGeneration, mediaId, includeRawLyric, forceNoLyric
+        )
+        var json = encode(includeRawLyric = true)
+        var updated = if (json == hostJson) base else metadataWithLyrics(base, json)
+        if (updated == null) {
+            json = encode(includeRawLyric = false)
+            updated = if (json == hostJson) base else metadataWithLyrics(base, json)
+        }
+        if (updated == null) {
+            XposedBridge.log("$TAG: lyricInfo skipped because metadata exceeds the parcel budget")
+            return
+        }
+
+        if (mediaSessionRef?.get() !== session || LyricInfoPayload.trackKey(snapshot) != identity) return
+        if (updated !== base && !HookEntry.pushLyricInfoToMediaSession(session, updated, json)) return
+
+        val payload = JSONObject(json)
+        val hasTranslation = payload.optString("translationLyric").isNotBlank()
+        updateLyricPublication(session, LyricPublication(WeakReference(session), identity, json, hasTranslation))
+        if (updated !== base) {
+            XposedBridge.log("$TAG: lyricInfo published generation=$lyricInfoGeneration offsetMs=$offsetMs " +
+                "lines=${payload.optString("lyric").lineSequence().count { it.isNotBlank() }} " +
+                "wordTiming=${payload.has("rawLyric")} translation=$hasTranslation")
+        }
+    }
+
+    private fun metadataWithLyrics(base: MediaMetadata, json: String): MediaMetadata? {
+        val updated = MediaMetadata.Builder(base).putString(LYRIC_INFO_KEY, json).build()
+        val parcel = Parcel.obtain()
+        return try {
+            updated.writeToParcel(parcel, 0)
+            updated.takeIf { parcel.dataSize() <= MAX_METADATA_BYTES }
+        } finally {
+            parcel.recycle()
+        }
+    }
+
+    private fun metadataMatchesSnapshot(meta: MediaMetadata, snap: PlaybackSnapshot): Boolean {
+        val mediaId = runCatching { meta.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) }
+            .getOrNull()
+            ?.trim()
+            .orEmpty()
+        if (mediaId.isNotEmpty() && snap.guid != 0L && mediaId == snap.guid.toString()) return true
+        val title = runCatching { meta.getString(MediaMetadata.METADATA_KEY_TITLE) }
+            .getOrNull()
+            ?.trim()
+            .orEmpty()
+        if (title.isEmpty()) return false
+        val want = snap.title.trim()
+        if (want.isEmpty()) return false
+        if (!title.equals(want, ignoreCase = true)) return false
+        val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty().trim()
+        val album = meta.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty().trim()
+        return (artist.isBlank() || snap.artist.isBlank() || artist.equals(snap.artist.trim(), ignoreCase = true)) &&
+            (album.isBlank() || snap.album.isBlank() || album.equals(snap.album.trim(), ignoreCase = true))
+    }
+
+    private fun currentLyricOffsetMs(snap: PlaybackSnapshot): Int {
+        val key = LyricSettingsStore.trackOffsetKey(snap.guid, snap.title, snap.artist)
+        if (key.isBlank()) return 0
+        if (key == lyricInfoOffsetHintKey) return lyricInfoOffsetHintMs
+        val ctx = (serviceRef?.get() as? Context)?.applicationContext ?: return 0
+        return runCatching { LyricSettingsStore(ctx).getTrackOffsetMs(key) }.getOrDefault(0)
     }
 
     fun addListener(listener: Listener) {
@@ -220,6 +522,7 @@ object PlaybackStateStore {
     fun detachService(service: Any) {
         if (serviceRef?.get() === service) {
             serviceRef = null
+            NeutronLyriconPublisher.disconnect()
         }
     }
 
@@ -421,6 +724,26 @@ object PlaybackStateStore {
         AudioTagWriter.writeRatingAsync(service as? Context, current.guid, normalized, current.title)
     }
 
+    // U3 queues the command. z3 applies the rating reported back by Neutron's player.
+    fun onFavoriteRatingConfirmed(guid: Long, rating: Int) {
+        val pending = pendingFavoriteAnnouncement ?: return
+        if (pending.guid != guid || pending.rating != rating) return
+        mainHandler.post {
+            if (pendingFavoriteAnnouncement !== pending) return@post
+            pendingFavoriteAnnouncement = null
+            if (SystemClock.elapsedRealtime() >= pending.expiresAt || snapshot.guid != guid) return@post
+            val session = pending.session.get() ?: return@post
+            if (mediaSessionRef?.get() !== session || !session.isActive) return@post
+            runCatching {
+                val extras = Bundle().apply { putInt("rating", rating) }
+                session.sendSessionEvent(FAVORITE_CHANGED_EVENT, extras)
+                XposedBridge.log("$TAG: sent confirmed favorite event, favorite=${rating == 5}")
+            }.onFailure {
+                XposedBridge.log("$TAG: confirmed favorite event failed: ${it.message}")
+            }
+        }
+    }
+
     fun onLocalProviderMetadataJson(metaTitle: String, rawJson: String) {
         lyricExecutor.execute {
             val (songName, parsed) = LyricResolver.parseLocalProviderMetadataJson(rawJson) ?: return@execute
@@ -603,6 +926,7 @@ object PlaybackStateStore {
     }
 
     private fun notifyListeners(s: PlaybackSnapshot) {
+        maybePublishLyricInfoForSnapshot(s)
         for (l in listeners) {
             l.onSnapshotChanged(s)
         }
@@ -704,11 +1028,26 @@ object PlaybackStateStore {
         setFavoriteRating(!snapshot.isFavorited)
     }
 
-    fun setFavoriteRating(favorited: Boolean) {
+    fun setFavoriteRating(favorited: Boolean, requestSession: MediaSession? = null) {
         val block = Runnable {
             val service = serviceRef?.get() ?: return@Runnable
             val current = snapshot
             val targetRating = if (favorited) 5 else 0
+            val previous = pendingFavoriteAnnouncement?.takeIf {
+                it.session.get() === requestSession && it.guid == current.guid &&
+                    SystemClock.elapsedRealtime() < it.expiresAt
+            }
+            val pending = if (requestSession != null && requestSession === mediaSessionRef?.get() && current.guid != 0L) {
+                val expectedRating = previous?.rating ?: runCatching {
+                    XposedHelpers.getIntField(service, "t")
+                }.getOrDefault(current.rating)
+                when {
+                    previous?.rating == targetRating -> previous
+                    (expectedRating >= 5) != favorited -> PendingFavoriteAnnouncement(requestSession, current.guid, targetRating)
+                    else -> null
+                }
+            } else null
+            pendingFavoriteAnnouncement = pending
             try {
                 XposedHelpers.callMethod(service, "U3", 33, targetRating)
                 val updated = current.copy(rating = targetRating)
@@ -716,6 +1055,7 @@ object PlaybackStateStore {
                 notifyListeners(updated)
                 syncMediaSessionFavoriteRating(force = true)
             } catch (t: Throwable) {
+                pendingFavoriteAnnouncement = null
                 XposedBridge.log("$TAG: setFavoriteRating($favorited) failed: ${t.message}")
             }
         }

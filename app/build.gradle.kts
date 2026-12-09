@@ -47,5 +47,6 @@ configure<ApplicationExtension> {
 
 dependencies {
     compileOnly("de.robv.android.xposed:api:82")
+    implementation("io.github.proify.lyricon:provider:0.1.69")
     testImplementation("junit:junit:4.13.2")
 }

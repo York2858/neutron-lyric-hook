@@ -1169,6 +1169,7 @@ class HalcyonGlowSeekBar(context: Context) : View(context) {
     private var currentTrackHeightPx: Float = 4.5f * density
     private var currentGlowAlpha: Float = 0.78f
     private var heightAnimator: ValueAnimator? = null
+    private var offsetMode: Boolean = false
     private var downX: Float = 0f
     private var downY: Float = 0f
     private var hasDragged: Boolean = false
@@ -1200,6 +1201,14 @@ class HalcyonGlowSeekBar(context: Context) : View(context) {
         }
     }
 
+    fun setOffsetMode(enabled: Boolean) {
+        if (offsetMode != enabled) {
+            offsetMode = enabled
+            draggingFraction = null
+            invalidate()
+        }
+    }
+
     private fun animateTrackHeight(expanded: Boolean) {
         val targetH = (if (expanded) 9.5f else 4.5f) * density
         val startH = currentTrackHeightPx
@@ -1222,7 +1231,14 @@ class HalcyonGlowSeekBar(context: Context) : View(context) {
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val usableW = width.toFloat().coerceAtLeast(1f)
-        val fraction = (event.x / usableW).coerceIn(0f, 1f)
+        val fraction = if (offsetMode) {
+            val thumbR = 5.5f * density
+            val minX = thumbR
+            val maxX = (usableW - thumbR).coerceAtLeast(minX)
+            ((event.x - minX) / (maxX - minX).coerceAtLeast(1f)).coerceIn(0f, 1f)
+        } else {
+            (event.x / usableW).coerceIn(0f, 1f)
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
@@ -1283,6 +1299,46 @@ class HalcyonGlowSeekBar(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         val shown = draggingFraction ?: progressFraction
+
+        if (offsetMode) {
+            val cy = h * 0.5f
+            val th = currentTrackHeightPx.coerceAtMost(h)
+            val r = th * 0.5f
+            val top = cy - r
+            fallbackPaint.color = HalcyonPalette.withAlpha(baseColor, 0.22f)
+            canvas.drawRoundRect(0f, top, w, top + th, r, r, fallbackPaint)
+
+            val cx = w * 0.5f
+            val tickW = 2f * density
+            val tickH = (th + 6f * density).coerceAtMost(h - 4f * density)
+            fallbackPaint.color = HalcyonPalette.withAlpha(baseColor, 0.48f)
+            canvas.drawRoundRect(
+                cx - tickW * 0.5f, cy - tickH * 0.5f,
+                cx + tickW * 0.5f, cy + tickH * 0.5f,
+                tickW * 0.5f, tickW * 0.5f, fallbackPaint
+            )
+
+            val thumbR = (if (draggingFraction != null) 6.5f else 5.0f) * density
+            val minX = thumbR
+            val maxX = (w - thumbR).coerceAtLeast(minX)
+            val tx = minX + (maxX - minX) * shown
+            val fillLeft = min(cx, tx)
+            val fillRight = max(cx, tx)
+            if (fillRight > fillLeft) {
+                fallbackPaint.color = HalcyonPalette.withAlpha(
+                    baseColor,
+                    if (draggingFraction != null) 0.90f else 0.74f
+                )
+                canvas.drawRoundRect(fillLeft, top, fillRight, top + th, r, r, fallbackPaint)
+            }
+            if (draggingFraction != null) {
+                fallbackPaint.color = HalcyonPalette.withAlpha(baseColor, 0.24f)
+                canvas.drawCircle(tx, cy, 11f * density, fallbackPaint)
+            }
+            fallbackPaint.color = HalcyonPalette.withAlpha(baseColor, 0.98f)
+            canvas.drawCircle(tx, cy, thumbR, fallbackPaint)
+            return
+        }
 
         val shader = runtimeShader
         if (shader == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {

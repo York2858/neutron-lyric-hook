@@ -39,6 +39,8 @@ dependencyResolutionManagement {
             maven {
                 url = uri(File(localMavenCacheDir).toURI())
                 metadataSources { gradleMetadata(); mavenPom(); artifact() }
+                // Some local caches only contain the provider POM. Resolve its AAR from Central.
+                content { excludeGroup("io.github.proify.lyricon") }
             }
         }
         mavenLocal()

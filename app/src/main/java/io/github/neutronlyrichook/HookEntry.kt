@@ -3,19 +3,23 @@ package io.github.neutronlyrichook
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.Rating
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Bundle
 import android.os.Handler
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import org.json.JSONObject
 import java.io.File
+import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.util.Collections
 import java.util.WeakHashMap
@@ -24,8 +28,9 @@ class HookEntry : IXposedHookLoadPackage {
     companion object {
         private const val TAG = "NeutronLyricHook"
         private const val MODULE_PKG = "io.github.neutronlyrichook"
-        private const val TARGET_PKG = "com.neutroncode.mp"
+        internal const val TARGET_PKG = "com.neutroncode.mp"
         private const val SYSTEMUI_PKG = "com.android.systemui"
+        private const val OPLUS_LYRIC_ENTRANCE_ALL = 52
         private val controllers = WeakHashMap<Activity, LyricOverlayController>()
 
         @Volatile
@@ -36,6 +41,9 @@ class HookEntry : IXposedHookLoadPackage {
 
         private val isInternalMediaSessionUpdate = ThreadLocal.withInitial { false }
         private val hookedCallbackOnSetRating = Collections.synchronizedSet(HashSet<Method>())
+        private val hookedCustomActionMethods = Collections.synchronizedSet(HashSet<Method>())
+        private val callbackSessions =
+            Collections.synchronizedMap(WeakHashMap<MediaSession.Callback, WeakReference<MediaSession>>())
 
         fun pushHeartRatingToMediaSession(session: MediaSession, metadata: MediaMetadata) {
             isInternalMediaSessionUpdate.set(true)
@@ -44,6 +52,25 @@ class HookEntry : IXposedHookLoadPackage {
                 runCatching { session.setMetadata(metadata) }
             } finally {
                 isInternalMediaSessionUpdate.set(false)
+            }
+        }
+
+        /**
+         * Publishes a metadata object carrying our `lyricInfo` payload while keeping
+         * every host field (title, artist, cover, rating, custom fields) untouched.
+         */
+        fun pushLyricInfoToMediaSession(session: MediaSession, metadata: MediaMetadata, json: String): Boolean {
+            isInternalMediaSessionUpdate.set(true)
+            return try {
+                session.setMetadata(metadata)
+                val applied = session.controller.metadata?.getString(PlaybackStateStore.LYRIC_INFO_KEY) == json
+                if (!applied) XposedBridge.log("$TAG: lyricInfo missing from the player session after publication")
+                applied
+            } catch (error: Exception) {
+                XposedBridge.log("$TAG: lyricInfo publication failed: ${error.javaClass.simpleName}")
+                false
+            } finally {
+                isInternalMediaSessionUpdate.remove()
             }
         }
 
@@ -171,7 +198,13 @@ class HookEntry : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName == SYSTEMUI_PKG) {
-            hookSystemUiFluidCloudFavorite(lpparam.classLoader)
+            LockscreenFavoriteHook.install(lpparam.classLoader)
+            val selector = XposedHelpers.findClassIfExists(
+                "com.oplus.systemui.media.controls.pipeline.MediaActionPrioritySelectorImpl",
+                lpparam.classLoader
+            ) ?: return
+            hookSystemUiLyricAdmission(selector)
+            hookSystemUiFluidCloudFavorite(selector, lpparam.classLoader)
             return
         }
         if (lpparam.packageName != TARGET_PKG) return
@@ -182,11 +215,57 @@ class HookEntry : IXposedHookLoadPackage {
         hookMediaSession()
     }
 
-    private fun hookSystemUiFluidCloudFavorite(cl: ClassLoader) {
-        val selectorCls = XposedHelpers.findClassIfExists(
-            "com.oplus.systemui.media.controls.pipeline.MediaActionPrioritySelectorImpl",
-            cl
-        ) ?: return
+    private fun hookSystemUiLyricAdmission(selector: Class<*>) {
+        // Mirror the Bridge's OPlus entrance policy for Neutron's package only.
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                selector, "getLyricEntrance", String::class.java,
+                object : XC_MethodHook() {
+                    private var logged = false
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.args[0] != TARGET_PKG || param.result != 0) return
+                        param.result = OPLUS_LYRIC_ENTRANCE_ALL
+                        if (!logged) {
+                            logged = true
+                            XposedBridge.log("$TAG: enabled OPlus lyric entrance for Neutron (0 -> 52)")
+                        }
+                    }
+                }
+            )
+        }.onFailure {
+            XposedBridge.log("$TAG: SystemUI getLyricEntrance hook unavailable: ${it.javaClass.simpleName}")
+        }
+
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                selector, "resolveLyricSupport", String::class.java, MediaMetadata::class.java,
+                object : XC_MethodHook() {
+                    private var logged = false
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.args[0] != TARGET_PKG || param.result != false) return
+                        val metadata = param.args[1] as? MediaMetadata ?: return
+                        val hasLyrics = runCatching {
+                            val json = JSONObject(metadata.getString(PlaybackStateStore.LYRIC_INFO_KEY).orEmpty())
+                            !json.optBoolean("noLyric") &&
+                                (json.optString("lyric").isNotBlank() || json.optString("rawLyric").isNotBlank())
+                        }.getOrDefault(false)
+                        if (!hasLyrics) return
+                        param.result = true
+                        if (!logged) {
+                            logged = true
+                            XposedBridge.log("$TAG: enabled OPlus lyric support for Neutron metadata")
+                        }
+                    }
+                }
+            )
+        }.onFailure {
+            XposedBridge.log("$TAG: SystemUI resolveLyricSupport hook unavailable: ${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun hookSystemUiFluidCloudFavorite(selectorCls: Class<*>, cl: ClassLoader) {
         val rule0Cls = XposedHelpers.findClassIfExists(
             "com.oplus.systemui.media.controls.pipeline.MediaActionPrioritySelectorImpl\$ActionRule\$Rule0",
             cl
@@ -302,14 +381,17 @@ class HookEntry : IXposedHookLoadPackage {
                         val session = param.thisObject as? MediaSession ?: return
                         val meta = param.args[0] as? MediaMetadata ?: return
                         PlaybackStateStore.onMediaSessionObserved(session)
-                        param.args[0] = PlaybackStateStore.decorateMediaMetadataWithHeart(meta)
+                        val rated = PlaybackStateStore.decorateMediaMetadataWithHeart(meta)
+                        param.args[0] = PlaybackStateStore.retainPublishedLyrics(session, rated)
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        if (isInternalMediaSessionUpdate.get() == true) return
+                        if (isInternalMediaSessionUpdate.get() == true || param.hasThrowable()) return
+                        val session = param.thisObject as? MediaSession ?: return
+                        PlaybackStateStore.onHostMetadataPublished(session)
                         val meta = param.args[0] as? MediaMetadata ?: return
-                        val lyricInfo = runCatching { meta.getString("lyricInfo") }.getOrNull()
-                        if (!lyricInfo.isNullOrBlank()) {
+                        val lyricInfo = meta.getString(PlaybackStateStore.LYRIC_INFO_KEY)
+                        if (!lyricInfo.isNullOrBlank() && !PlaybackStateStore.ownsLyricInfo(lyricInfo)) {
                             val titleHint = runCatching {
                                 meta.getString(MediaMetadata.METADATA_KEY_TITLE)
                             }.getOrNull().orEmpty()
@@ -330,16 +412,16 @@ class HookEntry : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (isInternalMediaSessionUpdate.get() == true) return
-                        val session = param.thisObject as? MediaSession
-                        if (session != null) {
-                            PlaybackStateStore.onMediaSessionObserved(session)
-                        }
+                        val session = param.thisObject as? MediaSession ?: return
+                        PlaybackStateStore.onMediaSessionObserved(session)
                         val state = param.args[0] as? PlaybackState ?: return
-                        if ((state.actions and PlaybackState.ACTION_SET_RATING) == 0L) {
-                            param.args[0] = PlaybackState.Builder(state)
-                                .setActions(state.actions or PlaybackState.ACTION_SET_RATING)
-                                .build()
-                        }
+                        param.args[0] = PlaybackStateStore.decorateLockscreenActions(session, state)
+                    }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.hasThrowable() || isInternalMediaSessionUpdate.get() == true) return
+                        val session = param.thisObject as? MediaSession ?: return
+                        PlaybackStateStore.onHostPlaybackStatePublished(session)
                     }
                 }
             )
@@ -360,6 +442,7 @@ class HookEntry : IXposedHookLoadPackage {
                             PlaybackStateStore.onMediaSessionObserved(session)
                         }
                         val cb = param.args[0] as? MediaSession.Callback ?: return
+                        if (session != null) hookLockscreenCommands(cb, session)
                         val m = XposedHelpers.findMethodExactIfExists(
                             cb.javaClass,
                             "onSetRating",
@@ -374,7 +457,10 @@ class HookEntry : IXposedHookLoadPackage {
                                         if (rating.ratingStyle == Rating.RATING_HEART) {
                                             val targetFav = rating.isRated && rating.hasHeart()
                                             XposedBridge.log("$TAG: MediaSession onSetRating(HEART) -> fav=$targetFav")
-                                            PlaybackStateStore.setFavoriteRating(targetFav)
+                                            val session = if (rating.isRated) {
+                                                callbackSessions[p.thisObject as MediaSession.Callback]?.get()
+                                            } else null
+                                            PlaybackStateStore.setFavoriteRating(targetFav, session)
                                             p.result = null
                                         }
                                     }
@@ -386,6 +472,33 @@ class HookEntry : IXposedHookLoadPackage {
             )
         }.onFailure {
             XposedBridge.log("$TAG: MediaSession.setCallback hook failed: ${it.message}")
+        }
+    }
+
+    private fun hookLockscreenCommands(callback: MediaSession.Callback, session: MediaSession) {
+        callbackSessions[callback] = WeakReference(session)
+        runCatching {
+            val method = XposedHelpers.findMethodBestMatch(
+                callback.javaClass, "onCustomAction", String::class.java, Bundle::class.java
+            )
+            if (hookedCustomActionMethods.add(method)) {
+                XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val action = param.args[0] as? String ?: return
+                        if (action != LockscreenMediaCommand.BIND_HEART &&
+                            action != LockscreenMediaCommand.TOGGLE_HEART &&
+                            action != LockscreenMediaCommand.REQUEST_TRANSLATION
+                        ) return
+                        val callback = param.thisObject as? MediaSession.Callback ?: return
+                        val owner = callbackSessions[callback]?.get() ?: return
+                        val track = (param.args[1] as? Bundle)?.let(LockscreenMediaCommand::track) ?: return
+                        PlaybackStateStore.handleLockscreenCommand(owner, action, track)
+                        param.result = null
+                    }
+                })
+            }
+        }.onFailure {
+            XposedBridge.log("$TAG: lockscreen MediaSession command hook failed: ${it.javaClass.simpleName}")
         }
     }
 
@@ -477,9 +590,13 @@ class HookEntry : IXposedHookLoadPackage {
                     Int::class.javaPrimitiveType,
                     object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
+                            if (param.hasThrowable()) return
                             val guid = param.args[0] as Long
                             val rating = param.args[1] as Int
                             PlaybackStateStore.onRatingUpdated(param.thisObject, guid, rating)
+                            if (methodName == "z3") {
+                                PlaybackStateStore.onFavoriteRatingConfirmed(guid, rating)
+                            }
                         }
                     }
                 )
@@ -602,5 +719,43 @@ class HookEntry : IXposedHookLoadPackage {
                 }
             }
         )
+
+        hookActivityResult(coreCls)
+    }
+
+    /**
+     * Forwards `onActivityResult` to the overlay controller so features that need
+     * the Storage Access Framework (chart TXT import) can receive the picked URI.
+     * The host activity class hierarchy is hooked, plus [Activity] itself as a
+     * fallback for activities that never override the method.
+     */
+    private fun hookActivityResult(coreCls: Class<*>) {
+        fun dispatch(param: XC_MethodHook.MethodHookParam) {
+            val activity = param.thisObject as? Activity ?: return
+            val requestCode = param.args.getOrNull(0) as? Int ?: return
+            val resultCode = param.args.getOrNull(1) as? Int ?: return
+            val data = param.args.getOrNull(2) as? Intent
+            controllers[activity]?.onActivityResult(requestCode, resultCode, data)
+        }
+
+        val seen = HashSet<Method>()
+        var cls: Class<*>? = coreCls
+        while (cls != null && cls != Activity::class.java && cls != Any::class.java) {
+            for (method in cls.declaredMethods) {
+                if (method.name == "onActivityResult" && seen.add(method)) {
+                    runCatching {
+                        XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                            override fun afterHookedMethod(param: MethodHookParam) = dispatch(param)
+                        })
+                    }
+                }
+            }
+            cls = cls.superclass
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(Activity::class.java, "onActivityResult", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) = dispatch(param)
+            })
+        }
     }
 }

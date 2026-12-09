@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
+import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -19,12 +20,16 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.PaintDrawable
 import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.shapes.RectShape
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -38,13 +43,17 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.PathInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.AbsListView
 import android.widget.AdapterView
 import android.widget.BaseAdapter
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import de.robv.android.xposed.XposedHelpers
@@ -56,6 +65,25 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+internal fun fractionToLyricOffsetMs(fraction: Float): Int {
+    val raw = ((fraction.coerceIn(0f, 1f) - 0.5f) * 10000f).roundToInt()
+    if (abs(raw) <= 45) return 0
+    return ((raw / 50f).roundToInt() * 50).coerceIn(-5000, 5000)
+}
+
+internal fun lyricOffsetMsToFraction(offsetMs: Int): Float {
+    return ((offsetMs.coerceIn(-5000, 5000) + 5000f) / 10000f).coerceIn(0f, 1f)
+}
+
+internal fun formatLyricOffsetMs(offsetMs: Int): String = when {
+    offsetMs > 0 -> "+${offsetMs}ms"
+    offsetMs < 0 -> "${offsetMs}ms"
+    else -> "0ms"
+}
+
+/** Request code used when the user picks a ranking TXT via SAF. */
+private const val REQ_CHART_IMPORT = 0x4348
 
 /**
  * Full-screen in-app Lyrics Window replacing Neutron's native OpenGL `LYRICS-WDG`,
@@ -77,6 +105,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var displaySettings: LyricDisplaySettings = settingsStore.load()
     private var trackOffsetMs: Int = 0
     private var currentTrackOffsetKey: String = ""
+    private var lyricOffsetSeekMode: Boolean = false
+    private var shownOffsetModeHint: Boolean = false
     private val waveAnimator = LyricRowWaveAnimator()
     private val hdrHelper = LyricHdrWindowHelper()
 
@@ -109,7 +139,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private val queueBreadcrumbBar: LinearLayout
     private val queueBreadcrumbBack: TextView
     private val queueBreadcrumbPath: TextView
+    private val queueSearchBtn: FrameLayout
+    private val queueSearchBtnIcon: HalcyonVectorIconView
+    private val queueSortBtn: FrameLayout
+    private val queueSortBtnIcon: HalcyonVectorIconView
     private val queueBreadcrumbCount: TextView
+    private val queueSearchBar: LinearLayout
+    private val queueSearchInput: EditText
     private val queueListView: QueueDragReorderListView
     private val queueEmptyView: TextView
     private val queueAdapter = QueueAdapter()
@@ -121,6 +157,17 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var rawQueueItems: List<QueueTrackItem> = emptyList()
     private var rawHistoryItems: List<QueueTrackItem> = emptyList()
     private val browseStacks = LinkedHashMap<QueueTab, ArrayDeque<BrowseLevel>>()
+    private val browseSortModes = LinkedHashMap<QueueTab, BrowseSortMode>()
+    /** Sort used for tracks missing from the imported chart (last non-chart choice). */
+    private val browseFallbackSortModes = LinkedHashMap<QueueTab, BrowseSortMode>()
+    private val chartStore = ChartRankStore(activity)
+    private var chartData: ChartSortData? = null
+    private var chartLoaded = false
+    private var pendingChartImport = false
+    private var browseSortPopup: View? = null
+    private var browseSearchVisible = false
+    private var browseSearchQuery = ""
+    private var suppressBrowseSearchEvents = false
     private var queueLoadGen: Long = 0L
     private var browseLoadGen: Long = 0L
     private var portraitChromeHeightPx = 0
@@ -174,7 +221,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var portraitChromeVisible = true
     private var portraitChromeGeneration = 0
     private val chromeAutoHideRunnable = Runnable {
-        if (!isLandscapeMode && isLyricsPage && dialog.isShowing && settingsSheet == null && translatePopup == null && previewSeekFraction == null) {
+        if (!lyricOffsetSeekMode && !isLandscapeMode && isLyricsPage && dialog.isShowing && settingsSheet == null && translatePopup == null && previewSeekFraction == null) {
             setPortraitChromeVisible(false, animate = true)
         }
     }
@@ -315,6 +362,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         val cornerVocalBtn: HalcyonVectorIconView,
         val seekBar: HalcyonGlowSeekBar,
         val timeCurrentView: TextView,
+        val timeOffsetView: TextView,
         val timeTotalView: TextView,
         val qualityChipContainer: LinearLayout,
         val qualityChipIcon: HalcyonVectorIconView,
@@ -350,10 +398,14 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                     val sheet = settingsSheet
                     if (translatePopup != null) {
                         dismissTranslatePopup()
+                    } else if (browseSortPopup != null) {
+                        dismissBrowseSortPopup()
                     } else if (sheet != null) {
                         if (!sheet.handleBack()) {
                             dismissMenuSheet()
                         }
+                    } else if (isQueuePage && browseSearchVisible) {
+                        closeBrowseSearch(clearQuery = true)
                     } else if (isQueuePage && popBrowseLevelIfPossible()) {
                         // Returned to previous folder/category level inside Queue panel
                     } else if (isQueuePage) {
@@ -614,8 +666,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         queueTabsScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
-            isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(16))
+            isHorizontalFadingEdgeEnabled = false
             clipToPadding = false
             setPadding(dp(32), dp(2), dp(32), dp(10))
             addView(tabsRow, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -652,6 +703,32 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             ellipsize = TextUtils.TruncateAt.START
             setPadding(dp(10), 0, dp(8), 0)
         }
+        queueSearchBtnIcon = HalcyonVectorIconView(activity, assets, "ic_browse_search", 16f, 16f).apply {
+            setTint(0xF0FFFFFF.toInt(), 0.88f)
+        }
+        queueSearchBtn = FrameLayout(activity).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(14f)
+                setColor(0x22FFFFFF)
+            }
+            addView(queueSearchBtnIcon, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            setOnClickListener { toggleBrowseSearch() }
+        }
+        queueSortBtnIcon = HalcyonVectorIconView(activity, assets, "ic_browse_sort", 16f, 16f).apply {
+            setTint(0xF0FFFFFF.toInt(), 0.88f)
+        }
+        queueSortBtn = FrameLayout(activity).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(14f)
+                setColor(0x22FFFFFF)
+            }
+            addView(queueSortBtnIcon, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            setOnClickListener { btn -> toggleBrowseSortPopup(btn) }
+        }
         queueBreadcrumbCount = TextView(activity).apply {
             typeface = assets.sfRegular
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -660,8 +737,88 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
         queueBreadcrumbBar.addView(queueBreadcrumbBack)
         queueBreadcrumbBar.addView(queueBreadcrumbPath, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        queueBreadcrumbBar.addView(
+            queueSearchBtn,
+            LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(8) }
+        )
+        queueBreadcrumbBar.addView(
+            queueSortBtn,
+            LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(10) }
+        )
         queueBreadcrumbBar.addView(queueBreadcrumbCount)
         queueContainer.addView(queueBreadcrumbBar)
+
+        val searchLeadingIcon = HalcyonVectorIconView(activity, assets, "ic_browse_search", 15f, 15f).apply {
+            setTint(0xFFFFFFFF.toInt(), 0.55f)
+        }
+        queueSearchInput = EditText(activity).apply {
+            hint = "搜索当前列表..."
+            setHintTextColor(0x66FFFFFF)
+            setTextColor(0xF2FFFFFF.toInt())
+            typeface = assets.sfRegular
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            background = null
+            setPadding(0, 0, dp(4), 0)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (suppressBrowseSearchEvents) return
+                    browseSearchQuery = s?.toString().orEmpty()
+                    if (isQueuePage && isBrowseToolTab(activeQueueTab)) {
+                        renderCurrentBrowseLevel(restoreScroll = false)
+                    }
+                }
+            })
+            setOnEditorActionListener { v, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                    hideKeyboardFrom(v)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        val searchClearBtn = TextView(activity).apply {
+            text = "✕"
+            typeface = assets.sfMedium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(0x99FFFFFF.toInt())
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                if (queueSearchInput.text?.isNotEmpty() == true) {
+                    queueSearchInput.setText("")
+                } else {
+                    closeBrowseSearch(clearQuery = true)
+                }
+            }
+        }
+        queueSearchBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), 0, dp(8), 0)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(10f)
+                setColor(0x2C000000)
+                setStroke(dp(1).coerceAtLeast(1), 0x22FFFFFF)
+            }
+            addView(searchLeadingIcon, LinearLayout.LayoutParams(dp(15), dp(15)).apply { marginEnd = dp(8) })
+            addView(queueSearchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(searchClearBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        queueContainer.addView(
+            queueSearchBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)).apply {
+                marginStart = dp(32)
+                marginEnd = dp(32)
+                bottomMargin = dp(8)
+            }
+        )
 
         queueFeatherWrap = EdgeFeatherFrameLayout(activity, topEdgeDp = 6f, bottomEdgeDp = 16f).apply {
             onTouchObserver = { ev -> queueChromeSwipeTracker.onTouch(ev) }
@@ -917,9 +1074,21 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             setPadding(dp(32), 0, dp(32), 0)
         }
         val curTv = makeTimeTextView(Gravity.START)
+        val offsetTv = makeOffsetTextView()
         val (chipBox, chipIcon, chipText) = makeQualityInfoChip()
         val totTv = makeTimeTextView(Gravity.END)
-        timeRow.addView(curTv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
+        val timeLeft = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        timeLeft.addView(curTv)
+        timeLeft.addView(
+            offsetTv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+            }
+        )
+        timeRow.addView(timeLeft, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
         timeRow.addView(chipBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         timeRow.addView(totTv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
         controlsBody.addView(timeRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)))
@@ -1129,6 +1298,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             cornerVocalBtn = btnCornerVocal,
             seekBar = seekBar,
             timeCurrentView = curTv,
+            timeOffsetView = offsetTv,
             timeTotalView = totTv,
             qualityChipContainer = chipBox,
             qualityChipIcon = chipIcon,
@@ -1240,9 +1410,21 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
         val timeRow = FrameLayout(activity)
         val curTv = makeTimeTextView(Gravity.START)
+        val offsetTv = makeOffsetTextView()
         val (chipBox, chipIcon, chipText) = makeQualityInfoChip()
         val totTv = makeTimeTextView(Gravity.END)
-        timeRow.addView(curTv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
+        val timeLeft = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        timeLeft.addView(curTv)
+        timeLeft.addView(
+            offsetTv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+            }
+        )
+        timeRow.addView(timeLeft, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
         timeRow.addView(chipBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         timeRow.addView(totTv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
         leftCol.addView(timeRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)))
@@ -1342,6 +1524,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             cornerVocalBtn = btnCornerVocal,
             seekBar = seekBar,
             timeCurrentView = curTv,
+            timeOffsetView = offsetTv,
             timeTotalView = totTv,
             qualityChipContainer = chipBox,
             qualityChipIcon = chipIcon,
@@ -1394,11 +1577,32 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun makeCornerVocalButton(): HalcyonVectorIconView {
-        val initial = if (displaySettings.keepScreenOn) "ic_nowplaying_vocalon" else "ic_nowplaying_vocal"
+        val initial = if (lyricOffsetSeekMode) "ic_nowplaying_vocalon" else "ic_nowplaying_vocal"
         return HalcyonVectorIconView(activity, assets, initial, 36f, 36f).apply {
             setOnClickListener {
                 if (!isLandscapeMode) revealPortraitChrome()
-                updateDisplaySettings(displaySettings.copy(keepScreenOn = !displaySettings.keepScreenOn))
+                if (!lyricOffsetSeekMode && currentTrackOffsetKey.isBlank()) {
+                    Toast.makeText(activity, "当前未播放歌曲", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                lyricOffsetSeekMode = !lyricOffsetSeekMode
+                previewSeekFraction = null
+                if (lyricOffsetSeekMode) {
+                    handler.removeCallbacks(chromeAutoHideRunnable)
+                    if (!shownOffsetModeHint) {
+                        shownOffsetModeHint = true
+                        Toast.makeText(
+                            activity,
+                            "歌词偏移模式：左滑提前 / 右滑延后（点击毫秒数可归零）",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } else {
+                    if (!isLandscapeMode) scheduleChromeAutoHide()
+                }
+                applyOffsetSeekModeToShell()
+                updateCornerActionStates()
+                updateLiveProgressAndHighlight(allowScroll = false)
             }
         }
     }
@@ -1415,7 +1619,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             36f
         )
         shell.cornerVocalBtn.setDrawable(
-            if (displaySettings.keepScreenOn) "ic_nowplaying_vocalon" else "ic_nowplaying_vocal",
+            if (lyricOffsetSeekMode) "ic_nowplaying_vocalon" else "ic_nowplaying_vocal",
             36f,
             36f
         )
@@ -1706,6 +1910,56 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
     }
 
+    private fun makeOffsetTextView(): TextView {
+        return TextView(activity).apply {
+            text = "0ms"
+            typeface = assets.sfMedium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            letterSpacing = 0f
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            maxLines = 1
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(5f)
+            }
+            visibility = View.GONE
+            setOnClickListener {
+                if (!isLandscapeMode) revealPortraitChrome()
+                if (trackOffsetMs != 0) {
+                    applyTrackOffsetMs(0, persist = true, allowScroll = false)
+                }
+            }
+        }
+    }
+
+    private fun updateOffsetViews(shell: ShellRefs) {
+        val show = lyricOffsetSeekMode || trackOffsetMs != 0
+        shell.timeOffsetView.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            shell.timeOffsetView.text = formatLyricOffsetMs(trackOffsetMs)
+            val onBg = currentPalette.onBackground
+            shell.timeOffsetView.setTextColor(
+                HalcyonPalette.withAlpha(
+                    onBg,
+                    when {
+                        lyricOffsetSeekMode && trackOffsetMs != 0 -> 0.96f
+                        lyricOffsetSeekMode -> 0.85f
+                        else -> 0.68f
+                    }
+                )
+            )
+            (shell.timeOffsetView.background as? GradientDrawable)?.setColor(
+                when {
+                    lyricOffsetSeekMode && trackOffsetMs != 0 -> HalcyonPalette.withAlpha(currentPalette.accent, 0.34f)
+                    lyricOffsetSeekMode -> 0x26FFFFFF
+                    else -> 0x1AFFFFFF
+                }
+            )
+        }
+    }
+
     private fun makeIconButton(
         drawableName: String,
         wDp: Float,
@@ -1729,18 +1983,81 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         bar.onSeekPreview = { fraction ->
             previewSeekFraction = fraction
             if (fraction != null) {
-                val previewMs = (currentSnapshot.durationMs * fraction).toLong()
-                val remMs = (currentSnapshot.durationMs - previewMs).coerceAtLeast(0L)
-                timeCurrentView.text = formatTime(previewMs)
-                timeRemainingView.text = "-${formatTime(remMs)}"
+                if (lyricOffsetSeekMode) {
+                    clearManualScrollLock()
+                    applyTrackOffsetMs(
+                        fractionToLyricOffsetMs(fraction),
+                        persist = false,
+                        allowScroll = false
+                    )
+                } else {
+                    val previewMs = (currentSnapshot.durationMs * fraction).toLong()
+                    val remMs = (currentSnapshot.durationMs - previewMs).coerceAtLeast(0L)
+                    timeCurrentView.text = formatTime(previewMs)
+                    timeRemainingView.text = "-${formatTime(remMs)}"
+                }
+            } else {
+                if (lyricOffsetSeekMode) {
+                    activeShell?.seekBar?.setProgressFraction(lyricOffsetMsToFraction(trackOffsetMs))
+                }
             }
         }
         bar.onSeekCommit = { fraction ->
             previewSeekFraction = null
-            val targetMs = (currentSnapshot.durationMs * fraction).toLong().coerceAtLeast(0L)
-            clearManualScrollLock()
-            PlaybackStateStore.seekTo(targetMs)
+            if (lyricOffsetSeekMode) {
+                clearManualScrollLock()
+                applyTrackOffsetMs(
+                    fractionToLyricOffsetMs(fraction),
+                    persist = true,
+                    allowScroll = false
+                )
+            } else {
+                clearManualScrollLock()
+                PlaybackStateStore.seekTo(
+                    (currentSnapshot.durationMs * fraction).toLong().coerceAtLeast(0L)
+                )
+            }
             if (isPortrait) scheduleChromeAutoHide()
+        }
+    }
+
+    private fun applyOffsetSeekModeToShell() {
+        val shell = activeShell ?: return
+        shell.seekBar.setOffsetMode(lyricOffsetSeekMode)
+        updateOffsetViews(shell)
+        if (lyricOffsetSeekMode) {
+            shell.seekBar.setProgressFraction(lyricOffsetMsToFraction(trackOffsetMs))
+        } else {
+            val durMs = currentSnapshot.durationMs
+            val posMs = currentSnapshot.estimatedPositionMs(SystemClock.elapsedRealtime())
+            val fraction = if (durMs > 0L) {
+                (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            shell.seekBar.setProgressFraction(fraction)
+        }
+    }
+
+    private fun applyTrackOffsetMs(newOffsetMs: Int, persist: Boolean, allowScroll: Boolean) {
+        val clamped = newOffsetMs.coerceIn(-5000, 5000)
+        val changed = trackOffsetMs != clamped
+        trackOffsetMs = clamped
+        if (persist && currentTrackOffsetKey.isNotBlank()) {
+            settingsStore.setTrackOffsetMs(currentTrackOffsetKey, clamped)
+        }
+        if (currentTrackOffsetKey.isNotBlank()) {
+            // Mirror the offset into the ColorOS lyricInfo timeline in real time.
+            PlaybackStateStore.updateActiveLyricOffset(currentTrackOffsetKey, clamped)
+        }
+        activeShell?.let { shell ->
+            updateOffsetViews(shell)
+            if (lyricOffsetSeekMode) {
+                shell.seekBar.setProgressFraction(lyricOffsetMsToFraction(clamped))
+            }
+        }
+        if (changed) {
+            updateLiveProgressAndHighlight(allowScroll = allowScroll)
         }
     }
 
@@ -1753,7 +2070,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun scheduleChromeAutoHide() {
         handler.removeCallbacks(chromeAutoHideRunnable)
-        if (!isLandscapeMode && isLyricsPage && dialog.isShowing && settingsSheet == null && translatePopup == null && previewSeekFraction == null) {
+        if (!lyricOffsetSeekMode && !isLandscapeMode && isLyricsPage && dialog.isShowing && settingsSheet == null && translatePopup == null && previewSeekFraction == null) {
             handler.postDelayed(chromeAutoHideRunnable, 4200L)
         }
     }
@@ -1845,14 +2162,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 updateDisplaySettings(next)
             },
             onOffsetChanged = { newOffset ->
-                val clamped = newOffset.coerceIn(-5000, 5000)
-                if (trackOffsetMs != clamped) {
-                    trackOffsetMs = clamped
-                    if (offsetKey.isNotBlank()) {
-                        settingsStore.setTrackOffsetMs(offsetKey, clamped)
-                    }
-                    updateLiveProgressAndHighlight(allowScroll = true)
-                }
+                applyTrackOffsetMs(newOffset, persist = true, allowScroll = true)
             },
             onResetDefaults = {
                 val reset = settingsStore.resetDefaults()
@@ -2227,6 +2537,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         handler.removeCallbacks(recenterRunnable)
         waveAnimator.cancelAndReset(lyricListView)
         dismissTranslatePopup()
+        dismissBrowseSortPopup()
+        closeBrowseSearch(clearQuery = true)
         dismissMenuSheet()
         hdrHelper.release(dialog.window)
         backdropView.setPlaybackActive(active = false, playing = currentSnapshot.isPlaying)
@@ -2242,6 +2554,11 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun closeNeutronLyricsAndDismiss() {
         val nativeOpen = HookEntry.isNativeLyricsWidgetOpen() || PlaybackStateStore.isNativeLyricsOpen
+        lyricOffsetSeekMode = false
+        activeShell?.let { shell ->
+            shell.seekBar.setOffsetMode(false)
+            updateOffsetViews(shell)
+        }
         bypassedForCurrentOpen = false
         PlaybackStateStore.forceCloseOverlay()
         dismissDialogOnly()
@@ -2328,6 +2645,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun setActivePage(page: NowPlayingPage, animate: Boolean) {
         dismissTranslatePopup()
+        dismissBrowseSortPopup()
+        if (page != NowPlayingPage.QUEUE) {
+            closeBrowseSearch(clearQuery = true)
+        }
         val prevPage = currentPage
         val stateChanged = prevPage != page
         currentPage = page
@@ -2695,8 +3016,421 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         shell.footerAirplayBtn.setTint(onBg, 0.72f)
     }
 
+    private fun isBrowseToolTab(tab: QueueTab): Boolean =
+        tab == QueueTab.PLAYLISTS ||
+            tab == QueueTab.RATINGS ||
+            tab == QueueTab.ARTISTS ||
+            tab == QueueTab.GENRES ||
+            tab == QueueTab.ALBUMS
+
+    private fun effectiveSortModeForLevel(tab: QueueTab, items: List<LibraryBrowseItem>): BrowseSortMode {
+        val chosen = browseSortModes[tab] ?: BrowseSortMode.NEUTRON_DEFAULT
+        val hasTracks = items.any { !it.isGroup }
+        return if (!hasTracks && chosen.trackOnly) BrowseSortMode.NEUTRON_DEFAULT else chosen
+    }
+
+    /** Lazily loads the user-imported chart so the prefs are only touched once. */
+    private fun chartDataForTab(): ChartSortData {
+        if (!chartLoaded) {
+            chartLoaded = true
+            chartData = runCatching { chartStore.load() }.getOrNull()
+        }
+        return chartData ?: ChartSortData.EMPTY
+    }
+
+    /** Tracks absent from the chart keep the last non-chart sort the user picked. */
+    private fun fallbackSortModeFor(tab: QueueTab): BrowseSortMode {
+        val stored = browseFallbackSortModes[tab]
+        return if (stored == null || stored.isChart) BrowseSortMode.NEUTRON_DEFAULT else stored
+    }
+
+    private fun applyBrowseSortMode(tab: QueueTab, mode: BrowseSortMode) {
+        if (!mode.isChart) {
+            browseFallbackSortModes[tab] = mode
+        }
+        browseSortModes[tab] = mode
+    }
+
+    private fun hideKeyboardFrom(view: View) {
+        runCatching {
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        }
+    }
+
+    private fun toggleBrowseSearch() {
+        dismissBrowseSortPopup()
+        if (!isBrowseToolTab(activeQueueTab)) return
+        if (browseSearchVisible) {
+            closeBrowseSearch(clearQuery = true)
+        } else {
+            browseSearchVisible = true
+            queueSearchBar.visibility = View.VISIBLE
+            updateBrowseActionButtons()
+            queueSearchInput.requestFocus()
+            queueSearchInput.post {
+                runCatching {
+                    val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(queueSearchInput, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        }
+    }
+
+    private fun closeBrowseSearch(clearQuery: Boolean) {
+        val wasVisible = browseSearchVisible
+        val hadQuery = browseSearchQuery.isNotEmpty()
+        browseSearchVisible = false
+        queueSearchBar.visibility = View.GONE
+        hideKeyboardFrom(queueSearchInput)
+        if (clearQuery) {
+            browseSearchQuery = ""
+            if (queueSearchInput.text?.isNotEmpty() == true) {
+                suppressBrowseSearchEvents = true
+                queueSearchInput.setText("")
+                suppressBrowseSearchEvents = false
+            }
+        }
+        if (wasVisible || (clearQuery && hadQuery)) {
+            updateBrowseActionButtons()
+            if (isQueuePage && isBrowseToolTab(activeQueueTab)) {
+                renderCurrentBrowseLevel(restoreScroll = false)
+            }
+        }
+    }
+
+    private fun toggleBrowseSortPopup(anchor: View) {
+        if (browseSortPopup != null) {
+            dismissBrowseSortPopup()
+        } else {
+            showBrowseSortPopup(anchor)
+        }
+    }
+
+    private fun dismissBrowseSortPopup() {
+        val p = browseSortPopup ?: return
+        browseSortPopup = null
+        rootView.removeView(p)
+    }
+
+    private fun showBrowseSortPopup(anchor: View) {
+        dismissTranslatePopup()
+        dismissBrowseSortPopup()
+        if (!isBrowseToolTab(activeQueueTab)) return
+
+        val tab = activeQueueTab
+        val levelItems = browseStacks[tab]?.peek()?.items.orEmpty()
+        val hasTracks = levelItems.isEmpty() || levelItems.any { !it.isGroup }
+        val activeSort = effectiveSortModeForLevel(tab, levelItems)
+        val modes = BrowseSortMode.values().filter { hasTracks || !it.trackOnly }
+
+        val backdrop = FrameLayout(activity).apply {
+            isClickable = true
+            setOnClickListener { dismissBrowseSortPopup() }
+        }
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            elevation = dpF(12f)
+            isClickable = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(12f)
+                setColor(0xD4000000.toInt())
+            }
+        }
+        val listCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val rows = ArrayList<LinearLayout>(modes.size + 4)
+        val labelViews = ArrayList<TextView>(modes.size + 4)
+        val dividers = ArrayList<View>(modes.size + 4)
+        val divH = (activity.resources.displayMetrics.density * 0.5f).roundToInt().coerceAtLeast(1)
+
+        fun addDivider() {
+            val div = View(activity).apply { setBackgroundColor(0x28FFFFFF) }
+            listCol.addView(div, LinearLayout.LayoutParams(1, divH))
+            dividers.add(div)
+        }
+
+        fun addRow(
+            label: String,
+            selected: Boolean = false,
+            dim: Boolean = false,
+            clickable: Boolean = true,
+            onClick: () -> Unit = {}
+        ) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                isClickable = clickable
+                if (clickable) setOnClickListener { onClick() }
+            }
+            val labelTv = TextView(activity).apply {
+                text = label
+                typeface = if (selected) assets.sfSemibold else assets.sfRegular
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dim) 13f else 15f)
+                setTextColor(
+                    when {
+                        selected -> 0xFFFFFFFF.toInt()
+                        dim -> 0x8CFFFFFF.toInt()
+                        else -> 0xFF8FC7FF.toInt()
+                    }
+                )
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+            }
+            row.addView(
+                labelTv,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            listCol.addView(
+                row,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            rows.add(row)
+            labelViews.add(labelTv)
+        }
+
+        modes.forEachIndexed { idx, mode ->
+            addRow(mode.labelFor(hasTracks), selected = mode == activeSort) {
+                if (mode.isChart && chartDataForTab().isEmpty) {
+                    dismissBrowseSortPopup()
+                    Toast.makeText(activity, "请先导入榜单 TXT 文件", Toast.LENGTH_SHORT).show()
+                    launchChartImport()
+                    return@addRow
+                }
+                dismissBrowseSortPopup()
+                applyBrowseSortMode(tab, mode)
+                renderCurrentBrowseLevel(restoreScroll = false)
+            }
+            if (idx < modes.lastIndex) addDivider()
+        }
+
+        val chart = chartDataForTab()
+        addDivider()
+        if (!chart.isEmpty) {
+            val chartName = chart.name.ifBlank { "已导入榜单" }
+            addRow(
+                "榜单：$chartName（${chart.entries.size} 张专辑）",
+                dim = true,
+                clickable = false
+            )
+            val fallbackLabel = fallbackSortModeFor(tab).labelFor(true)
+            addRow("未收录歌曲按「$fallbackLabel」排在末尾", dim = true, clickable = false)
+        }
+        addRow(if (chart.isEmpty) "导入榜单 TXT…" else "更换榜单 TXT…") {
+            dismissBrowseSortPopup()
+            launchChartImport()
+        }
+        if (!chart.isEmpty) {
+            addRow("清除榜单数据") {
+                dismissBrowseSortPopup()
+                clearImportedChart(tab)
+            }
+        }
+
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(
+                listCol,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
+        card.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val cardLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.START
+        )
+        backdrop.addView(card, cardLp)
+
+        val anchorLoc = IntArray(2)
+        val rootLoc = IntArray(2)
+        anchor.getLocationInWindow(anchorLoc)
+        rootView.getLocationInWindow(rootLoc)
+        val anchorLeft = anchorLoc[0] - rootLoc[0]
+        val anchorTop = anchorLoc[1] - rootLoc[1]
+        val anchorRight = anchorLeft + anchor.width
+        val anchorBottom = anchorTop + anchor.height
+        val rootW = rootView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
+        val rootH = rootView.height.takeIf { it > 0 } ?: activity.resources.displayMetrics.heightPixels
+
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec((rootW - dp(48)).coerceAtLeast(dp(150)), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec((rootH * 0.52f).toInt().coerceAtLeast(dp(180)), View.MeasureSpec.AT_MOST)
+        )
+        val compactW = card.measuredWidth.coerceIn(dp(168), dp(240))
+
+        cardLp.width = compactW
+        (scroll.layoutParams as LinearLayout.LayoutParams).width = ViewGroup.LayoutParams.MATCH_PARENT
+        (listCol.layoutParams as FrameLayout.LayoutParams).width = ViewGroup.LayoutParams.MATCH_PARENT
+        for (r in rows) {
+            r.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        for (tv in labelViews) {
+            tv.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(18)
+            }
+        }
+        for (div in dividers) {
+            div.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, divH)
+        }
+
+        val maxCardH = (rootH * 0.52f).toInt().coerceAtLeast(dp(180))
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(compactW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxCardH, View.MeasureSpec.AT_MOST)
+        )
+        val cardH = card.measuredHeight.coerceAtMost(maxCardH)
+        cardLp.height = cardH
+
+        val leftPx = (anchorRight - compactW).coerceIn(dp(16), (rootW - compactW - dp(16)).coerceAtLeast(dp(16)))
+        val openBelow = anchorBottom + dp(6) + cardH <= rootH - insetBottom - dp(16)
+        val topPx = if (openBelow) {
+            anchorBottom + dp(6)
+        } else {
+            (anchorTop - cardH - dp(8)).coerceAtLeast(insetTop + dp(12))
+        }
+        cardLp.leftMargin = leftPx
+        cardLp.topMargin = topPx
+        card.pivotX = (anchorLeft + anchor.width * 0.5f - leftPx).coerceIn(0f, compactW.toFloat())
+        card.pivotY = if (openBelow) 0f else cardH.toFloat()
+        card.alpha = 0f
+        card.scaleX = 0.88f
+        card.scaleY = 0.88f
+
+        browseSortPopup = backdrop
+        rootView.addView(
+            backdrop,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        card.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(180L)
+            .setInterpolator(appleMorphInterpolator)
+            .start()
+    }
+
+    // --- Imported chart (TXT) sorting -------------------------------------
+
+    private fun launchChartImport() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        pendingChartImport = true
+        runCatching {
+            activity.startActivityForResult(
+                Intent.createChooser(intent, "选择榜单 TXT 文件"),
+                REQ_CHART_IMPORT
+            )
+        }.onFailure {
+            pendingChartImport = false
+            Toast.makeText(activity, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun clearImportedChart(tab: QueueTab) {
+        runCatching { chartStore.clear() }
+        chartData = ChartSortData.EMPTY
+        chartLoaded = true
+        browseSortModes[tab] = fallbackSortModeFor(tab)
+        Toast.makeText(activity, "已清除榜单数据", Toast.LENGTH_SHORT).show()
+        renderCurrentBrowseLevel(restoreScroll = false)
+        updateBrowseActionButtons()
+    }
+
+    /** Dispatched from the Activity.onActivityResult hook installed by [HookEntry]. */
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != REQ_CHART_IMPORT || !pendingChartImport) return
+        pendingChartImport = false
+        if (resultCode != Activity.RESULT_OK) return
+        val uri = data?.data ?: return
+        val displayName = queryChartDisplayName(uri)
+        Thread {
+            val bytes = runCatching {
+                activity.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+            handler.post {
+                if (activity.isFinishing || activity.isDestroyed) return@post
+                handleImportedChart(displayName, bytes)
+            }
+        }.start()
+    }
+
+    private fun queryChartDisplayName(uri: Uri): String {
+        return runCatching {
+            activity.contentResolver
+                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: "榜单.txt"
+    }
+
+    private fun handleImportedChart(name: String, bytes: ByteArray?) {
+        if (bytes == null || bytes.isEmpty()) {
+            Toast.makeText(activity, "读取文件失败", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val text = ChartRankStore.decodeText(bytes)
+        val parsed = ChartSortData.parse(name, text)
+        if (parsed.isEmpty) {
+            Toast.makeText(
+                activity,
+                "未识别到榜单条目，请使用「1. 歌手 – 专辑 (年份)」格式",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        runCatching { chartStore.save(name, text) }
+        chartData = parsed
+        chartLoaded = true
+        Toast.makeText(activity, "已导入 ${parsed.entries.size} 张专辑", Toast.LENGTH_SHORT).show()
+        if (isQueuePage && isBrowseToolTab(activeQueueTab)) {
+            renderCurrentBrowseLevel(restoreScroll = false)
+            updateBrowseActionButtons()
+        }
+    }
+
+    private fun updateBrowseActionButtons() {
+        val onBg = currentPalette.onBackground
+        val searchActive = browseSearchVisible || browseSearchQuery.isNotBlank()
+        (queueSearchBtn.background as? GradientDrawable)?.setColor(
+            if (searchActive) 0xE8FFFFFF.toInt() else 0x22FFFFFF
+        )
+        queueSearchBtnIcon.setTint(
+            if (searchActive) 0xFF1A1A1A.toInt() else onBg,
+            if (searchActive) 1.0f else 0.88f
+        )
+
+        val levelItems = browseStacks[activeQueueTab]?.peek()?.items.orEmpty()
+        val sortActive = isBrowseToolTab(activeQueueTab) &&
+            effectiveSortModeForLevel(activeQueueTab, levelItems) != BrowseSortMode.NEUTRON_DEFAULT
+        (queueSortBtn.background as? GradientDrawable)?.setColor(
+            if (sortActive) 0xE8FFFFFF.toInt() else 0x22FFFFFF
+        )
+        queueSortBtnIcon.setTint(
+            if (sortActive) 0xFF1A1A1A.toInt() else onBg,
+            if (sortActive) 1.0f else 0.88f
+        )
+    }
+
     private fun selectQueueTab(tab: QueueTab) {
-        if (activeQueueTab != tab) {
+        val tabChanged = activeQueueTab != tab
+        if (tabChanged) {
+            dismissBrowseSortPopup()
+            closeBrowseSearch(clearQuery = true)
             activeQueueTab = tab
             updateQueueHeaderTabStyles()
         }
@@ -2726,6 +3460,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         if (tab == QueueTab.UP_NEXT || tab == QueueTab.HISTORY) return false
         val stack = browseStacks[tab] ?: return false
         if (stack.size <= 1) return false
+        dismissBrowseSortPopup()
+        closeBrowseSearch(clearQuery = true)
         stack.pop()
         renderCurrentBrowseLevel(restoreScroll = true)
         return true
@@ -2758,8 +3494,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private fun renderCurrentBrowseLevel(restoreScroll: Boolean) {
         val stack = browseStacks[activeQueueTab]
         val level = stack?.peek()
-        updateQueueBreadcrumbBar()
         if (level == null) {
+            updateQueueBreadcrumbBar()
             queueListView.dragEnabled = false
             queueAdapter.setShowDragHandle(false)
             queueAdapter.submit(emptyList())
@@ -2768,8 +3504,28 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             queueListView.visibility = View.INVISIBLE
             return
         }
+        val useTools = isBrowseToolTab(activeQueueTab)
+        val effectiveSort = if (useTools) {
+            effectiveSortModeForLevel(activeQueueTab, level.items)
+        } else {
+            BrowseSortMode.NEUTRON_DEFAULT
+        }
+        val displayedItems = if (useTools) {
+            val chart = if (effectiveSort.isChart) chartDataForTab() else null
+            LyricResolver.filterAndSortBrowseItems(
+                level.items,
+                browseSearchQuery,
+                effectiveSort,
+                chart,
+                fallbackSortModeFor(activeQueueTab)
+            )
+        } else {
+            level.items
+        }
+        updateQueueBreadcrumbBar(displayedCount = displayedItems.size, totalCount = level.items.size)
+
         val curGuid = currentSnapshot.guid
-        val rows = level.items.map { item ->
+        val rows = displayedItems.map { item ->
             if (item.isGroup) {
                 QueueDisplayRow.GroupRow(item)
             } else {
@@ -2778,28 +3534,41 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                         guid = item.guid,
                         title = item.title,
                         artist = item.subtitle.ifBlank { "Unknown Artist" },
-                        album = "",
+                        album = item.album,
                         filePath = item.filePath,
                         coverPath = item.coverPath,
                         mediaId = item.playMediaId,
-                        isCurrent = (item.guid != 0L && item.guid == curGuid)
+                        isCurrent = (item.guid != 0L && item.guid == curGuid),
+                        durationSec = item.durationSec,
+                        trackNr = item.trackNr,
+                        discNr = item.discNr,
+                        fileTime = item.fileTime,
+                        hasSortMeta = true
                     ),
                     browseItem = item
                 )
             }
         }
-        val firstLeaf = level.items.firstOrNull { !it.isGroup }
-        val isLeafSongList = rows.isNotEmpty() && level.items.all { !it.isGroup }
+        val firstLeaf = displayedItems.firstOrNull { !it.isGroup }
+        val isLeafSongList = rows.isNotEmpty() && displayedItems.all { !it.isGroup }
         val liveActive = HookEntry.getLiveActiveContainer()
         val matchesActive = firstLeaf != null && liveActive != null &&
             firstLeaf.containerType > 0 &&
             firstLeaf.containerType == liveActive.second &&
             firstLeaf.containerGuid == liveActive.first
-        val allowDrag = isLeafSongList && (matchesActive || firstLeaf?.containerType == 2)
+        val isFilteredOrSorted = useTools &&
+            (browseSearchQuery.isNotBlank() || effectiveSort != BrowseSortMode.NEUTRON_DEFAULT)
+        val allowDrag = !isFilteredOrSorted &&
+            isLeafSongList &&
+            (matchesActive || firstLeaf?.containerType == 2)
         queueListView.dragEnabled = allowDrag
         queueAdapter.setShowDragHandle(allowDrag)
         queueAdapter.submit(rows)
-        queueEmptyView.text = "暂无内容"
+        queueEmptyView.text = if (rows.isEmpty() && useTools && browseSearchQuery.isNotBlank()) {
+            "未找到匹配项"
+        } else {
+            "暂无内容"
+        }
         queueEmptyView.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
         queueListView.visibility = if (rows.isEmpty()) View.INVISIBLE else View.VISIBLE
         if (restoreScroll && level.scrollIndex > 0) {
@@ -2811,23 +3580,58 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
     }
 
-    private fun updateQueueBreadcrumbBar() {
+    private fun updateQueueBreadcrumbBar(
+        displayedCount: Int? = null,
+        totalCount: Int? = null
+    ) {
         val stack = browseStacks[activeQueueTab]
-        if (activeQueueTab == QueueTab.UP_NEXT || activeQueueTab == QueueTab.HISTORY || stack == null || stack.size <= 1) {
+        val isToolTab = isBrowseToolTab(activeQueueTab)
+        if (activeQueueTab == QueueTab.UP_NEXT || activeQueueTab == QueueTab.HISTORY || stack == null || stack.isEmpty()) {
             queueBreadcrumbBar.visibility = View.GONE
+            queueSearchBtn.visibility = View.GONE
+            queueSortBtn.visibility = View.GONE
+            if (!isToolTab && browseSearchVisible) {
+                closeBrowseSearch(clearQuery = true)
+            }
             return
         }
+        if (!isToolTab && stack.size <= 1) {
+            queueBreadcrumbBar.visibility = View.GONE
+            queueSearchBtn.visibility = View.GONE
+            queueSortBtn.visibility = View.GONE
+            return
+        }
+        val showBack = stack.size > 1
+        queueBreadcrumbBack.visibility = if (showBack) View.VISIBLE else View.GONE
         val levels = stack.toList().asReversed()
-        queueBreadcrumbPath.text = levels.joinToString(" / ") { it.title }
-        val count = stack.peek()?.items?.size ?: 0
-        val suffix = if (stack.peek()?.items?.all { !it.isGroup } == true) "首" else "项"
-        queueBreadcrumbCount.text = "$count $suffix"
+        queueBreadcrumbPath.text = if (showBack) levels.joinToString(" / ") { it.title } else ""
+
+        val topItems = stack.peek()?.items.orEmpty()
+        val total = totalCount ?: topItems.size
+        val shown = displayedCount ?: if (isToolTab && browseSearchQuery.isNotBlank()) {
+            LyricResolver.filterAndSortBrowseItems(topItems, browseSearchQuery, BrowseSortMode.NEUTRON_DEFAULT).size
+        } else {
+            total
+        }
+        val suffix = if (topItems.isNotEmpty() && topItems.all { !it.isGroup }) "首" else "项"
+        queueBreadcrumbCount.text = if (isToolTab && browseSearchQuery.isNotBlank()) {
+            "$shown/$total $suffix"
+        } else {
+            "$total $suffix"
+        }
+        queueSearchBtn.visibility = if (isToolTab) View.VISIBLE else View.GONE
+        queueSortBtn.visibility = if (isToolTab) View.VISIBLE else View.GONE
         queueBreadcrumbBar.visibility = View.VISIBLE
+        if (isToolTab) {
+            updateBrowseActionButtons()
+        }
     }
 
     private fun handleQueueRowClick(row: QueueDisplayRow) {
         when (row) {
             is QueueDisplayRow.GroupRow -> {
+                dismissBrowseSortPopup()
+                closeBrowseSearch(clearQuery = true)
                 val stack = browseStacks.getOrPut(activeQueueTab) { ArrayDeque() }
                 if (!stack.isEmpty()) {
                     val top = stack.pop()
@@ -2919,6 +3723,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         queueBreadcrumbBack.setTextColor(HalcyonPalette.withAlpha(onBg, 0.92f))
         queueBreadcrumbPath.setTextColor(HalcyonPalette.withAlpha(onBg, 0.70f))
         queueBreadcrumbCount.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
+        updateBrowseActionButtons()
     }
 
     private fun updateQueueListInsets() {
@@ -3036,6 +3841,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         emptyStateView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
         adapter.setContentColor(onBg)
         queueAdapter.setContentColor(onBg)
+        applyOffsetSeekModeToShell()
     }
 
     private fun updateQualityChipText() {
@@ -3111,6 +3917,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             val offsetKey = LyricSettingsStore.trackOffsetKey(snapshot.guid, snapshot.title, snapshot.artist)
             currentTrackOffsetKey = offsetKey
             trackOffsetMs = settingsStore.getTrackOffsetMs(offsetKey)
+            PlaybackStateStore.updateActiveLyricOffset(offsetKey, trackOffsetMs)
+            updateOffsetViews(shell)
         }
         if (trackChanged && dialog.isShowing) {
             val headerViews = listOf(shell.coverView, shell.songHeader)
@@ -3209,11 +4017,20 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
         backdropView.updatePlaybackPosition(posMs)
 
-        if (previewSeekFraction == null) {
+        if (lyricOffsetSeekMode || previewSeekFraction == null) {
             val remMs = (durMs - posMs).coerceAtLeast(0L)
             shell.timeCurrentView.text = formatTime(posMs)
             shell.timeTotalView.text = "-${formatTime(remMs)}"
-            val fraction = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+        }
+
+        if (previewSeekFraction == null) {
+            val fraction = if (lyricOffsetSeekMode) {
+                lyricOffsetMsToFraction(trackOffsetMs)
+            } else if (durMs > 0L) {
+                (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
             shell.seekBar.setProgressFraction(fraction)
         }
 
@@ -4042,7 +4859,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                     holder.groupBadge.visibility = View.GONE
                     holder.title.text = item.title
                     holder.artist.visibility = View.VISIBLE
-                    holder.artist.text = item.artist
+                    holder.artist.text = LyricResolver.formatTrackSubtitle(item.artist, item.album)
                     holder.title.setTextColor(
                         HalcyonPalette.withAlpha(contentColor, if (item.isCurrent) 1.0f else 0.94f)
                     )

@@ -12,6 +12,15 @@ local.properties
 *.dex
 *.class
 
+# Local signing & secrets
+keystore.properties
+signing.properties
+*.jks
+*.keystore
+*.p12
+.env
+.env.*
+
 # IDE & editor files
 .idea/
 *.iml

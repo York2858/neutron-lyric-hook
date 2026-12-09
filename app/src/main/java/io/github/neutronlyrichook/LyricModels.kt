@@ -73,6 +73,32 @@ enum class QueueTab(val label: String) {
     ALBUMS("专辑")
 }
 
+enum class BrowseSortMode(
+    val label: String,
+    val groupLabel: String? = null,
+    val trackOnly: Boolean = false
+) {
+    NEUTRON_DEFAULT("默认（中子排序）", "默认（中子排序）", false),
+    TITLE_ASC("标题 A → Z", "名称 A → Z", false),
+    TITLE_DESC("标题 Z → A", "名称 Z → A", false),
+    ARTIST_ASC("艺术家 A → Z", null, true),
+    ALBUM_ASC("专辑 A → Z", null, true),
+    DATE_DESC("最近添加", null, true),
+    DATE_ASC("最早添加", null, true),
+    TRACK_ASC("曲目编号", null, true),
+    DURATION_ASC("时长（短 → 长）", null, true),
+    DURATION_DESC("时长（长 → 短）", null, true),
+    CHART_ASC("榜单顺序（TXT）", null, true),
+    CHART_DESC("榜单倒序（TXT）", null, true),
+    NEUTRON_REVERSE("默认倒序", "默认倒序", false);
+
+    /** Sort that needs a user-imported ranking TXT file. */
+    val isChart: Boolean
+        get() = this == CHART_ASC || this == CHART_DESC
+
+    fun labelFor(hasTracks: Boolean): String = if (!hasTracks && groupLabel != null) groupLabel else label
+}
+
 data class QueueTrackItem(
     val guid: Long,
     val title: String,
@@ -82,7 +108,12 @@ data class QueueTrackItem(
     val coverPath: String? = null,
     val mediaId: String? = null,
     val isCurrent: Boolean = false,
-    val isHistory: Boolean = false
+    val isHistory: Boolean = false,
+    val durationSec: Long = 0L,
+    val trackNr: Int = 0,
+    val discNr: Int = 0,
+    val fileTime: Long = 0L,
+    val hasSortMeta: Boolean = false
 )
 
 data class LibraryBrowseItem(
@@ -97,7 +128,12 @@ data class LibraryBrowseItem(
     val iconPath: String? = null,
     val filePath: String? = null,
     val coverPath: String? = null,
-    val isCurrent: Boolean = false
+    val isCurrent: Boolean = false,
+    val album: String = "",
+    val durationSec: Long = 0L,
+    val trackNr: Int = 0,
+    val discNr: Int = 0,
+    val fileTime: Long = 0L
 )
 
 data class LiveActiveQueue(

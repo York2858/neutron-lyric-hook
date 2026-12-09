@@ -22,6 +22,8 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.text.Collator
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.max
@@ -65,10 +67,28 @@ object LyricResolver {
     private val META_TAG_REGEX = Regex("""^\[(?:ti|ar|al|au|by|offset|re|ve|length|id|kana|trans|roma):.*]$""", RegexOption.IGNORE_CASE)
     private val INLINE_WORD_TIME_REGEX = Regex("""<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>""")
     private val BG_WRAPPER_REGEX = Regex("""^\[bg:\s*(.*)]$""", RegexOption.IGNORE_CASE)
-    private val INVISIBLE_ROLE_PREFIX_REGEX = Regex("""^(v\d+|bg)\s*[:：]\s*(.*)$""", RegexOption.IGNORE_CASE)
-    private val BRACKET_ROLE_PREFIX_REGEX = Regex("""^\[(v\d+|bg|合)]\s*(.*)$""", RegexOption.IGNORE_CASE)
+    private val INVISIBLE_ROLE_PREFIX_REGEX = Regex(
+        """^((?:v|voice\s*[-_]?\s*)\d+|bg)\s*[:：]\s*(.*)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val MULTI_VOICE_ROLE_PREFIX_REGEX = Regex(
+        """^(?:v|voice\s*[-_]?\s*)\d+\s*(?:[&/+]|and)\s*(?:v|voice\s*[-_]?\s*)?\d+\s*[:：]\s*(.*)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BRACKET_ROLE_PREFIX_REGEX = Regex(
+        """^\[((?:v|voice\s*[-_]?\s*)\d+|bg|合)\s*[:：]?]\s*(.*)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val SPACE_VOICE_ROLE_PREFIX_REGEX = Regex(
+        """^(voice\s*[-_]?\s*\d+)(?:\s+(.*)|\s*)$""",
+        RegexOption.IGNORE_CASE
+    )
     private val TIMED_INVISIBLE_ROLE_REGEX = Regex(
-        """^(\s*(?:<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>|\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?])\s*)(v\d+|bg)\s*[:：]\s*""",
+        """^(\s*(?:<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>|\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?])\s*)((?:v|voice\s*[-_]?\s*)\d+|bg)\s*[:：]\s*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val VOICE_NUMBER_ROLE_REGEX = Regex(
+        """^(?:v|voice\s*[-_]?\s*)(\d+)$""",
         RegexOption.IGNORE_CASE
     )
     private val VISIBLE_ROLE_PREFIX_REGEX = Regex("""^([^\s:：]{1,15})\s*[:：]""")
@@ -708,14 +728,19 @@ object LyricResolver {
 
                 val pKey = attr(p, "itunes:key") ?: attr(p, "key")
                 val rawAgent = attr(p, "ttm:agent") ?: attr(p, "agent") ?: findAncestorDivAgent(p)
-                val agentIds = rawAgent?.split(Regex("""[\s,;]+"""))
-                    ?.map { it.trim().trimStart('#') }
-                    ?.filter { it.isNotEmpty() }
-                    ?.distinct()
-                    .orEmpty()
-                val rawAgentId = when {
-                    agentIds.size >= 2 -> "v1000"
-                    else -> agentIds.firstOrNull()
+                val cleanRawAgent = rawAgent?.trim()?.trimStart('#')
+                val rawAgentId = if (cleanRawAgent != null && VOICE_NUMBER_ROLE_REGEX.matches(cleanRawAgent)) {
+                    normalizeVoiceRoleId(cleanRawAgent)
+                } else {
+                    val agentIds = rawAgent?.split(Regex("""[\s,;]+"""))
+                        ?.map { it.trim().trimStart('#') }
+                        ?.filter { it.isNotEmpty() }
+                        ?.distinct()
+                        .orEmpty()
+                    when {
+                        agentIds.size >= 2 -> "v1000"
+                        else -> agentIds.firstOrNull()
+                    }
                 }
                 val pStart = parseTtmlTimestamp(attr(p, "begin"))
                     ?: findFirstTimedSpanBegin(p)
@@ -883,7 +908,7 @@ object LyricResolver {
         var prevSoloSide: String? = null
         val assigned = lines.map { line ->
             val rawId = line.agent?.trim()?.takeIf { it.isNotEmpty() } ?: return@map line
-            val lower = rawId.lowercase()
+            val lower = normalizeVoiceRoleId(rawId)
             val type = agentTypes[rawId]
                 ?: agentTypes.entries.firstOrNull { it.key.equals(rawId, ignoreCase = true) }?.value
             val side = when {
@@ -1092,6 +1117,14 @@ object LyricResolver {
         }
     }
 
+    private fun normalizeVoiceRoleId(raw: String): String {
+        val trimmed = raw.trim().lowercase()
+        VOICE_NUMBER_ROLE_REGEX.matchEntire(trimmed)?.let { m ->
+            return "v${m.groupValues[1]}"
+        }
+        return trimmed
+    }
+
     private class DuetRoleTracker {
         private var prevSoloRole: String? = null
         private var prevSoloSide: String? = null
@@ -1104,16 +1137,22 @@ object LyricResolver {
         }
 
         fun extractInvisibleRole(raw: String): Pair<String?, String> {
+            MULTI_VOICE_ROLE_PREFIX_REGEX.matchEntire(raw)?.let { m ->
+                return "v1000" to m.groupValues[1].trimStart()
+            }
             INVISIBLE_ROLE_PREFIX_REGEX.matchEntire(raw)?.let { m ->
-                return m.groupValues[1].lowercase() to m.groupValues[2].trimStart()
+                return normalizeVoiceRoleId(m.groupValues[1]) to m.groupValues[2].trimStart()
             }
             BRACKET_ROLE_PREFIX_REGEX.matchEntire(raw)?.let { m ->
-                return m.groupValues[1].lowercase() to m.groupValues[2].trimStart()
+                return normalizeVoiceRoleId(m.groupValues[1]) to m.groupValues[2].trimStart()
             }
             TIMED_INVISIBLE_ROLE_REGEX.find(raw)?.let { m ->
                 if (m.range.first == 0) {
-                    return m.groupValues[2].lowercase() to (m.groupValues[1] + raw.substring(m.range.last + 1).trimStart())
+                    return normalizeVoiceRoleId(m.groupValues[2]) to (m.groupValues[1] + raw.substring(m.range.last + 1).trimStart())
                 }
+            }
+            SPACE_VOICE_ROLE_PREFIX_REGEX.matchEntire(raw)?.let { m ->
+                return normalizeVoiceRoleId(m.groupValues[1]) to m.groupValues[2].trimStart()
             }
             return null to raw
         }
@@ -1245,7 +1284,13 @@ object LyricResolver {
             }
 
             val matches = TIME_TAG_REGEX.findAll(line).toList()
-            if (matches.isEmpty()) continue
+            if (matches.isEmpty()) {
+                val (untimedRole, untimedRest) = roleTracker.extractInvisibleRole(line)
+                if (untimedRole != null && untimedRest.trim().isEmpty()) {
+                    roleTracker.resolve(untimedRole, null, false)
+                }
+                continue
+            }
 
             val leadingTimes = ArrayList<Long>()
             var pos = 0
@@ -1290,6 +1335,12 @@ object LyricResolver {
 
             val (invisibleRole, cleanedRoleBody) = roleTracker.extractInvisibleRole(bodyRaw)
             bodyRaw = cleanedRoleBody
+            if (invisibleRole != null &&
+                INLINE_WORD_TIME_REGEX.replace(TIME_TAG_REGEX.replace(bodyRaw, ""), "").trim().isEmpty()
+            ) {
+                roleTracker.resolve(invisibleRole, null, isBgLine)
+                continue
+            }
 
             val trailingTags = TIME_TAG_REGEX.findAll(bodyRaw).toList()
             val trailingEndMs = trailingTags.lastOrNull()?.let { (parseTimestampMs(it) - offsetMs).coerceAtLeast(0L) } ?: -1L
@@ -2820,29 +2871,213 @@ object LyricResolver {
             }
         }
 
-        if (leafGuids.isEmpty()) return draft
-        val dbFile = resolveDbFile(context) ?: return draft
-        val detailMap = runCatching {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                enrichTrackDetailsFromDb(db, leafGuids)
+        val detailMap = if (leafGuids.isNotEmpty()) {
+            val dbFile = resolveDbFile(context)
+            if (dbFile != null) {
+                runCatching {
+                    SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                        enrichTrackDetailsFromDb(db, leafGuids)
+                    }
+                }.getOrDefault(emptyMap())
+            } else {
+                emptyMap()
             }
-        }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
 
-        if (detailMap.isEmpty()) return draft
         return draft.map { item ->
-            if (item.isGroup || item.guid == 0L) {
+            if (item.isGroup) {
                 item
             } else {
-                val d = detailMap[item.guid]
+                val (fallbackArtist, fallbackAlbum) = sanitizeRawTrackSubtitle(item.subtitle)
+                val d = if (item.guid != 0L) detailMap[item.guid] else null
                 if (d != null) {
+                    val cleanArtist = d.artist.takeIf {
+                        it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true)
+                    } ?: fallbackArtist.ifBlank { d.artist }
+                    val cleanAlbum = d.album.ifBlank { fallbackAlbum }
                     item.copy(
-                        subtitle = item.subtitle.ifBlank { d.artist },
+                        subtitle = cleanArtist,
                         filePath = d.filePath,
-                        coverPath = d.coverPath
+                        coverPath = d.coverPath,
+                        album = cleanAlbum,
+                        durationSec = d.durationSec,
+                        trackNr = d.trackNr,
+                        discNr = d.discNr,
+                        fileTime = d.fileTime
                     )
-                } else item
+                } else {
+                    item.copy(
+                        subtitle = fallbackArtist,
+                        album = item.album.ifBlank { fallbackAlbum }
+                    )
+                }
             }
         }
+    }
+
+    internal fun sanitizeRawTrackSubtitle(raw: String): Pair<String, String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return "" to ""
+        val prefixRegex = Regex("""^\s*\d+(?:\s*/\s*\d+)?\s*[-–—.]\s*""")
+        val hadLeadingIndex = prefixRegex.containsMatchIn(trimmed)
+        val cleaned = trimmed.replaceFirst(prefixRegex, "").trim()
+        if (cleaned.isEmpty()) return "" to ""
+
+        val spacedParts = cleaned.split(Regex("""\s+[-–—]\s+"""))
+        if (spacedParts.size >= 2) {
+            val artist = spacedParts[0].trim()
+            val album = spacedParts.drop(1).joinToString(" - ").trim()
+            return artist to album
+        }
+        if (hadLeadingIndex && cleaned.contains('-')) {
+            val tightParts = cleaned.split('-', limit = 2)
+            if (tightParts.size == 2) {
+                return tightParts[0].trim() to tightParts[1].trim()
+            }
+        }
+        return cleaned to ""
+    }
+
+    internal fun formatTrackSubtitle(artist: String, album: String): String {
+        val cleanArtist = artist.trim().takeUnless { it.equals("Unknown Artist", ignoreCase = true) }.orEmpty()
+        val cleanAlbum = album.trim()
+        return when {
+            cleanArtist.isNotEmpty() && cleanAlbum.isNotEmpty() && !cleanAlbum.equals(cleanArtist, ignoreCase = true) ->
+                "$cleanArtist · $cleanAlbum"
+            cleanArtist.isNotEmpty() -> cleanArtist
+            cleanAlbum.isNotEmpty() -> cleanAlbum
+            else -> "Unknown Artist"
+        }
+    }
+
+    internal fun filterAndSortBrowseItems(
+        items: List<LibraryBrowseItem>,
+        query: String,
+        sortMode: BrowseSortMode,
+        chart: ChartSortData? = null,
+        fallbackSortMode: BrowseSortMode = BrowseSortMode.NEUTRON_DEFAULT
+    ): List<LibraryBrowseItem> {
+        if (items.isEmpty()) return items
+        val tokens = query.trim().lowercase(Locale.ROOT)
+            .split(Regex("""\s+"""))
+            .filter { it.isNotEmpty() }
+        val filtered = if (tokens.isEmpty()) {
+            items
+        } else {
+            items.filter { item ->
+                val namePart = item.filePath?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
+                val hay = buildString {
+                    append(item.title).append('\n')
+                    append(item.subtitle).append('\n')
+                    append(item.album).append('\n')
+                    append(namePart)
+                }.lowercase(Locale.ROOT)
+                tokens.all { tok -> hay.contains(tok) }
+            }
+        }
+        if (filtered.size <= 1 || sortMode == BrowseSortMode.NEUTRON_DEFAULT) {
+            return filtered
+        }
+        if (sortMode == BrowseSortMode.NEUTRON_REVERSE) {
+            return filtered.asReversed()
+        }
+        if (sortMode.isChart) {
+            val fallbackMode = fallbackSortMode.takeUnless { it.isChart }
+                ?: BrowseSortMode.NEUTRON_DEFAULT
+            val fallbackSorted = filterAndSortBrowseItems(
+                filtered,
+                "",
+                fallbackMode
+            )
+            if (chart == null || chart.isEmpty) return fallbackSorted
+            return sortBrowseItemsByChart(
+                filtered,
+                chart,
+                descending = sortMode == BrowseSortMode.CHART_DESC,
+                fallbackSorted = fallbackSorted
+            )
+        }
+
+        val collator = Collator.getInstance(Locale.CHINA).apply {
+            strength = Collator.PRIMARY
+        }
+
+        fun compareText(a: String, b: String): Int {
+            val ta = a.trim()
+            val tb = b.trim()
+            if (ta.isEmpty() && tb.isEmpty()) return 0
+            if (ta.isEmpty()) return 1
+            if (tb.isEmpty()) return -1
+            val c = collator.compare(ta, tb)
+            return if (c != 0) c else ta.compareTo(tb, ignoreCase = true)
+        }
+
+        fun compareDiscTrack(a: LibraryBrowseItem, b: LibraryBrowseItem): Int {
+            val da = if (a.discNr > 0) a.discNr else Int.MAX_VALUE
+            val db = if (b.discNr > 0) b.discNr else Int.MAX_VALUE
+            if (da != db) return da.compareTo(db)
+            val ta = if (a.trackNr > 0) a.trackNr else Int.MAX_VALUE
+            val tb = if (b.trackNr > 0) b.trackNr else Int.MAX_VALUE
+            return ta.compareTo(tb)
+        }
+
+        val indexed = filtered.mapIndexed { idx, item -> idx to item }
+        val sorted = indexed.sortedWith { pa, pb ->
+            val a = pa.second
+            val b = pb.second
+            if (a.isGroup != b.isGroup) {
+                return@sortedWith if (a.isGroup) -1 else 1
+            }
+            val cmp = when (sortMode) {
+                BrowseSortMode.NEUTRON_DEFAULT,
+                BrowseSortMode.NEUTRON_REVERSE,
+                BrowseSortMode.CHART_ASC,
+                BrowseSortMode.CHART_DESC -> 0
+                BrowseSortMode.TITLE_ASC -> compareText(a.title, b.title)
+                BrowseSortMode.TITLE_DESC -> compareText(b.title, a.title)
+                BrowseSortMode.ARTIST_ASC -> {
+                    val c = compareText(a.subtitle, b.subtitle)
+                    if (c != 0) c else compareText(a.title, b.title)
+                }
+                BrowseSortMode.ALBUM_ASC -> {
+                    val c = compareText(a.album, b.album)
+                    if (c != 0) {
+                        c
+                    } else {
+                        val tc = compareDiscTrack(a, b)
+                        if (tc != 0) tc else compareText(a.title, b.title)
+                    }
+                }
+                BrowseSortMode.DATE_DESC -> {
+                    val c = b.fileTime.compareTo(a.fileTime)
+                    if (c != 0) c else compareText(a.title, b.title)
+                }
+                BrowseSortMode.DATE_ASC -> {
+                    val fa = if (a.fileTime > 0L) a.fileTime else Long.MAX_VALUE
+                    val fb = if (b.fileTime > 0L) b.fileTime else Long.MAX_VALUE
+                    val c = fa.compareTo(fb)
+                    if (c != 0) c else compareText(a.title, b.title)
+                }
+                BrowseSortMode.TRACK_ASC -> {
+                    val tc = compareDiscTrack(a, b)
+                    if (tc != 0) tc else compareText(a.title, b.title)
+                }
+                BrowseSortMode.DURATION_ASC -> {
+                    val da = if (a.durationSec > 0L) a.durationSec else Long.MAX_VALUE
+                    val db = if (b.durationSec > 0L) b.durationSec else Long.MAX_VALUE
+                    val c = da.compareTo(db)
+                    if (c != 0) c else compareText(a.title, b.title)
+                }
+                BrowseSortMode.DURATION_DESC -> {
+                    val c = b.durationSec.compareTo(a.durationSec)
+                    if (c != 0) c else compareText(a.title, b.title)
+                }
+            }
+            if (cmp != 0) cmp else pa.first.compareTo(pb.first)
+        }
+        return sorted.map { it.second }
     }
 
     fun persistPlaylistTrackOrder(context: Context?, pType: Int, pGuid: Long, orderedGuids: List<Long>) {
@@ -3024,7 +3259,7 @@ object LyricResolver {
         val missing = ArrayList<Long>()
         for (g in clean) {
             val cached = trackDetailCache[g]
-            if (cached != null) {
+            if (cached != null && cached.hasSortMeta) {
                 map[g] = cached
             } else {
                 missing.add(g)
@@ -3036,7 +3271,7 @@ object LyricResolver {
             val lookup = getOrLoadLookupTables(db)
             val missingSet = missing.toHashSet()
             db.rawQuery(
-                "SELECT guid, title, artist, album, loc, filename FROM plist_music_details",
+                "SELECT guid, title, artist, album, loc, filename, COALESCE(duration, 0), COALESCE(track_nr, 0), COALESCE(disc_nr, 0), COALESCE(filetime, 0) FROM plist_music_details",
                 null
             ).use { c ->
                 while (c.moveToNext()) {
@@ -3053,7 +3288,12 @@ object LyricResolver {
                         currentGuid = 0L,
                         containerGuid = null,
                         containerType = 0,
-                        isHistory = false
+                        isHistory = false,
+                        durationSec = c.getLong(6),
+                        trackNr = c.getInt(7),
+                        discNr = c.getInt(8),
+                        fileTime = c.getLong(9),
+                        hasSortMeta = true
                     )
                     cacheTrackDetail(item)
                     map[guid] = item
@@ -3068,7 +3308,7 @@ object LyricResolver {
             val list = queryTrackRowsFast(
                 db,
                 """
-                SELECT guid, title, artist, album, loc, filename
+                SELECT guid, title, artist, album, loc, filename, COALESCE(duration, 0), COALESCE(track_nr, 0), COALESCE(disc_nr, 0), COALESCE(filetime, 0)
                 FROM plist_music_details
                 WHERE guid IN ($placeholders)
                 """.trimIndent(),
@@ -3146,7 +3386,12 @@ object LyricResolver {
         currentGuid: Long,
         containerGuid: Long?,
         containerType: Int,
-        isHistory: Boolean
+        isHistory: Boolean,
+        durationSec: Long = 0L,
+        trackNr: Int = 0,
+        discNr: Int = 0,
+        fileTime: Long = 0L,
+        hasSortMeta: Boolean = false
     ): QueueTrackItem {
         val title = rawTitle.orEmpty()
         val artist = lookup.artists[artistId].orEmpty()
@@ -3169,7 +3414,12 @@ object LyricResolver {
             coverPath = coverPath,
             mediaId = mediaId,
             isCurrent = (guid != 0L && guid == currentGuid),
-            isHistory = isHistory
+            isHistory = isHistory,
+            durationSec = durationSec,
+            trackNr = trackNr,
+            discNr = discNr,
+            fileTime = fileTime,
+            hasSortMeta = hasSortMeta
         )
     }
 
@@ -3185,6 +3435,7 @@ object LyricResolver {
         val lookup = getOrLoadLookupTables(db)
         val result = ArrayList<QueueTrackItem>()
         db.rawQuery(sql, args).use { c ->
+            val hasSortCols = c.columnCount >= 10
             while (c.moveToNext()) {
                 val item = buildTrackItemFromRow(
                     lookup = lookup,
@@ -3197,7 +3448,12 @@ object LyricResolver {
                     currentGuid = currentGuid,
                     containerGuid = containerGuid,
                     containerType = containerType,
-                    isHistory = isHistory
+                    isHistory = isHistory,
+                    durationSec = if (hasSortCols) c.getLong(6) else 0L,
+                    trackNr = if (hasSortCols) c.getInt(7) else 0,
+                    discNr = if (hasSortCols) c.getInt(8) else 0,
+                    fileTime = if (hasSortCols) c.getLong(9) else 0L,
+                    hasSortMeta = hasSortCols
                 )
                 cacheTrackDetail(item)
                 result.add(item)
