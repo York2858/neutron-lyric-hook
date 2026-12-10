@@ -113,6 +113,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private val dialog: Dialog
     private val rootView: FrameLayout
     private val backdropView: HalcyonFlowBackdropView
+    private val videoBackdropView: VideoBackdropView
+    private val videoCover: CoverVideoController
     private val layoutHost: FrameLayout
     private var settingsSheet: LyricSettingsSheet? = null
 
@@ -187,7 +189,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var activeShell: ShellRefs? = null
 
     private var currentSnapshot: PlaybackSnapshot = PlaybackSnapshot()
-    private var currentPalette: HalcyonPalette = HalcyonPalette.Default
+    private var albumPalette: HalcyonPalette = HalcyonPalette.Default
+    private val activePalette: HalcyonPalette
+        get() = videoCover.visibleAppearance?.palette ?: albumPalette
+    private var backdropUsesVideo = false
     private var lastArtRef: Bitmap? = null
     private var activeLineIndex = -1
     private var activeFocusAdapterPos = -1
@@ -426,6 +431,11 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 val land = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
                 switchOrientationIfNeeded(land)
             }
+
+            override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+                super.onLayout(changed, left, top, right, bottom)
+                updateCoverVideoActivity()
+            }
         }.apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -450,8 +460,15 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        applyBackdropSettings()
         rootView.addView(backdropView)
+
+        videoBackdropView = VideoBackdropView(activity, ::onCoverVideoVisibilityChanged)
+        rootView.addView(
+            videoBackdropView,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        videoCover = CoverVideoController(handler, videoBackdropView) { albumPalette.middle }
+        applyBackdropSettings()
 
         layoutHost = FrameLayout(activity).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -908,6 +925,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private fun switchOrientationIfNeeded(landscape: Boolean) {
         if (landscape == isLandscapeMode) return
         isLandscapeMode = landscape
+        updateCoverVideoActivity()
         dismissMenuSheet()
         mountOrientationShell(landscape)
         applySnapshot(currentSnapshot, forceScroll = true)
@@ -945,8 +963,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         )
         applyInsetsToActiveShell()
         applySettingsToUi()
-        applyPaletteToShell(shell, currentPalette)
         setActivePage(currentPage, animate = false)
+        applyCoverAppearance()
     }
 
     private fun applyInsetsToActiveShell() {
@@ -968,6 +986,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 insetBottom
             )
         }
+        updateCoverVideoActivity()
     }
 
     private fun applyLyricViewportPadding(viewportH: Int) {
@@ -1939,7 +1958,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         shell.timeOffsetView.visibility = if (show) View.VISIBLE else View.GONE
         if (show) {
             shell.timeOffsetView.text = formatLyricOffsetMs(trackOffsetMs)
-            val onBg = currentPalette.onBackground
+            val palette = activePalette
+            val onBg = palette.onBackground
             shell.timeOffsetView.setTextColor(
                 HalcyonPalette.withAlpha(
                     onBg,
@@ -1952,7 +1972,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             )
             (shell.timeOffsetView.background as? GradientDrawable)?.setColor(
                 when {
-                    lyricOffsetSeekMode && trackOffsetMs != 0 -> HalcyonPalette.withAlpha(currentPalette.accent, 0.34f)
+                    lyricOffsetSeekMode && trackOffsetMs != 0 -> HalcyonPalette.withAlpha(palette.accent, 0.34f)
                     lyricOffsetSeekMode -> 0x26FFFFFF
                     else -> 0x1AFFFFFF
                 }
@@ -2155,7 +2175,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             initialSettings = displaySettings,
             initialOffsetMs = trackOffsetMs,
             offsetEnabled = offsetKey.isNotBlank(),
-            accentColor = currentPalette.accent,
+            accentColor = albumPalette.accent,
             bottomInsetPx = insetBottom,
             isLandscape = isLandscapeMode,
             onSettingsChanged = { next ->
@@ -2228,6 +2248,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun applySettingsToUi(scrollAnchorChanged: Boolean = false) {
+        videoCover.setEnabled(displaySettings.videoCover)
         val shell = activeShell
         val titleTf = assets.getSystemTypefaceForWeight(800)
         val secondaryTf = assets.getSystemTypefaceForWeight(700)
@@ -2283,8 +2304,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun applyBackdropSettings() {
+        val mode = displaySettings.backgroundMode
         backdropView.applySettings(
-            mode = displaySettings.backgroundMode,
+            mode = mode,
             flow = displaySettings.flowEnabled,
             appleSpeed = displaySettings.appleFlowSpeed,
             appleBlur = displaySettings.appleFlowBlur,
@@ -2292,6 +2314,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             bBlur = displaySettings.beautifulBlur,
             bBrightness = displaySettings.beautifulBrightness
         )
+        videoBackdropView.setLowerBackdropAlpha(if (mode == 0 || mode == 1) 0.86f else 1f)
     }
 
     private fun applyPerspectiveTransform() {
@@ -2380,7 +2403,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private fun configureDialogWindow() {
         val w = dialog.window ?: return
         w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        w.setBackgroundDrawable(ColorDrawable(currentPalette.middle))
+        w.setBackgroundDrawable(ColorDrawable(albumPalette.middle))
         w.setDimAmount(0f)
         w.clearFlags(
             WindowManager.LayoutParams.FLAG_DIM_BEHIND
@@ -2437,6 +2460,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     fun onPause() {
         isResumed = false
+        updateCoverVideoActivity()
         handler.removeCallbacks(tickerRunnable)
         handler.removeCallbacks(chromeAutoHideRunnable)
         handler.removeCallbacks(blurResumeRunnable)
@@ -2461,6 +2485,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         PlaybackStateStore.removeListener(this)
         hdrHelper.release(dialog.window)
         backdropView.setPlaybackActive(active = false, playing = false)
+        videoCover.release()
         dismissDialogOnly()
     }
 
@@ -2515,6 +2540,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 }
             }
             backdropView.setPlaybackActive(active = true, playing = currentSnapshot.isPlaying)
+            updateCoverVideoActivity()
             applyHdrWindow()
             applyFullscreenFlag()
             updateSongHeaderMarqueeStates()
@@ -2525,6 +2551,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun dismissDialogOnly() {
+        videoCover.setPlaybackRequested(false, playing = false)
         portraitMorphAnimator?.cancel()
         portraitMorphAnimator = null
         heroPlayScaleAnimator?.cancel()
@@ -2550,6 +2577,52 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun updateSongHeaderMarqueeStates() {
         activeShell?.songHeader?.setMarqueeActive(isResumed && dialog.isShowing)
+    }
+
+    private fun updateCoverVideoActivity() {
+        val landscape = isLandscapeMode || rootView.width > rootView.height
+        val shell = activeShell
+        val stage = shell?.portraitStage
+        val metaRow = shell?.portraitMetaRow
+        val regionHeight = if (!landscape && currentPage == NowPlayingPage.COVER &&
+            portraitMorphProgress == 0f && stage != null && metaRow != null &&
+            stage.height > stage.paddingTop + stage.paddingBottom && metaRow.height > 0
+        ) {
+            // 标题行的位置已含 stage 留白与形变位移，视频本身从全屏 root 顶边起铺。
+            (layoutHost.y + stage.y + metaRow.y).toInt().coerceIn(0, rootView.height)
+        } else {
+            0
+        }
+        if (regionHeight > 0 || landscape) {
+            videoBackdropView.setRegionHeight(regionHeight)
+        }
+        videoCover.setPlaybackRequested(
+            requested = regionHeight > 0 && videoBackdropView.height > 0 &&
+                isResumed && dialog.isShowing,
+            playing = currentSnapshot.isPlaying,
+            releaseImmediately = landscape
+        )
+    }
+
+    private fun applyCoverAppearance() {
+        val video = videoCover.visibleAppearance
+        val palette = video?.palette ?: albumPalette
+        val usesVideo = video != null
+        backdropView.setContent(
+            video?.bitmap ?: currentSnapshot.albumArt,
+            palette,
+            resetFlowFrames = backdropUsesVideo && !usesVideo
+        )
+        backdropUsesVideo = usesVideo
+        activeShell?.let { shell ->
+            shell.coverView.visibility = if (videoBackdropView.isVideoVisible) View.INVISIBLE else View.VISIBLE
+            applyPaletteToShell(shell, palette)
+        }
+    }
+
+    private fun onCoverVideoVisibilityChanged() {
+        videoCover.updateSeamSampling()
+        applyCoverAppearance()
     }
 
     private fun closeNeutronLyricsAndDismiss() {
@@ -2615,6 +2688,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         cover.setCornerRadiusDp(morphLerp(12f, 5f, t) / scale)
 
         metaRow.translationY = morphLerp(heroMetaY, compactMetaY, t)
+        if (t == 0f) updateCoverVideoActivity()
         val curShiftX = compactShiftX * t
         shell.songHeader.translationX = curShiftX
         shell.songHeader.setViewportRightTrimPx(curShiftX, refreshMarquee = refreshMarquee)
@@ -2652,9 +2726,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         val prevPage = currentPage
         val stateChanged = prevPage != page
         currentPage = page
+        updateCoverVideoActivity()
         val shell = activeShell
         if (shell != null) {
-            updateFooterPageIcons(shell, currentPalette.onBackground)
+            updateFooterPageIcons(shell, activePalette.onBackground)
             shell.landscapeCornerActions?.visibility = if (page == NowPlayingPage.LYRICS) View.VISIBLE else View.GONE
 
             if (!isLandscapeMode) {
@@ -3404,7 +3479,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun updateBrowseActionButtons() {
-        val onBg = currentPalette.onBackground
+        val onBg = activePalette.onBackground
         val searchActive = browseSearchVisible || browseSearchQuery.isNotBlank()
         (queueSearchBtn.background as? GradientDrawable)?.setColor(
             if (searchActive) 0xE8FFFFFF.toInt() else 0x22FFFFFF
@@ -3707,7 +3782,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     }
 
     private fun updateQueueHeaderTabStyles() {
-        val onBg = currentPalette.onBackground
+        val onBg = activePalette.onBackground
         for ((tab, tv) in queueTabViews) {
             val active = tab == activeQueueTab
             tv.typeface = if (active) assets.sfSemibold else assets.sfMedium
@@ -3738,11 +3813,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun updateQueueModeButtons() {
         val shuffleOn = currentSnapshot.shuffleEnabled
+        val onBg = activePalette.onBackground
+        val activeFill = HalcyonPalette.withAlpha(onBg, 0.94f)
         queueShuffleIcon.setDrawable("nowplaying_shuffle", 38f, 38f)
         (queueShufflePill.background as? GradientDrawable)?.setColor(
-            if (shuffleOn) 0xF0FFFFFF.toInt() else 0x28FFFFFF
+            if (shuffleOn) activeFill else 0x28FFFFFF
         )
-        queueShuffleIcon.setTint(if (shuffleOn) 0xFF1A1A1A.toInt() else 0xF0FFFFFF.toInt(), 1.0f)
+        queueShuffleIcon.setTint(if (shuffleOn) 0xFF1A1A1A.toInt() else onBg, if (shuffleOn) 1f else 0.94f)
 
         val repeatMode = currentSnapshot.repeatMode
         val repeatActive = repeatMode != RepeatMode.OFF
@@ -3755,17 +3832,17 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             38f
         )
         (queueRepeatPill.background as? GradientDrawable)?.setColor(
-            if (repeatActive) 0xF0FFFFFF.toInt() else 0x28FFFFFF
+            if (repeatActive) activeFill else 0x28FFFFFF
         )
-        queueRepeatIcon.setTint(if (repeatActive) 0xFF1A1A1A.toInt() else 0xF0FFFFFF.toInt(), 1.0f)
+        queueRepeatIcon.setTint(if (repeatActive) 0xFF1A1A1A.toInt() else onBg, if (repeatActive) 1f else 0.94f)
 
         queueAutoPlayIcon.setDrawable("nowplaying_autoplay", 38f, 38f)
         (queueAutoPlayPill.background as? GradientDrawable)?.setColor(
-            if (repeatActive) 0xF0FFFFFF.toInt() else 0x28FFFFFF
+            if (repeatActive) activeFill else 0x28FFFFFF
         )
         queueAutoPlayIcon.setTint(
-            if (repeatActive) 0xFF1A1A1A.toInt() else 0xF0FFFFFF.toInt(),
-            1.0f
+            if (repeatActive) 0xFF1A1A1A.toInt() else onBg,
+            if (repeatActive) 1f else 0.94f
         )
     }
 
@@ -3839,6 +3916,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         updateQueueHeaderTabStyles()
 
         emptyStateView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
+        queueEmptyView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
         adapter.setContentColor(onBg)
         queueAdapter.setContentColor(onBg)
         applyOffsetSeekModeToShell()
@@ -3904,6 +3982,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         val shuffleChanged = snapshot.shuffleEnabled != currentSnapshot.shuffleEnabled
         val lyricsChanged = snapshot.lyrics !== currentSnapshot.lyrics
         currentSnapshot = snapshot
+        val coverChanged = snapshot.albumArt !== lastArtRef || forceScroll
+        if (coverChanged) {
+            lastArtRef = snapshot.albumArt
+            albumPalette = HalcyonPalette.fromCoverBackground(snapshot.albumArt)
+        }
+        // 先更新静态回退内容，再让旧视频的隐藏回调恢复新曲目的外观。
+        videoCover.onTrack(snapshot.guid, snapshot.album, snapshot.artist, snapshot.title)
 
         val titleDisplay = snapshot.title.ifBlank { "未播放歌曲" }
         val artistDisplay = snapshot.artist.ifBlank { "Neutron Music Player" }
@@ -3953,7 +4038,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         shell.timeTotalView.text = "-${formatTime(remInitMs)}"
         updateQualityChipText()
         updateCornerActionStates()
-        updateHeaderFavoriteState(shell, currentPalette.onBackground)
+        updateHeaderFavoriteState(shell, activePalette.onBackground)
         updateQueueModeButtons()
 
         if ((trackChanged || shuffleChanged) && isQueuePage) {
@@ -3964,15 +4049,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             }
         }
 
-        if (snapshot.albumArt !== lastArtRef || forceScroll) {
-            lastArtRef = snapshot.albumArt
-            currentPalette = HalcyonPalette.fromCoverBackground(snapshot.albumArt)
-            backdropView.setContent(snapshot.albumArt, currentPalette)
-            applyPaletteToShell(shell, currentPalette)
-            shell.coverView.setCoverBitmap(snapshot.albumArt, currentPalette.accent)
-        } else {
-            shell.coverView.setCoverBitmap(snapshot.albumArt, currentPalette.accent)
-        }
+        if (coverChanged && !backdropUsesVideo) applyCoverAppearance()
+        shell.coverView.setCoverBitmap(snapshot.albumArt, albumPalette.accent)
+        updateCoverVideoActivity()
 
         if (trackChanged || lyricsChanged || forceScroll) {
             if (trackChanged || lyricsChanged) {
@@ -3991,7 +4070,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             adapter.setPlayingState(snapshot.isPlaying)
         }
 
-        if (dialog.isShowing) {
+        if (isResumed && dialog.isShowing) {
             backdropView.setPlaybackActive(active = true, playing = snapshot.isPlaying)
         }
 
@@ -4814,9 +4893,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                         holder.boundGuid = thumbKey
                         val cached = LyricResolver.getCachedCoverThumbnail(thumbKey)
                         if (cached != null) {
-                            holder.cover.setCoverBitmap(cached, currentPalette.accent)
+                            holder.cover.setCoverBitmap(cached, albumPalette.accent)
                         } else {
-                            holder.cover.setCoverBitmap(null, currentPalette.accent)
+                            holder.cover.setCoverBitmap(null, albumPalette.accent)
                             val targetPx = dp(48)
                             queueCoverExecutor.execute {
                                 if (holder.boundGuid != thumbKey) return@execute
@@ -4825,7 +4904,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                                 if (bmp != null) {
                                     handler.post {
                                         if (holder.boundGuid == thumbKey) {
-                                            holder.cover.setCoverBitmap(bmp, currentPalette.accent)
+                                            holder.cover.setCoverBitmap(bmp, albumPalette.accent)
                                         }
                                     }
                                 }
@@ -4876,9 +4955,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
                     val cached = LyricResolver.getCachedCoverThumbnail(item.guid)
                     if (cached != null) {
-                        holder.cover.setCoverBitmap(cached, currentPalette.accent)
+                        holder.cover.setCoverBitmap(cached, albumPalette.accent)
                     } else {
-                        holder.cover.setCoverBitmap(null, currentPalette.accent)
+                        holder.cover.setCoverBitmap(null, albumPalette.accent)
                         if (!item.coverPath.isNullOrBlank() || !item.filePath.isNullOrBlank()) {
                             val targetGuid = item.guid
                             val targetPx = dp(48)
@@ -4888,7 +4967,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                                 if (bmp != null) {
                                     handler.post {
                                         if (holder.boundGuid == targetGuid) {
-                                            holder.cover.setCoverBitmap(bmp, currentPalette.accent)
+                                            holder.cover.setCoverBitmap(bmp, albumPalette.accent)
                                         }
                                     }
                                 }

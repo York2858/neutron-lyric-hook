@@ -17,6 +17,7 @@ data class LyricDisplaySettings(
     val fullscreen: Boolean = false,
     val rainbow: Boolean = false,
     val hdr: Boolean = false,
+    val videoCover: Boolean = true,
     val sustainMotion: Boolean = true,
     val perspective: Boolean = false,
     val sustainThresholdMs: Int = 1200,
@@ -76,6 +77,7 @@ class LyricSettingsStore(context: Context) {
         fullscreen = prefs.getBoolean("fullscreen", false),
         rainbow = prefs.getBoolean("rainbow", false),
         hdr = prefs.getBoolean("hdr", false),
+        videoCover = prefs.getBoolean("video_cover", true),
         sustainMotion = prefs.getBoolean("sustain_motion", true),
         perspective = prefs.getBoolean("perspective", false),
         sustainThresholdMs = prefs.getInt("sustain_threshold", 1200).coerceIn(300, 3000),
@@ -118,6 +120,7 @@ class LyricSettingsStore(context: Context) {
             .putBoolean("fullscreen", s.fullscreen)
             .putBoolean("rainbow", s.rainbow)
             .putBoolean("hdr", s.hdr)
+            .putBoolean("video_cover", s.videoCover)
             .putBoolean("sustain_motion", s.sustainMotion)
             .putBoolean("perspective", s.perspective)
             .putInt("sustain_threshold", s.sustainThresholdMs.coerceIn(300, 3000))

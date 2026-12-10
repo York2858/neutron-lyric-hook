@@ -235,6 +235,9 @@ class LyricSettingsSheet(
         addToggle(card1, "HDR 歌词高亮", settings.hdr) { checked ->
             updateSettings { it.copy(hdr = checked) }
         }
+        addToggle(card1, "动态视频封面", settings.videoCover) { checked ->
+            updateSettings { it.copy(videoCover = checked) }
+        }
         addToggle(card1, "延音动效", settings.sustainMotion) { checked ->
             updateSettings { it.copy(sustainMotion = checked) }
         }

@@ -31,7 +31,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.util.SparseArray
+import android.view.Gravity
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
@@ -124,15 +126,31 @@ data class HalcyonPalette(
 
         fun fromCoverBackground(bitmap: Bitmap?): HalcyonPalette {
             val rep = representativeAccent(bitmap) ?: return Default
-            val accent = toPlayerAccent(rep)
-            return HalcyonPalette(
-                top = darkenColor(accent, 0.40f),
-                middle = darkenColor(accent, 0.66f),
-                bottom = darkenColor(accent, 0.86f),
-                accent = accent,
-                onBackground = Color.WHITE
-            )
+            return fromAccent(toPlayerAccent(rep), Color.WHITE)
         }
+
+        fun fromVideoFrame(bitmap: Bitmap): HalcyonPalette {
+            val rep = representativeAccent(bitmap) ?: return Default
+            val accent = toPlayerAccent(rep, preserveNeutral = true)
+            return fromAccent(accent, lightenColor(accent, 0.88f))
+        }
+
+        fun extractEdgeSeamColor(
+            bitmap: Bitmap,
+            fallbackMiddle: Int,
+            cropScaleY: Float,
+            cropScaleX: Float = 1f
+        ): Int? = VideoSeamColor.extract(bitmap.width, bitmap.height, fallbackMiddle, cropScaleY, cropScaleX) { x, y ->
+            bitmap.getPixel(x, y)
+        }
+
+        private fun fromAccent(accent: Int, onBackground: Int) = HalcyonPalette(
+            top = darkenColor(accent, 0.40f),
+            middle = darkenColor(accent, 0.66f),
+            bottom = darkenColor(accent, 0.86f),
+            accent = accent,
+            onBackground = onBackground
+        )
 
         private fun representativeAccent(source: Bitmap?): Int? {
             if (source == null || source.isRecycled || source.width <= 0 || source.height <= 0) return null
@@ -214,11 +232,15 @@ data class HalcyonPalette(
             )
         }
 
-        private fun toPlayerAccent(color: Int): Int {
+        private fun toPlayerAccent(color: Int, preserveNeutral: Boolean = false): Int {
             val hsv = FloatArray(3)
             Color.colorToHSV(color, hsv)
-            if (hsv[1] < 0.12f) return 0xFF4D72B8.toInt()
-            hsv[1] = hsv[1].coerceAtLeast(0.34f)
+            if (hsv[1] < 0.12f) {
+                if (!preserveNeutral) return 0xFF4D72B8.toInt()
+                hsv[1] = 0f
+            } else {
+                hsv[1] = hsv[1].coerceAtLeast(0.34f)
+            }
             hsv[2] = hsv[2].coerceIn(0.46f, 0.88f)
             return Color.HSVToColor(hsv)
         }
@@ -276,10 +298,15 @@ data class HalcyonPalette(
  * on a worker thread, producing Halcyon's signature multi-hue aurora canvas.
  */
 class HalcyonFlowBackdropView(context: Context) : View(context) {
+    private companion object {
+        const val FLOW_CROSSFADE_MS = 220L
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val densityDpi = resources.displayMetrics.densityDpi
 
+    private var contentBitmap: Bitmap? = null
     private var sourceCover: Bitmap? = null
     private var palette: HalcyonPalette = HalcyonPalette.Default
     private var frameBitmap: Bitmap? = null
@@ -290,6 +317,9 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
     private var pausedPhaseMs = 0L
     private var renderInFlight = false
     private var pendingRender = false
+    private var contentGeneration = 0L
+    private var frameGeneration = 0L
+    private var crossfadingContent = false
     private var crossfadeStartMs = 0L
 
     private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -407,9 +437,13 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         }
     }
 
-    fun setContent(bitmap: Bitmap?, newPalette: HalcyonPalette) {
+    fun setContent(bitmap: Bitmap?, newPalette: HalcyonPalette, resetFlowFrames: Boolean = false) {
+        val validBitmap = bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+        if (!resetFlowFrames && contentBitmap === validBitmap && palette == newPalette) return
+        contentBitmap = validBitmap
+        contentGeneration++
         palette = newPalette
-        sourceCover = bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }?.let { src ->
+        sourceCover = validBitmap?.let { src ->
             val software = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && src.config == Bitmap.Config.HARDWARE) {
                 src.copy(Bitmap.Config.ARGB_8888, false) ?: src
             } else {
@@ -432,6 +466,11 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         staticBlurSourceRef = null
         staticBlurCover = null
         gradCacheH = -1
+        if (resetFlowFrames || sourceCover == null) {
+            // 恢复静态封面时，旧的视频背景不得继续参与渐变。
+            frameBitmap = null
+            prevFrameBitmap = null
+        }
         if (backgroundMode == 0) {
             requestFrameRender()
         }
@@ -486,6 +525,7 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         val vw = width
         val vh = height
         val bg = palette.middle
+        val generation = contentGeneration
         val elapsedMs = if (isActive && isPlaying && flowEnabled) {
             pausedPhaseMs + (SystemClock.uptimeMillis() - phaseStartMs)
         } else {
@@ -502,11 +542,19 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
             }.getOrNull()
             mainHandler.post {
                 renderInFlight = false
-                if (bmp != null) {
-                    prevFrameBitmap = frameBitmap
+                if (bmp != null && generation == contentGeneration) {
+                    val now = SystemClock.uptimeMillis()
+                    val sourceChanged = frameGeneration != generation
+                    if (sourceChanged || !crossfadingContent || now - crossfadeStartMs >= FLOW_CROSSFADE_MS) {
+                        prevFrameBitmap = frameBitmap
+                        crossfadeStartMs = now
+                        crossfadingContent = sourceChanged && prevFrameBitmap != null
+                    }
                     frameBitmap = bmp
-                    crossfadeStartMs = SystemClock.uptimeMillis()
+                    frameGeneration = generation
                     invalidate()
+                } else {
+                    bmp?.recycle()
                 }
                 if (pendingRender) {
                     pendingRender = false
@@ -694,7 +742,8 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         val ready = frameBitmap
         val prev = prevFrameBitmap
         if (ready != null && !ready.isRecycled) {
-            val swapProgress = ((SystemClock.uptimeMillis() - crossfadeStartMs) / 220f).coerceIn(0f, 1f)
+            val swapProgress =
+                ((SystemClock.uptimeMillis() - crossfadeStartMs).toFloat() / FLOW_CROSSFADE_MS).coerceIn(0f, 1f)
             if (prev != null && !prev.isRecycled && swapProgress < 1f) {
                 framePaint.alpha = 255
                 canvas.drawBitmap(prev, null, dstRect, framePaint)
@@ -975,6 +1024,232 @@ class RoundedCoverView(
             strokePaint.strokeWidth = sw
             rect.set(half, half, w - half, h - half)
             canvas.drawRoundRect(rect, r, r, strokePaint)
+        }
+    }
+}
+
+internal class VideoBackdropView(
+    context: Context,
+    private val onVideoVisibilityChanged: () -> Unit
+) : FrameLayout(context) {
+    private companion object {
+        const val FADE_IN_MS = 180L
+        const val SEAM_TRANSITION_MS = 1_000L
+        const val SEAM_FADE_START = 0.62f
+    }
+
+    private val seamPaint = Paint()
+    private var seamFadeTop = 0f
+    private var bottomColor = Color.TRANSPARENT
+    private var lowerBackdropAlpha = 1f
+    private var seamAnimator: ValueAnimator? = null
+    var seamColor: Int? = null
+        private set
+    private val cropMatrix = Matrix()
+    private var requestedRegionHeight = 0
+    private var textureView: TextureView? = null
+    private var videoWidth = 0
+    private var videoHeight = 0
+    var cropScaleY = 1f
+        private set
+    var cropScaleX = 1f
+        private set
+    val isVideoVisible: Boolean get() = alpha > 0f
+
+    private val fadeIn = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = FADE_IN_MS
+        addUpdateListener { animator ->
+            val wasVisible = isVideoVisible
+            alpha = animator.animatedValue as Float
+            if (!wasVisible && isVideoVisible) onVideoVisibilityChanged()
+        }
+    }
+
+    init {
+        // 保持 VISIBLE，让 TextureView 在淡入前也能创建 Surface 和接收首帧。
+        alpha = 0f
+        clipChildren = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
+
+    fun setRegionHeight(height: Int) {
+        requestedRegionHeight = height
+        val texture = textureView ?: return
+        val params = texture.layoutParams
+        if (params.height == height) return
+        if (isInLayout) {
+            post {
+                if (requestedRegionHeight == height) setRegionHeight(height)
+            }
+            return
+        }
+        params.height = height
+        texture.layoutParams = params
+    }
+
+    fun attachVideoSurface(listener: TextureView.SurfaceTextureListener) {
+        if (textureView != null) return
+        val view = TextureView(context).apply {
+            surfaceTextureListener = listener
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                updateVideoCrop()
+                updateSeamGradient()
+            }
+        }
+        textureView = view
+        addView(view, LayoutParams(LayoutParams.MATCH_PARENT, requestedRegionHeight, Gravity.TOP))
+    }
+
+    fun detachVideo() {
+        val view = textureView ?: return
+        textureView = null
+        videoWidth = 0
+        videoHeight = 0
+        cropScaleX = 1f
+        cropScaleY = 1f
+        removeView(view)
+        view.surfaceTextureListener = null
+    }
+
+    fun showVideo() {
+        if (textureView != null && !isVideoVisible && !fadeIn.isStarted) {
+            fadeIn.start()
+        }
+    }
+
+    fun hideVideo() {
+        fadeIn.cancel()
+        stopSeamAnimation()
+        seamColor = null
+        bottomColor = Color.TRANSPARENT
+        seamPaint.shader = null
+        if (isVideoVisible) {
+            alpha = 0f
+            onVideoVisibilityChanged()
+        }
+    }
+
+    fun setSeamColors(seam: Int, bottom: Int, animate: Boolean) {
+        stopSeamAnimation()
+        val currentSeam = seamColor
+        if (!animate || currentSeam == null) {
+            applySeamColors(seam, bottom)
+            return
+        }
+        val currentBottom = bottomColor
+        seamAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = SEAM_TRANSITION_MS
+            addUpdateListener { animator ->
+                val fraction = animator.animatedFraction
+                applySeamColors(
+                    HalcyonPalette.blendColors(currentSeam, seam, fraction),
+                    HalcyonPalette.blendColors(currentBottom, bottom, fraction)
+                )
+            }
+            start()
+        }
+    }
+
+    fun stopSeamAnimation() {
+        seamAnimator?.cancel()
+        seamAnimator = null
+    }
+
+    fun setLowerBackdropAlpha(alpha: Float) {
+        val clamped = alpha.coerceIn(0f, 1f)
+        if (lowerBackdropAlpha == clamped) return
+        lowerBackdropAlpha = clamped
+        updateSeamGradient()
+    }
+
+    private fun applySeamColors(seam: Int, bottom: Int) {
+        if (seamColor == seam && bottomColor == bottom) return
+        seamColor = seam
+        bottomColor = bottom
+        updateSeamGradient()
+    }
+
+    /**
+     * 取当前已渲染画面的缩略图，用于从视频首帧生成调色板和歌词区背景。
+     * 保持画面宽高比，长边最多 [maxSize] 像素；必须在主线程调用。
+     */
+    fun captureFrameSample(maxSize: Int = 256): Bitmap? {
+        val view = textureView ?: return null
+        if (!view.isAvailable || view.width <= 0 || view.height <= 0) return null
+        val scale = min(1f, maxSize.toFloat() / max(view.width, view.height))
+        val width = (view.width * scale).roundToInt().coerceAtLeast(1)
+        val height = (view.height * scale).roundToInt().coerceAtLeast(1)
+        return runCatching { view.getBitmap(width, height) }.getOrNull()
+    }
+
+    fun readSeamSample(bitmap: Bitmap): Long? {
+        val view = textureView ?: return null
+        if (!view.isAvailable || view.width <= 0 || view.height <= 0) return null
+        // A failed copy can leave the destination unchanged.
+        bitmap.eraseColor(Color.TRANSPARENT)
+        val startNs = System.nanoTime()
+        runCatching { view.getBitmap(bitmap) }
+        return System.nanoTime() - startNs
+    }
+
+    fun setVideoContentSize(width: Int, height: Int, rotation: Int) {
+        // MediaCodec 已经旋转 Surface 输出，这里只交换宽高用于居中裁剪。
+        val swap = rotation % 180 != 0
+        videoWidth = if (swap) height else width
+        videoHeight = if (swap) width else height
+        updateVideoCrop()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        updateSeamGradient()
+    }
+
+    private fun updateSeamGradient() {
+        val seam = seamColor
+        val videoH = (textureView?.height ?: 0).coerceAtMost(height).toFloat()
+        if (seam == null || videoH <= 0f) {
+            seamPaint.shader = null
+            invalidate()
+            return
+        }
+
+        seamFadeTop = videoH * SEAM_FADE_START
+        val seamStop = (videoH - seamFadeTop) / (height - seamFadeTop)
+        val colors = intArrayOf(
+            HalcyonPalette.withAlpha(seam, 0f),
+            HalcyonPalette.withAlpha(seam, 0.18f),
+            HalcyonPalette.withAlpha(seam, 0.58f),
+            HalcyonPalette.withAlpha(seam, 0.90f),
+            seam,
+            HalcyonPalette.withAlpha(bottomColor, lowerBackdropAlpha)
+        )
+        val stops = floatArrayOf(0f, 0.35f * seamStop, 0.68f * seamStop, 0.88f * seamStop, seamStop, 1f)
+        // When the video fills the view, keep the last stop fully opaque at its bottom edge.
+        if (videoH == height.toFloat()) colors[colors.lastIndex] = seam
+        seamPaint.shader = LinearGradient(0f, seamFadeTop, 0f, height.toFloat(), colors, stops, Shader.TileMode.CLAMP)
+        invalidate()
+    }
+
+    private fun updateVideoCrop() {
+        val texture = textureView ?: return
+        val width = texture.width
+        val height = texture.height
+        if (width <= 0 || height <= 0 || videoWidth <= 0 || videoHeight <= 0) return
+        val viewAspect = width.toFloat() / height
+        val videoAspect = videoWidth.toFloat() / videoHeight
+        cropScaleX = max(1f, videoAspect / viewAspect)
+        cropScaleY = max(1f, viewAspect / videoAspect)
+        cropMatrix.setScale(cropScaleX, cropScaleY, width * 0.5f, height * 0.5f)
+        texture.setTransform(cropMatrix)
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        if (seamPaint.shader != null) {
+            canvas.drawRect(0f, seamFadeTop, width.toFloat(), height.toFloat(), seamPaint)
         }
     }
 }
