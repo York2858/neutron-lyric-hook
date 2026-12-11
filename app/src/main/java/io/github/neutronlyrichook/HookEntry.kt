@@ -63,7 +63,7 @@ class HookEntry : IXposedHookLoadPackage {
             isInternalMediaSessionUpdate.set(true)
             return try {
                 session.setMetadata(metadata)
-                val applied = session.controller.metadata?.getString(PlaybackStateStore.LYRIC_INFO_KEY) == json
+                val applied = session.controller.metadata?.getString(PlaybackMediaSession.LYRIC_INFO_KEY) == json
                 if (!applied) XposedBridge.log("$TAG: lyricInfo missing from the player session after publication")
                 applied
             } catch (error: Exception) {
@@ -87,6 +87,12 @@ class HookEntry : IXposedHookLoadPackage {
         external fun nativeInstall(): Boolean
 
         @JvmStatic
+        private external fun nativeRequestLibraryRescan(sourceIds: IntArray): Boolean
+
+        fun requestLibraryRescan(sourceIds: IntArray): Boolean =
+            nativeHooked && runCatching { nativeRequestLibraryRescan(sourceIds) }.getOrDefault(false)
+
+        @JvmStatic
         external fun nativeGetActiveContainer(outGuidTypeShuffle: LongArray): Boolean
 
         @JvmStatic
@@ -108,6 +114,32 @@ class HookEntry : IXposedHookLoadPackage {
             toGuid: Long,
             placeAfter: Boolean
         ): Boolean
+
+        @JvmStatic
+        private external fun nativeApplyLinearQueueMoves(
+            expectedType: Int,
+            expectedGuid: Long,
+            expectedCurrentGuid: Long,
+            expectedOrder: LongArray,
+            packedMoves: LongArray
+        ): Boolean
+
+        fun applyLinearQueueMoves(queue: LiveActiveQueue, moves: List<QueueMoveOp>): Boolean {
+            if (!nativeHooked) return false
+            if (moves.isEmpty()) return true
+            val packed = LongArray(moves.size * 3)
+            moves.forEachIndexed { index, move ->
+                val offset = index * 3
+                packed[offset] = move.fromGuid
+                packed[offset + 1] = move.toGuid
+                packed[offset + 2] = if (move.placeAfter) 1L else 0L
+            }
+            return runCatching {
+                nativeApplyLinearQueueMoves(
+                    queue.pType, queue.pGuid, queue.currentGuid, queue.guids.toLongArray(), packed
+                )
+            }.getOrDefault(false)
+        }
 
         fun isNativeHookReady(): Boolean = nativeHooked
 
@@ -164,6 +196,11 @@ class HookEntry : IXposedHookLoadPackage {
         @JvmStatic
         fun onNativeLyricsOpenChanged(open: Boolean) {
             PlaybackStateStore.setNativeLyricsOpen(open)
+        }
+
+        @JvmStatic
+        fun onNativeLibraryScanProgress(completedSources: Int, totalSources: Int) {
+            PlaybackStateStore.onLibraryScanProgress(completedSources, totalSources)
         }
 
         @SuppressLint("UnsafeDynamicallyLoadedCode")
@@ -247,7 +284,7 @@ class HookEntry : IXposedHookLoadPackage {
                         if (param.args[0] != TARGET_PKG || param.result != false) return
                         val metadata = param.args[1] as? MediaMetadata ?: return
                         val hasLyrics = runCatching {
-                            val json = JSONObject(metadata.getString(PlaybackStateStore.LYRIC_INFO_KEY).orEmpty())
+                            val json = JSONObject(metadata.getString(PlaybackMediaSession.LYRIC_INFO_KEY).orEmpty())
                             !json.optBoolean("noLyric") &&
                                 (json.optString("lyric").isNotBlank() || json.optString("rawLyric").isNotBlank())
                         }.getOrDefault(false)
@@ -361,7 +398,7 @@ class HookEntry : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (isInternalMediaSessionUpdate.get() == true) return
                         val session = param.thisObject as? MediaSession ?: return
-                        PlaybackStateStore.onMediaSessionObserved(session)
+                        PlaybackStateStore.mediaSession.onMediaSessionObserved(session)
                         param.args[0] = Rating.RATING_HEART
                     }
                 }
@@ -380,18 +417,18 @@ class HookEntry : IXposedHookLoadPackage {
                         if (isInternalMediaSessionUpdate.get() == true) return
                         val session = param.thisObject as? MediaSession ?: return
                         val meta = param.args[0] as? MediaMetadata ?: return
-                        PlaybackStateStore.onMediaSessionObserved(session)
-                        val rated = PlaybackStateStore.decorateMediaMetadataWithHeart(meta)
-                        param.args[0] = PlaybackStateStore.retainPublishedLyrics(session, rated)
+                        PlaybackStateStore.mediaSession.onMediaSessionObserved(session)
+                        val rated = PlaybackStateStore.mediaSession.decorateMediaMetadataWithHeart(meta)
+                        param.args[0] = PlaybackStateStore.mediaSession.retainPublishedLyrics(session, rated)
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (isInternalMediaSessionUpdate.get() == true || param.hasThrowable()) return
                         val session = param.thisObject as? MediaSession ?: return
-                        PlaybackStateStore.onHostMetadataPublished(session)
+                        PlaybackStateStore.mediaSession.onHostMetadataPublished(session)
                         val meta = param.args[0] as? MediaMetadata ?: return
-                        val lyricInfo = meta.getString(PlaybackStateStore.LYRIC_INFO_KEY)
-                        if (!lyricInfo.isNullOrBlank() && !PlaybackStateStore.ownsLyricInfo(lyricInfo)) {
+                        val lyricInfo = meta.getString(PlaybackMediaSession.LYRIC_INFO_KEY)
+                        if (!lyricInfo.isNullOrBlank() && !PlaybackStateStore.mediaSession.ownsLyricInfo(lyricInfo)) {
                             val titleHint = runCatching {
                                 meta.getString(MediaMetadata.METADATA_KEY_TITLE)
                             }.getOrNull().orEmpty()
@@ -413,15 +450,15 @@ class HookEntry : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (isInternalMediaSessionUpdate.get() == true) return
                         val session = param.thisObject as? MediaSession ?: return
-                        PlaybackStateStore.onMediaSessionObserved(session)
+                        PlaybackStateStore.mediaSession.onMediaSessionObserved(session)
                         val state = param.args[0] as? PlaybackState ?: return
-                        param.args[0] = PlaybackStateStore.decorateLockscreenActions(session, state)
+                        param.args[0] = PlaybackStateStore.mediaSession.decorateLockscreenActions(session, state)
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (param.hasThrowable() || isInternalMediaSessionUpdate.get() == true) return
                         val session = param.thisObject as? MediaSession ?: return
-                        PlaybackStateStore.onHostPlaybackStatePublished(session)
+                        PlaybackStateStore.mediaSession.onHostPlaybackStatePublished(session)
                     }
                 }
             )
@@ -439,7 +476,7 @@ class HookEntry : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val session = param.thisObject as? MediaSession
                         if (session != null) {
-                            PlaybackStateStore.onMediaSessionObserved(session)
+                            PlaybackStateStore.mediaSession.onMediaSessionObserved(session)
                         }
                         val cb = param.args[0] as? MediaSession.Callback ?: return
                         if (session != null) hookLockscreenCommands(cb, session)
@@ -492,7 +529,7 @@ class HookEntry : IXposedHookLoadPackage {
                         val callback = param.thisObject as? MediaSession.Callback ?: return
                         val owner = callbackSessions[callback]?.get() ?: return
                         val track = (param.args[1] as? Bundle)?.let(LockscreenMediaCommand::track) ?: return
-                        PlaybackStateStore.handleLockscreenCommand(owner, action, track)
+                        PlaybackStateStore.mediaSession.handleLockscreenCommand(owner, action, track)
                         param.result = null
                     }
                 })
@@ -595,7 +632,7 @@ class HookEntry : IXposedHookLoadPackage {
                             val rating = param.args[1] as Int
                             PlaybackStateStore.onRatingUpdated(param.thisObject, guid, rating)
                             if (methodName == "z3") {
-                                PlaybackStateStore.onFavoriteRatingConfirmed(guid, rating)
+                                PlaybackStateStore.mediaSession.onFavoriteRatingConfirmed(guid, rating)
                             }
                         }
                     }
@@ -628,6 +665,20 @@ class HookEntry : IXposedHookLoadPackage {
                         val key = param.args[0] as? String
                         if (key == "Shuffle" || key == "Loop" || key == "LoopMode") {
                             PlaybackStateStore.refreshModes(param.thisObject)
+                        }
+                    }
+                }
+            )
+        }
+
+        runCatching {
+            // NeutronMPService forwards native music database notifications here in 2.30.1.
+            XposedHelpers.findAndHookMethod(
+                serviceCls, "j3", String::class.java, String::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!param.hasThrowable() && param.args[0] == "DB_UPDATED") {
+                            PlaybackStateStore.onLibraryDatabaseUpdated()
                         }
                     }
                 }

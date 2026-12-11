@@ -24,7 +24,7 @@ object AudioTagWriter {
         val appCtx = context?.applicationContext
         writerExecutor.execute {
             try {
-                val path = LyricResolver.findAudioFilePathByGuid(guid)
+                val path = QueueRepository.findAudioFilePathByGuid(guid)
                 if (path.isNullOrBlank()) {
                     XposedBridge.log("$TAG: tag write skipped, no path for guid=$guid ($trackTitle)")
                     return@execute

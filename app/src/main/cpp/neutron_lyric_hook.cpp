@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <link.h>
+#include <mutex>
 #include <pthread.h>
 #include <random>
 #include <sys/mman.h>
@@ -24,6 +25,7 @@ namespace {
 JavaVM* g_jvm = nullptr;
 jclass g_hook_entry_cls = nullptr;
 jmethodID g_on_lyrics_state_mid = nullptr;
+jmethodID g_on_scan_progress_mid = nullptr;
 std::atomic<bool> g_installed{false};
 std::atomic<void*> g_active_widget{nullptr};
 
@@ -52,8 +54,9 @@ int phdrCb(struct dl_phdr_info* info, size_t, void* data) {
     return 0;
 }
 
-void notifyJavaLyricsState(bool open) {
-    if (!g_jvm || !g_hook_entry_cls || !g_on_lyrics_state_mid) return;
+template <typename... Args>
+void notifyJava(jmethodID method, Args... args) {
+    if (!g_jvm || !g_hook_entry_cls || !method) return;
     JNIEnv* env = nullptr;
     bool attached = false;
     jint res = g_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
@@ -63,13 +66,17 @@ void notifyJavaLyricsState(bool open) {
     } else if (res != JNI_OK || !env) {
         return;
     }
-    env->CallStaticVoidMethod(g_hook_entry_cls, g_on_lyrics_state_mid, open ? JNI_TRUE : JNI_FALSE);
+    env->CallStaticVoidMethod(g_hook_entry_cls, method, args...);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
     }
     if (attached) {
         g_jvm->DetachCurrentThread();
     }
+}
+
+void notifyJavaLyricsState(bool open) {
+    notifyJava(g_on_lyrics_state_mid, open ? JNI_TRUE : JNI_FALSE);
 }
 
 void hook_ctor(void* thiz, void* arg1, void* arg2) {
@@ -189,15 +196,40 @@ struct OffsetSet {
     uintptr_t engine_ptr_off;
     uintptr_t active_plist_off;
     uintptr_t global_mutex_off;
+    uintptr_t scan_source;
+    uintptr_t run_source_scan;
+    uintptr_t scan_worker_ptr_off;
 };
 
 static constexpr OffsetSet kKnownVersions[] = {
-    {"2.30.1", 0x4bb508, 0x4c91f0, 0x4c9268, 0x4d38a0, 0x194bde0, 0x25c0, 0x194b700},
-    {"2.28.2", 0x4a4700, 0x4b13e8, 0x4b1460, 0x4bba98, 0x22a38f8, 0x25b0, 0x22a3210},
+    {"2.30.1", 0x4bb508, 0x4c91f0, 0x4c9268, 0x4d38a0, 0x194bde0, 0x25c0, 0x194b700, 0x3b5170, 0x3b5420, 0x194c408},
+    {"2.28.2", 0x4a4700, 0x4b13e8, 0x4b1460, 0x4bba98, 0x22a38f8, 0x25b0, 0x22a3210, 0, 0, 0},
 };
 
 std::atomic<uintptr_t> g_lib_base{0};
 const OffsetSet* g_matched_offsets = nullptr;
+
+using RunSourceScanFn = void (*)(uint32_t, const void*, bool);
+RunSourceScanFn g_orig_run_source_scan = nullptr;
+std::mutex g_scan_mutex;
+std::unordered_set<uint32_t> g_pending_scan_sources;
+jint g_scan_total = 0;
+jint g_scan_completed = 0;
+
+void hook_run_source_scan(uint32_t source, const void* paths, bool show_progress) {
+    bool tracked = false;
+    if (show_progress && !paths) {
+        std::lock_guard<std::mutex> lock(g_scan_mutex);
+        tracked = g_pending_scan_sources.erase(source) != 0;
+    }
+    g_orig_run_source_scan(source, paths, show_progress);
+    if (tracked) {
+        std::lock_guard<std::mutex> lock(g_scan_mutex);
+        ++g_scan_completed;
+        LOGI("Music source rescan progress: %d/%d", g_scan_completed, g_scan_total);
+        notifyJava(g_on_scan_progress_mid, g_scan_completed, g_scan_total);
+    }
+}
 
 struct ListNode {
     ListNode* next;
@@ -425,12 +457,65 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInstall(JNIEnv* env, jclass claz
          ok_ctor ? 1 : 0, ok_base ? 1 : 0, ok_del ? 1 : 0, ok_btn ? 1 : 0);
 
     if (ok_ctor && ok_base && ok_del) {
-        g_lib_base.store(phdr.base, std::memory_order_release);
+        if (matched->run_source_scan) {
+            g_on_scan_progress_mid = env->GetStaticMethodID(g_hook_entry_cls, "onNativeLibraryScanProgress", "(II)V");
+            if (!g_on_scan_progress_mid && env->ExceptionCheck()) env->ExceptionClear();
+            static constexpr uint32_t expected[] = {0xd10683ffu, 0xfd009be8u, 0xa9146ffcu, 0xa91567fau};
+            const uintptr_t target = phdr.base + matched->run_source_scan;
+            if (g_on_scan_progress_mid &&
+                std::memcmp(reinterpret_cast<const void*>(target), expected, sizeof(expected)) == 0) {
+                installHook16(target, reinterpret_cast<void*>(hook_run_source_scan),
+                              reinterpret_cast<void**>(&g_orig_run_source_scan), expected[0]);
+            }
+        }
         g_matched_offsets = matched;
+        g_lib_base.store(phdr.base, std::memory_order_release);
         g_installed.store(true, std::memory_order_release);
         return JNI_TRUE;
     }
     return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeRequestLibraryRescan(JNIEnv* env, jclass, jintArray source_ids) {
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    const OffsetSet* offsets = g_matched_offsets;
+    if (!base || !offsets || !offsets->scan_source || !g_orig_run_source_scan || !source_ids) return JNI_FALSE;
+    const uintptr_t target = base + offsets->scan_source;
+    static constexpr uint32_t expected[] = {0xd10143ffu, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u};
+    if (std::memcmp(reinterpret_cast<const void*>(target), expected, sizeof(expected)) != 0) {
+        return JNI_FALSE;
+    }
+
+    const jsize count = env->GetArrayLength(source_ids);
+    if (count <= 0) return JNI_FALSE;
+    std::vector<jint> sources(count);
+    env->GetIntArrayRegion(source_ids, 0, count, sources.data());
+    if (env->ExceptionCheck()) return JNI_FALSE;
+
+    NeutronMutexGuard lock(base, offsets);
+    if (!lock.locked()) return JNI_FALSE;
+    if (!*reinterpret_cast<void* const*>(base + offsets->engine_ptr_off) ||
+        !*reinterpret_cast<void* const*>(base + offsets->scan_worker_ptr_off)) return JNI_FALSE;
+
+    {
+        std::lock_guard<std::mutex> progress_lock(g_scan_mutex);
+        if (g_scan_completed < g_scan_total) return JNI_FALSE;
+        g_pending_scan_sources.insert(sources.begin(), sources.end());
+        g_scan_total = static_cast<jint>(g_pending_scan_sources.size());
+        g_scan_completed = 0;
+        notifyJava(g_on_scan_progress_mid, g_scan_completed, g_scan_total);
+    }
+
+    // The native "Scan" menu calls this scheduler after updating its own dialog.
+    // Reuse the whole-source scan request and leave the host UI untouched.
+    using ScanSourceFn = void (*)(uint32_t, bool, const void*, bool, int32_t);
+    auto scan = reinterpret_cast<ScanSourceFn>(target);
+    for (jint source : sources) {
+        scan(static_cast<uint32_t>(source), false, nullptr, true, 0);
+    }
+    LOGI("Music source rescan requested (%d sources)", count);
+    return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -661,6 +746,142 @@ Java_io_github_neutronlyrichook_HookEntry_nativeApplyShuffleOrder(
     return JNI_TRUE;
 }
 
+namespace {
+
+struct LinearTrackNodes {
+    ListNode* subgroup;
+    ListNode* track;
+};
+
+template <typename Fn>
+void walkLinearTracks(uintptr_t plist, Fn&& visit) {
+    auto* sentinel = reinterpret_cast<ListNode*>(plist + 0x70);
+    walkListNodes(sentinel, [&](ListNode* subgroup) {
+        uintptr_t value = reinterpret_cast<uintptr_t>(subgroup->value);
+        if (!value) return;
+        auto* tracks = reinterpret_cast<ListNode*>(value + 0x20);
+        walkListNodes(tracks, [&](ListNode* track) {
+            visit(trackGuid(track->value), LinearTrackNodes{subgroup, track});
+        });
+    });
+}
+
+void moveLinearTrack(
+    uintptr_t plist,
+    int64_t fGuid,
+    LinearTrackNodes& source,
+    const LinearTrackNodes& target,
+    bool place_after
+) {
+    ListNode* srcSgNode = source.subgroup;
+    ListNode* srcNode = source.track;
+    ListNode* dstSgNode = target.subgroup;
+    ListNode* dstNode = target.track;
+    if (srcSgNode == dstSgNode) {
+        unlinkNode(srcNode);
+        if (place_after) insertAfter(dstNode, srcNode); else insertBefore(dstNode, srcNode);
+        return;
+    }
+
+    uintptr_t srcSg = reinterpret_cast<uintptr_t>(srcSgNode->value);
+    ListNode* srcTrSent = reinterpret_cast<ListNode*>(srcSg + 0x20);
+    bool srcHasMultiple = srcTrSent->next != srcTrSent && srcTrSent->next->next != srcTrSent;
+    if (srcHasMultiple) {
+        unlinkNode(srcNode);
+        if (place_after) insertAfter(dstNode, srcNode); else insertBefore(dstNode, srcNode);
+
+        SubgroupHashEntry** buckets = *reinterpret_cast<SubgroupHashEntry** const*>(plist + 0xf0);
+        size_t bucketCount = *reinterpret_cast<const size_t*>(plist + 0xf8);
+        if (buckets && bucketCount > 0) {
+            size_t bIdx = static_cast<uint64_t>(fGuid) % bucketCount;
+            SubgroupHashEntry* e = buckets[bIdx];
+            size_t safety = 0;
+            while (e && safety++ < 256) {
+                if (e->guid == fGuid && e->track_node == srcNode) {
+                    e->subgroup_node = dstSgNode;
+                    break;
+                }
+                e = e->next;
+            }
+        }
+        source.subgroup = dstSgNode;
+        if (*reinterpret_cast<ListNode* const*>(plist + 0x88) == srcNode) {
+            *reinterpret_cast<ListNode**>(plist + 0x80) = dstSgNode;
+        }
+    } else {
+        // Keep subgroup non-empty by moving the single-track subgroup node alongside dstSgNode.
+        unlinkNode(srcSgNode);
+        if (place_after) insertAfter(dstSgNode, srcSgNode); else insertBefore(dstSgNode, srcSgNode);
+    }
+}
+
+bool applyLinearQueueMoves(
+    uintptr_t plist,
+    const std::vector<jlong>& expected,
+    const std::vector<jlong>& moves
+) {
+    std::unordered_map<int64_t, LinearTrackNodes> nodes;
+    nodes.reserve(expected.size());
+    size_t index = 0;
+    bool unchanged = true;
+    walkLinearTracks(plist, [&](int64_t guid, LinearTrackNodes track) {
+        if (!unchanged || !guid) return;
+        if (index == expected.size() || expected[index++] != guid || !nodes.emplace(guid, track).second) {
+            unchanged = false;
+        }
+    });
+    if (!unchanged || index != expected.size()) return false;
+
+    // Resolve and validate all moves before changing any host nodes.
+    for (size_t i = 0; i < moves.size(); i += 3) {
+        if (moves[i] == moves[i + 1] || nodes.find(moves[i]) == nodes.end() ||
+            nodes.find(moves[i + 1]) == nodes.end()) return false;
+    }
+    for (size_t i = 0; i < moves.size(); i += 3) {
+        int64_t from = moves[i];
+        moveLinearTrack(plist, from, nodes.at(from), nodes.at(moves[i + 1]), moves[i + 2] != 0);
+    }
+    return true;
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeApplyLinearQueueMoves(
+    JNIEnv* env,
+    jclass,
+    jint expected_type,
+    jlong expected_guid,
+    jlong expected_current_guid,
+    jlongArray expected_order,
+    jlongArray packed_moves
+) {
+    if (!expected_order || !packed_moves) return JNI_FALSE;
+    jsize count = env->GetArrayLength(expected_order);
+    jsize moveFields = env->GetArrayLength(packed_moves);
+    if (count < 2 || moveFields < 3 || moveFields % 3 != 0 || moveFields / 3 >= count) return JNI_FALSE;
+    std::vector<jlong> expected(count);
+    std::vector<jlong> moves(moveFields);
+    env->GetLongArrayRegion(expected_order, 0, count, expected.data());
+    env->GetLongArrayRegion(packed_moves, 0, moveFields, moves.data());
+    if (env->ExceptionCheck()) return JNI_FALSE;
+
+    uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    NeutronMutexGuard lock(base, g_matched_offsets);
+    if (!lock.locked()) return JNI_FALSE;
+    uintptr_t plist = getActivePlaylistPtr();
+    if (!plist ||
+        *reinterpret_cast<const int32_t*>(plist + 0x38) != expected_type ||
+        *reinterpret_cast<const int64_t*>(plist + 0x28) != expected_guid ||
+        *reinterpret_cast<const uint8_t*>(plist + 0x91) ||
+        trackGuid(*reinterpret_cast<void* const*>(plist + 0xa8)) != expected_current_guid) {
+        return JNI_FALSE;
+    }
+
+    // Hold the host lock across validation and the batch so another queue cannot receive these moves.
+    return applyLinearQueueMoves(plist, expected, moves) ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_neutronlyrichook_HookEntry_nativeMoveActiveQueueTrack(
     JNIEnv*,
@@ -696,63 +917,13 @@ Java_io_github_neutronlyrichook_HookEntry_nativeMoveActiveQueueTrack(
         return JNI_TRUE;
     }
 
-    ListNode* sgSent = reinterpret_cast<ListNode*>(plist + 0x70);
-    ListNode* srcSgNode = nullptr;
-    ListNode* srcNode = nullptr;
-    ListNode* dstSgNode = nullptr;
-    ListNode* dstNode = nullptr;
-    walkListNodes(sgSent, [&](ListNode* sgNode) {
-        uintptr_t sg = reinterpret_cast<uintptr_t>(sgNode->value);
-        if (!sg) return;
-        ListNode* trSent = reinterpret_cast<ListNode*>(sg + 0x20);
-        walkListNodes(trSent, [&](ListNode* trNode) {
-            int64_t g = trackGuid(trNode->value);
-            if (!srcNode && g == fGuid) {
-                srcSgNode = sgNode;
-                srcNode = trNode;
-            }
-            if (!dstNode && g == tGuid) {
-                dstSgNode = sgNode;
-                dstNode = trNode;
-            }
-        });
+    LinearTrackNodes source{};
+    LinearTrackNodes target{};
+    walkLinearTracks(plist, [&](int64_t guid, LinearTrackNodes track) {
+        if (!source.track && guid == fGuid) source = track;
+        if (!target.track && guid == tGuid) target = track;
     });
-
-    if (!srcNode || !dstNode || srcNode == dstNode) return JNI_FALSE;
-    if (srcSgNode == dstSgNode) {
-        unlinkNode(srcNode);
-        if (place_after) insertAfter(dstNode, srcNode); else insertBefore(dstNode, srcNode);
-        return JNI_TRUE;
-    }
-
-    uintptr_t srcSg = reinterpret_cast<uintptr_t>(srcSgNode->value);
-    ListNode* srcTrSent = reinterpret_cast<ListNode*>(srcSg + 0x20);
-    bool srcHasMultiple = srcTrSent->next != srcTrSent && srcTrSent->next->next != srcTrSent;
-    if (srcHasMultiple) {
-        unlinkNode(srcNode);
-        if (place_after) insertAfter(dstNode, srcNode); else insertBefore(dstNode, srcNode);
-
-        SubgroupHashEntry** buckets = *reinterpret_cast<SubgroupHashEntry** const*>(plist + 0xf0);
-        size_t bucketCount = *reinterpret_cast<const size_t*>(plist + 0xf8);
-        if (buckets && bucketCount > 0) {
-            size_t bIdx = static_cast<uint64_t>(fGuid) % bucketCount;
-            SubgroupHashEntry* e = buckets[bIdx];
-            size_t safety = 0;
-            while (e && safety++ < 256) {
-                if (e->guid == fGuid && e->track_node == srcNode) {
-                    e->subgroup_node = dstSgNode;
-                    break;
-                }
-                e = e->next;
-            }
-        }
-        if (*reinterpret_cast<ListNode* const*>(plist + 0x88) == srcNode) {
-            *reinterpret_cast<ListNode**>(plist + 0x80) = dstSgNode;
-        }
-    } else {
-        // Keep subgroup non-empty by moving the single-track subgroup node alongside dstSgNode.
-        unlinkNode(srcSgNode);
-        if (place_after) insertAfter(dstSgNode, srcSgNode); else insertBefore(dstSgNode, srcSgNode);
-    }
+    if (!source.track || !target.track) return JNI_FALSE;
+    moveLinearTrack(plist, fGuid, source, target, place_after);
     return JNI_TRUE;
 }

@@ -100,7 +100,7 @@ object LyricoLauncher {
 
         ioExecutor.execute {
             try {
-                val trackPath = LyricResolver.findAudioFilePathByGuid(appCtx, guid)
+                val trackPath = TrackCatalog.findAudioFilePathByGuid(appCtx, guid)
                 val resolved = resolveAudioUri(appCtx, trackPath, title, artist, album, durationMs)
                 if (resolved == null) {
                     XposedBridge.log("$TAG: openSongTags failed to resolve audio URI for guid=$guid path=$trackPath title=$title")

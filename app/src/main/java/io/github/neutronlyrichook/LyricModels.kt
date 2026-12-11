@@ -150,7 +150,11 @@ data class BrowseLevel(
     val path: String?,
     val items: List<LibraryBrowseItem> = emptyList(),
     val scrollIndex: Int = 0,
-    val scrollTop: Int = 0
+    val scrollTop: Int = 0,
+    val hasTracks: Boolean = false,
+    val allTracks: Boolean = false,
+    val isLoading: Boolean = false,
+    val libraryRevision: Long = 0L
 )
 
 data class PlaybackSnapshot(

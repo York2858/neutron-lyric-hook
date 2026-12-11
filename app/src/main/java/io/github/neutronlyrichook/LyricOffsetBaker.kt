@@ -61,7 +61,7 @@ object LyricOffsetBaker {
         if (lyrics.lines.isEmpty() && snapshot.title.isNotBlank()) {
             lyrics = LyricResolver.resolve(context, snapshot.guid, snapshot.title, snapshot.artist)
         }
-        val audioFile = (lyrics.audioPath ?: LyricResolver.findAudioFilePathByGuid(context, snapshot.guid))
+        val audioFile = (lyrics.audioPath ?: TrackCatalog.findAudioFilePathByGuid(context, snapshot.guid))
             ?.let { File(it) }
             ?.takeIf { it.isFile }
 
@@ -106,7 +106,7 @@ object LyricOffsetBaker {
         }
 
         if (lyrics.source.contains("内嵌", ignoreCase = true) && audioFile != null) {
-            val raw = LyricResolver.readEmbeddedLyrics(audioFile)
+            val raw = EmbeddedLyricsReader.readEmbeddedLyrics(audioFile)
             if (raw.isNullOrBlank()) {
                 XposedBridge.log("$TAG: offset bake skipped, embedded lyrics missing: ${audioFile.name}")
                 return

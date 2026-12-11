@@ -1,0 +1,114 @@
+#include "../../main/cpp/neutron_lyric_hook.cpp"
+
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <numeric>
+
+namespace {
+
+struct TestTrack {
+    std::array<uint8_t, 16> padding{};
+    int64_t guid = 0;
+};
+
+struct TestSubgroup {
+    std::array<uint8_t, 32> padding{};
+    ListNode sentinel{};
+};
+
+class TestQueue {
+public:
+    TestQueue(size_t count, size_t groupSize)
+        : tracks_(count), nodes_(count), groups_((count + groupSize - 1) / groupSize),
+          groupNodes_(groups_.size()), entries_(count), buckets_(count + 1) {
+        auto* sentinel = reinterpret_cast<ListNode*>(playlist() + 0x70);
+        sentinel->next = sentinel->prev = sentinel;
+        for (size_t group = 0; group < groups_.size(); ++group) {
+            auto* trackSentinel = &groups_[group].sentinel;
+            trackSentinel->next = trackSentinel->prev = trackSentinel;
+            groupNodes_[group].value = &groups_[group];
+            insertBefore(sentinel, &groupNodes_[group]);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto group = i / groupSize;
+            tracks_[i].guid = static_cast<int64_t>(i + 1);
+            nodes_[i].value = &tracks_[i];
+            insertBefore(&groups_[group].sentinel, &nodes_[i]);
+            entries_[i] = {tracks_[i].guid, &groupNodes_[group], &nodes_[i], nullptr};
+            buckets_[i + 1] = &entries_[i];
+        }
+        *reinterpret_cast<SubgroupHashEntry***>(playlist() + 0xf0) = buckets_.data();
+        *reinterpret_cast<size_t*>(playlist() + 0xf8) = buckets_.size();
+        *reinterpret_cast<ListNode**>(playlist() + 0x88) = &nodes_[count / 2];
+        *reinterpret_cast<ListNode**>(playlist() + 0x80) = &groupNodes_[(count / 2) / groupSize];
+    }
+
+    uintptr_t playlist() { return reinterpret_cast<uintptr_t>(playlist_.data()); }
+
+    std::vector<jlong> order() {
+        std::vector<jlong> result;
+        walkLinearTracks(playlist(), [&](int64_t guid, LinearTrackNodes node) {
+            assert(entries_.at(guid - 1).subgroup_node == node.subgroup);
+            assert(entries_.at(guid - 1).track_node == node.track);
+            if (*reinterpret_cast<ListNode* const*>(playlist() + 0x88) == node.track) {
+                assert(*reinterpret_cast<ListNode* const*>(playlist() + 0x80) == node.subgroup);
+            }
+            result.push_back(guid);
+        });
+        return result;
+    }
+
+private:
+    alignas(8) std::array<uint8_t, 0x160> playlist_{};
+    std::vector<TestTrack> tracks_;
+    std::vector<ListNode> nodes_;
+    std::vector<TestSubgroup> groups_;
+    std::vector<ListNode> groupNodes_;
+    std::vector<SubgroupHashEntry> entries_;
+    std::vector<SubgroupHashEntry*> buckets_;
+};
+
+std::vector<jlong> movesFor(const std::vector<jlong>& target) {
+    std::vector<jlong> moves;
+    for (size_t i = 1; i < target.size(); ++i) {
+        moves.push_back(target[i]);
+        moves.push_back(target[i - 1]);
+        moves.push_back(1);
+    }
+    return moves;
+}
+
+} // namespace
+
+int main() {
+    constexpr size_t count = 10000;
+    std::vector<jlong> initial(count);
+    std::iota(initial.begin(), initial.end(), 1);
+
+    for (size_t groupSize : {count, size_t{1}, size_t{13}}) {
+        TestQueue queue(count, groupSize);
+        auto desired = initial;
+        std::mt19937 rng(42);
+        std::shuffle(desired.begin(), desired.end(), rng);
+        auto moves = movesFor(desired);
+        auto stale = initial;
+        std::swap(stale[0], stale[1]);
+        assert(!applyLinearQueueMoves(queue.playlist(), stale, moves));
+        assert(queue.order() == initial);
+
+        auto invalidMoves = moves;
+        invalidMoves[invalidMoves.size() - 3] = count + 1;
+        assert(!applyLinearQueueMoves(queue.playlist(), initial, invalidMoves));
+        assert(queue.order() == initial);
+
+        const auto start = std::chrono::steady_clock::now();
+        assert(applyLinearQueueMoves(queue.playlist(), initial, moves));
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start
+        ).count();
+        assert(queue.order() == desired);
+        std::printf("%zu tracks, group size %zu, %zu moves: %.2f ms\n", count, groupSize, moves.size() / 3, elapsed);
+    }
+}

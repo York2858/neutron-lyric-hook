@@ -3,19 +3,12 @@ package io.github.neutronlyrichook
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
-import android.media.MediaMetadata
-import android.media.Rating
 import android.media.session.MediaSession
-import android.media.session.PlaybackState
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.Parcel
 import android.os.SystemClock
-import android.widget.Toast
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
-import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArraySet
@@ -25,20 +18,41 @@ import java.util.concurrent.atomic.AtomicLong
 
 object PlaybackStateStore {
     private const val TAG = "NeutronLyricHook"
-    private const val FAVORITE_CHANGED_EVENT = "io.github.neutronlyrichook.event.FAVORITE_CHANGED"
-    private const val FAVORITE_CONFIRMATION_TIMEOUT_MS = 3_000L
-
     interface Listener {
         fun onSnapshotChanged(snapshot: PlaybackSnapshot)
         fun onLyricsScreenStateChanged(open: Boolean)
         fun onQueueInvalidated() {}
+        fun onLibraryInvalidated() {}
+        fun onLibraryScanProgressChanged() {}
     }
 
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val lyricExecutor = Executors.newSingleThreadExecutor()
     private val queueExecutor = Executors.newSingleThreadExecutor()
+    private val libraryExecutor = Executors.newSingleThreadExecutor()
     private val aiTranslateExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val snapshotLock = Any()
+    private val modeConfirmation = PlaybackModeConfirmation()
+    private var modeService: WeakReference<Any>? = null
+    private val modeRefreshQueued = AtomicBoolean()
+    private val modeRefresh = Runnable {
+        modeRefreshQueued.set(false)
+        readAndPublishModes()
+    }
+    private val confirmModes = Runnable { readAndPublishModes() }
+    private val invalidateLibrary = Runnable {
+        libraryExecutor.execute {
+            TrackCatalog.invalidate()
+            QueueRepository.invalidateTrackCache()
+            mainHandler.post {
+                for (listener in listeners) listener.onLibraryInvalidated()
+            }
+        }
+    }
+    internal val mediaSession = PlaybackMediaSession(mainHandler) {
+        (serviceRef?.get() as? Context)?.applicationContext
+    }
     private val historyLock = Any()
     private val sessionHistory = ArrayDeque<QueueTrackItem>()
 
@@ -85,9 +99,6 @@ object PlaybackStateStore {
     private var localProviderLyrics: ParsedLyrics? = null
 
     @Volatile
-    private var ignoreModeRefreshUntilMs: Long = 0L
-
-    @Volatile
     private var activeContainerType: Int = 0
 
     @Volatile
@@ -108,6 +119,13 @@ object PlaybackStateStore {
 
     private val shuffleTransitionGen = AtomicLong(0L)
     private val POLL_DELAYS_MS = longArrayOf(0L, 15L, 25L, 40L, 60L, 80L, 120L, 160L, 220L)
+    private val BROWSE_ORDER_POLL_DELAYS_MS = longArrayOf(40, 40, 60, 80, 100, 140, 180, 240, 320, 450)
+    private const val BROWSE_ORDER_VERIFY_DELAY_MS = 250L
+    private val browseOrderGen = AtomicLong(0L)
+    private val pendingLinearOrderLock = Any()
+    private var pendingLinearOrder: BrowsePlayOrderPlan? = null
+    private var lastOverlaySortedContainerKey: String? = null
+    private var lastObservedBrowseContainer: Pair<Int, Long>? = null
 
     @Volatile
     private var shuffleTransitionTarget: Boolean? = null
@@ -118,360 +136,7 @@ object PlaybackStateStore {
     @Volatile
     private var prefetchedLiveQueueAtMs: Long = 0L
 
-    @Volatile
-    private var mediaSessionRef: WeakReference<MediaSession>? = null
-
-    private class PendingFavoriteAnnouncement(
-        session: MediaSession,
-        val guid: Long,
-        val rating: Int
-    ) {
-        val session = WeakReference(session)
-        val expiresAt = SystemClock.elapsedRealtime() + FAVORITE_CONFIRMATION_TIMEOUT_MS
-    }
-
-    @Volatile
-    private var pendingFavoriteAnnouncement: PendingFavoriteAnnouncement? = null
-
-    @Volatile
-    private var heartTypeAppliedSessionHash: Int = 0
-
-    @Volatile
-    private var lastSyncedHeartState: Boolean? = null
-
-    // --- lyricInfo published on the player's own MediaSession (ColorOS bridge contract) ---
-
-    internal const val LYRIC_INFO_KEY = LockscreenMediaCommand.LYRIC_INFO
-    private const val LOCKSCREEN_ACTION_OWNER = "io.github.neutronlyrichook.lockscreen_translation"
-    private const val MAX_METADATA_BYTES = 512 * 1024
-    private const val LYRIC_INFO_OFFSET_DEBOUNCE_MS = 150L
-
-    private data class LyricPublication(
-        val session: WeakReference<MediaSession>,
-        val trackKey: String,
-        val json: String,
-        val translated: Boolean
-    )
-
-    @Volatile
-    private var lyricPublication: LyricPublication? = null
-
-    @Volatile
-    private var lockscreenHeartSession: WeakReference<MediaSession>? = null
-
-    @Volatile
-    private var lyricInfoLastLyrics: ParsedLyrics? = null
-
-    @Volatile
-    private var lyricInfoLastSnapshotIdentity: String = ""
-
-    @Volatile
-    private var lyricInfoTrackIdentity: String = ""
-
-    @Volatile
-    private var lyricInfoGeneration: Int = 0
-
-    @Volatile
-    private var lyricInfoOffsetHintKey: String = ""
-
-    @Volatile
-    private var lyricInfoOffsetHintMs: Int = 0
-
-    private val lyricInfoPublishRunnable = Runnable { publishLyricInfoNow() }
-
     fun isShuffleTransitionInProgress(): Boolean = shuffleTransitionTarget != null
-
-    fun onMediaSessionObserved(session: MediaSession) {
-        val previous = mediaSessionRef?.get()
-        if (previous === session || (previous?.isActive == true && !session.isActive)) return
-        mediaSessionRef = WeakReference(session)
-        val idHash = System.identityHashCode(session)
-        if (heartTypeAppliedSessionHash != idHash) {
-            heartTypeAppliedSessionHash = idHash
-            HookEntry.applyHeartRatingType(session)
-        }
-        if (snapshot.title.isNotBlank()) scheduleLyricInfoPublish(0L)
-    }
-
-    fun decorateMediaMetadataWithHeart(orig: MediaMetadata): MediaMetadata {
-        val metaTitle = runCatching { orig.getString(MediaMetadata.METADATA_KEY_TITLE) }.getOrNull().orEmpty()
-        val isFav = if (metaTitle.isBlank() || snapshot.title.isBlank() || metaTitle == snapshot.title) {
-            snapshot.isFavorited
-        } else {
-            val origRating = runCatching {
-                orig.getRating(MediaMetadata.METADATA_KEY_USER_RATING)
-                    ?: orig.getRating(MediaMetadata.METADATA_KEY_RATING)
-            }.getOrNull()
-            if (origRating != null && origRating.ratingStyle == Rating.RATING_5_STARS && origRating.isRated) {
-                origRating.starRating >= 5f
-            } else {
-                snapshot.isFavorited
-            }
-        }
-        lastSyncedHeartState = isFav
-        return MediaMetadata.Builder(orig)
-            .putRating(MediaMetadata.METADATA_KEY_USER_RATING, Rating.newHeartRating(isFav))
-            .build()
-    }
-
-    private fun syncMediaSessionFavoriteRating(force: Boolean = false) {
-        val block = Runnable {
-            val session = mediaSessionRef?.get() ?: return@Runnable
-            val baseMeta = session.controller.metadata ?: return@Runnable
-            if (!metadataMatchesSnapshot(baseMeta, snapshot)) return@Runnable
-            val isFav = snapshot.isFavorited
-            if (!force && lastSyncedHeartState == isFav) return@Runnable
-            val updatedMeta = MediaMetadata.Builder(baseMeta)
-                .putRating(MediaMetadata.METADATA_KEY_USER_RATING, Rating.newHeartRating(isFav))
-                .build()
-            lastSyncedHeartState = isFav
-            HookEntry.pushHeartRatingToMediaSession(session, updatedMeta)
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
-    }
-
-    internal fun ownsLyricInfo(json: String): Boolean =
-        runCatching { JSONObject(json).optString("source") == LyricInfoPayload.SOURCE }.getOrDefault(false)
-
-    fun retainPublishedLyrics(session: MediaSession, meta: MediaMetadata): MediaMetadata {
-        val existing = meta.getString(LYRIC_INFO_KEY).orEmpty()
-        if (existing.isNotBlank() && !ownsLyricInfo(existing)) return meta
-        val snap = snapshot
-        val cached = lyricPublication?.takeIf {
-            it.session.get() === session && it.trackKey == LyricInfoPayload.trackKey(snap) &&
-                metadataMatchesSnapshot(meta, snap)
-        }
-        if (cached == null) {
-            return if (existing.isBlank()) meta else MediaMetadata.Builder(meta).putString(LYRIC_INFO_KEY, null).build()
-        }
-        if (existing == cached.json) return meta
-        return metadataWithLyrics(meta, cached.json) ?: meta
-    }
-
-    fun onHostMetadataPublished(session: MediaSession) {
-        if (mediaSessionRef?.get() === session) scheduleLyricInfoPublish(0L)
-    }
-
-    fun onHostPlaybackStatePublished(session: MediaSession) {
-        if (mediaSessionRef?.get() === session) NeutronLyriconPublisher.onPlaybackStateChanged(session)
-    }
-
-    internal fun handleLockscreenCommand(session: MediaSession, action: String, track: LockscreenMediaCommand.Track) {
-        mainHandler.post {
-            if (mediaSessionRef?.get() !== session) return@post
-            val metadata = session.controller.metadata ?: return@post
-            if (LockscreenMediaCommand.track(metadata) != track) return@post
-            if (action == LockscreenMediaCommand.BIND_HEART) {
-                if (lockscreenHeartSession?.get() !== session) {
-                    lockscreenHeartSession = WeakReference(session)
-                    refreshLockscreenActions(session)
-                }
-                return@post
-            }
-            if (!metadataMatchesSnapshot(metadata, snapshot)) return@post
-            if (action == LockscreenMediaCommand.TOGGLE_HEART) {
-                setFavoriteRating(!snapshot.isFavorited, session)
-                return@post
-            }
-            val context = (serviceRef?.get() as? Context)?.applicationContext ?: return@post
-            if (isAiTranslatingCurrentTrack()) {
-                Toast.makeText(context, "正在翻译当前歌曲", Toast.LENGTH_SHORT).show()
-                return@post
-            }
-            Toast.makeText(context, "正在请求歌词翻译", Toast.LENGTH_SHORT).show()
-            triggerAiTranslation(context) { message ->
-                if (mediaSessionRef?.get() === session &&
-                    session.controller.metadata?.let(LockscreenMediaCommand::track) == track
-                ) {
-                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
-    fun decorateLockscreenActions(session: MediaSession, state: PlaybackState): PlaybackState {
-        val publication = lyricPublication
-        val translationAction = state.customActions.firstOrNull { it.action == LockscreenMediaCommand.BRIDGE_TRANSLATION }
-        val ours = translationAction?.extras?.getBoolean(LOCKSCREEN_ACTION_OWNER) == true
-        val shouldAdd = lockscreenHeartSession?.get() === session &&
-            publication?.session?.get() === session && publication.translated &&
-            publication.trackKey == LyricInfoPayload.trackKey(snapshot)
-        val actions = state.actions or PlaybackState.ACTION_SET_RATING
-        if (!shouldAdd && ours) {
-            return PlaybackState.Builder()
-                .setState(state.state, state.position, state.playbackSpeed, state.lastPositionUpdateTime)
-                .setBufferedPosition(state.bufferedPosition)
-                .setActions(actions)
-                .setErrorMessage(state.errorMessage)
-                .setActiveQueueItemId(state.activeQueueItemId)
-                .setExtras(state.extras)
-                .apply { state.customActions.filterNot { it === translationAction }.forEach(::addCustomAction) }
-                .build()
-        }
-        if (shouldAdd && translationAction == null) {
-            val action = PlaybackState.CustomAction.Builder(
-                LockscreenMediaCommand.BRIDGE_TRANSLATION, "翻译", android.R.drawable.ic_menu_manage
-            ).setExtras(Bundle().apply { putBoolean(LOCKSCREEN_ACTION_OWNER, true) }).build()
-            return PlaybackState.Builder(state).setActions(actions).addCustomAction(action).build()
-        }
-        return if (actions == state.actions) state else PlaybackState.Builder(state).setActions(actions).build()
-    }
-
-    private fun refreshLockscreenActions(session: MediaSession) {
-        if (lockscreenHeartSession?.get() !== session) return
-        runCatching {
-            val state = session.controller.playbackState ?: return
-            val next = decorateLockscreenActions(session, state)
-            if (next !== state) session.setPlaybackState(next)
-        }.onFailure {
-            XposedBridge.log("$TAG: lockscreen action refresh failed: ${it.javaClass.simpleName}")
-        }
-    }
-
-    private fun updateLyricPublication(session: MediaSession, next: LyricPublication?) {
-        val previous = lyricPublication
-        lyricPublication = next
-        if ((previous?.translated == true) != (next?.translated == true) ||
-            (next?.translated == true && previous?.session?.get() !== session)
-        ) refreshLockscreenActions(session)
-    }
-
-    /**
-     * Live lyric offset (including drag preview) for the current track. The offset is
-     * also written into the published timeline so ColorOS keeps in sync in real time.
-     */
-    fun updateActiveLyricOffset(offsetKey: String, offsetMs: Int) {
-        val clamped = offsetMs.coerceIn(-5000, 5000)
-        if (offsetKey == lyricInfoOffsetHintKey && clamped == lyricInfoOffsetHintMs) return
-        lyricInfoOffsetHintKey = offsetKey
-        lyricInfoOffsetHintMs = clamped
-        if (offsetKey.isNotBlank()) {
-            scheduleLyricInfoPublish(LYRIC_INFO_OFFSET_DEBOUNCE_MS)
-        }
-    }
-
-    private fun scheduleLyricInfoPublish(delayMs: Long) {
-        mainHandler.removeCallbacks(lyricInfoPublishRunnable)
-        if (delayMs <= 0L) {
-            mainHandler.post(lyricInfoPublishRunnable)
-        } else {
-            mainHandler.postDelayed(lyricInfoPublishRunnable, delayMs)
-        }
-    }
-
-    private fun maybePublishLyricInfoForSnapshot(s: PlaybackSnapshot) {
-        val identity = LyricInfoPayload.trackKey(s)
-        if (s.lyrics === lyricInfoLastLyrics && identity == lyricInfoLastSnapshotIdentity) return
-        lyricInfoLastLyrics = s.lyrics
-        lyricInfoLastSnapshotIdentity = identity
-        scheduleLyricInfoPublish(0L)
-    }
-
-    private fun publishLyricInfoNow() {
-        val session = mediaSessionRef?.get() ?: return
-        val base = runCatching { session.controller.metadata }.getOrNull()
-        if (base == null) {
-            updateLyricPublication(session, null)
-            return
-        }
-        val snap = snapshot
-        val hostJson = base.getString(LYRIC_INFO_KEY).orEmpty()
-        if (!metadataMatchesSnapshot(base, snap)) {
-            updateLyricPublication(session, null)
-            return
-        }
-
-        val offsetMs = currentLyricOffsetMs(snap)
-        val forceNoLyric = LyricResolver.isPlaceholderLyrics(snap.lyrics)
-        val mediaId = base.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.takeIf { it.isNotBlank() }
-        (serviceRef?.get() as? Context)?.applicationContext?.let { context ->
-            NeutronLyriconPublisher.updateSong(context, session, snap, mediaId, offsetMs, !forceNoLyric) {
-                val current = snapshot
-                mediaSessionRef?.get() === session && current.guid == snap.guid &&
-                    current.title == snap.title && current.lyrics === snap.lyrics
-            }
-        }
-        if (hostJson.isNotBlank() && !ownsLyricInfo(hostJson)) {
-            updateLyricPublication(session, null)
-            return
-        }
-
-        val identity = LyricInfoPayload.trackKey(snap)
-        if (identity != lyricInfoTrackIdentity) {
-            lyricInfoTrackIdentity = identity
-            lyricInfoGeneration++
-        }
-
-        if (hostJson.isBlank() && (forceNoLyric || snap.lyrics.lines.none { it.timeMs >= 0 && it.text.isNotBlank() })) {
-            updateLyricPublication(session, null)
-            return
-        }
-
-        fun encode(includeRawLyric: Boolean) = LyricInfoPayload.build(
-            snap, offsetMs, lyricInfoGeneration, mediaId, includeRawLyric, forceNoLyric
-        )
-        var json = encode(includeRawLyric = true)
-        var updated = if (json == hostJson) base else metadataWithLyrics(base, json)
-        if (updated == null) {
-            json = encode(includeRawLyric = false)
-            updated = if (json == hostJson) base else metadataWithLyrics(base, json)
-        }
-        if (updated == null) {
-            XposedBridge.log("$TAG: lyricInfo skipped because metadata exceeds the parcel budget")
-            return
-        }
-
-        if (mediaSessionRef?.get() !== session || LyricInfoPayload.trackKey(snapshot) != identity) return
-        if (updated !== base && !HookEntry.pushLyricInfoToMediaSession(session, updated, json)) return
-
-        val payload = JSONObject(json)
-        val hasTranslation = payload.optString("translationLyric").isNotBlank()
-        updateLyricPublication(session, LyricPublication(WeakReference(session), identity, json, hasTranslation))
-        if (updated !== base) {
-            XposedBridge.log("$TAG: lyricInfo published generation=$lyricInfoGeneration offsetMs=$offsetMs " +
-                "lines=${payload.optString("lyric").lineSequence().count { it.isNotBlank() }} " +
-                "wordTiming=${payload.has("rawLyric")} translation=$hasTranslation")
-        }
-    }
-
-    private fun metadataWithLyrics(base: MediaMetadata, json: String): MediaMetadata? {
-        val updated = MediaMetadata.Builder(base).putString(LYRIC_INFO_KEY, json).build()
-        val parcel = Parcel.obtain()
-        return try {
-            updated.writeToParcel(parcel, 0)
-            updated.takeIf { parcel.dataSize() <= MAX_METADATA_BYTES }
-        } finally {
-            parcel.recycle()
-        }
-    }
-
-    private fun metadataMatchesSnapshot(meta: MediaMetadata, snap: PlaybackSnapshot): Boolean {
-        val mediaId = runCatching { meta.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) }
-            .getOrNull()
-            ?.trim()
-            .orEmpty()
-        if (mediaId.isNotEmpty() && snap.guid != 0L && mediaId == snap.guid.toString()) return true
-        val title = runCatching { meta.getString(MediaMetadata.METADATA_KEY_TITLE) }
-            .getOrNull()
-            ?.trim()
-            .orEmpty()
-        if (title.isEmpty()) return false
-        val want = snap.title.trim()
-        if (want.isEmpty()) return false
-        if (!title.equals(want, ignoreCase = true)) return false
-        val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty().trim()
-        val album = meta.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty().trim()
-        return (artist.isBlank() || snap.artist.isBlank() || artist.equals(snap.artist.trim(), ignoreCase = true)) &&
-            (album.isBlank() || snap.album.isBlank() || album.equals(snap.album.trim(), ignoreCase = true))
-    }
-
-    private fun currentLyricOffsetMs(snap: PlaybackSnapshot): Int {
-        val key = LyricSettingsStore.trackOffsetKey(snap.guid, snap.title, snap.artist)
-        if (key.isBlank()) return 0
-        if (key == lyricInfoOffsetHintKey) return lyricInfoOffsetHintMs
-        val ctx = (serviceRef?.get() as? Context)?.applicationContext ?: return 0
-        return runCatching { LyricSettingsStore(ctx).getTrackOffsetMs(key) }.getOrDefault(0)
-    }
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -537,7 +202,6 @@ object PlaybackStateStore {
             val posMs = XposedHelpers.getLongField(service, "v").coerceAtLeast(0L)
             val durMs = XposedHelpers.getLongField(service, "u").coerceAtLeast(0L)
             val rating = runCatching { XposedHelpers.getIntField(service, "t") }.getOrDefault(snapshot.rating)
-            val (shuffleOn, repeatMode) = readModesFromService(service)
             val art = runCatching { XposedHelpers.callMethod(service, "q2") as? Bitmap }.getOrNull()
                 ?: runCatching { XposedHelpers.getObjectField(service, "m0") as? Bitmap }.getOrNull()
 
@@ -551,9 +215,7 @@ object PlaybackStateStore {
                 posMs = posMs,
                 durationMs = durMs,
                 albumArt = art,
-                ratingOverride = rating,
-                shuffleOverride = shuffleOn,
-                repeatOverride = repeatMode
+                ratingOverride = rating
             )
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: syncFromService error: ${t.message}")
@@ -570,9 +232,7 @@ object PlaybackStateStore {
         posMs: Long,
         durationMs: Long,
         albumArt: Bitmap? = null,
-        ratingOverride: Int? = null,
-        shuffleOverride: Boolean? = null,
-        repeatOverride: RepeatMode? = null
+        ratingOverride: Int? = null
     ) {
         serviceRef = WeakReference(service)
         val isPlaying = (state and 1) == 1
@@ -586,11 +246,7 @@ object PlaybackStateStore {
             ?: runCatching { XposedHelpers.getIntField(service, "t") }.getOrDefault(
                 if (trackChanged) 0 else snapshot.rating
             )
-        val modes = if (shuffleOverride != null && repeatOverride != null) {
-            shuffleOverride to repeatOverride
-        } else {
-            readModesFromService(service)
-        }
+        refreshModes(service)
 
         val previous = snapshot
         if (trackChanged && (previous.guid != 0L || previous.title.isNotBlank())) {
@@ -607,15 +263,19 @@ object PlaybackStateStore {
                 }
             }
         }
-        if (trackChanged) {
+        val browseGen = browseOrderGen.get()
+        val hasBrowseOrder = synchronized(pendingLinearOrderLock) {
+            pendingLinearOrder != null || lastOverlaySortedContainerKey != null
+        }
+        if (trackChanged || hasBrowseOrder) {
             HookEntry.getLiveActiveContainer()?.let { (liveGuid, liveType, _) ->
-                if (liveType > 0 && (liveGuid != 0L || liveType in setOf(6, 19, 20, 27))) {
+                if (BrowseQueueOrderPlanner.isValidContainer(liveType, liveGuid)) {
                     activeContainerGuid = liveGuid
                     activeContainerType = liveType
+                    observeBrowseContainer(liveType, liveGuid, browseGen)
                 }
             }
         }
-        onShuffleTransition(lastKnownShuffleEnabled, modes.first)
         val updated = previous.copy(
             guid = guid,
             title = title,
@@ -625,8 +285,6 @@ object PlaybackStateStore {
             durationMs = durationMs.coerceAtLeast(0L),
             isPlaying = isPlaying,
             rating = liveRating.coerceIn(0, 5),
-            shuffleEnabled = modes.first,
-            repeatMode = modes.second,
             positionUpdatedRealtimeMs = SystemClock.elapsedRealtime(),
             albumArt = resolvedArt,
             lyrics = if (trackChanged) ParsedLyrics.EMPTY else snapshot.lyrics
@@ -634,14 +292,14 @@ object PlaybackStateStore {
         if (trackChanged && (previous.guid != 0L || previous.title.isNotBlank())) {
             recordSessionHistory(previous)
         }
-        snapshot = updated
-        notifyListeners(updated)
+        publishSnapshot(updated)
         if (trackChanged || updated.isFavorited != previous.isFavorited) {
-            syncMediaSessionFavoriteRating(force = trackChanged)
+            mediaSession.syncMediaSessionFavoriteRating(force = trackChanged)
         }
 
-        if (trackChanged && modes.first) {
+        if (trackChanged && snapshot.shuffleEnabled) {
             queueExecutor.execute {
+                if (!snapshot.shuffleEnabled || snapshot.guid != guid) return@execute
                 val live = HookEntry.getLiveActiveQueue() ?: return@execute
                 syncNativeShuffleInternal(live, guid, forceFreshHint = false)
             }
@@ -655,7 +313,7 @@ object PlaybackStateStore {
     }
 
     private fun recordSessionHistory(prev: PlaybackSnapshot) {
-        if (prev.guid == 0L || LyricResolver.isPlaceholderTrackMeta(prev.title, prev.artist)) return
+        if (prev.guid == 0L || TrackCatalog.isPlaceholderTrackMeta(prev.title, prev.artist)) return
         synchronized(historyLock) {
             val iter = sessionHistory.iterator()
             while (iter.hasNext()) {
@@ -689,14 +347,12 @@ object PlaybackStateStore {
             durationMs = if (dur > 0L) dur else snapshot.durationMs,
             positionUpdatedRealtimeMs = SystemClock.elapsedRealtime()
         )
-        snapshot = updated
-        notifyListeners(updated)
+        publishSnapshot(updated)
     }
 
     fun onAlbumArtUpdated(bitmap: Bitmap?) {
         val updated = snapshot.copy(albumArt = bitmap)
-        snapshot = updated
-        notifyListeners(updated)
+        publishSnapshot(updated)
     }
 
     fun onRatingUpdated(service: Any, guid: Long, rating: Int) {
@@ -706,9 +362,8 @@ object PlaybackStateStore {
         val normalized = rating.coerceIn(0, 5)
         if (current.rating == normalized) return
         val updated = current.copy(rating = normalized)
-        snapshot = updated
-        notifyListeners(updated)
-        syncMediaSessionFavoriteRating()
+        publishSnapshot(updated)
+        mediaSession.syncMediaSessionFavoriteRating()
     }
 
     fun onUserRatingCommand(service: Any, rating: Int) {
@@ -717,31 +372,10 @@ object PlaybackStateStore {
         val normalized = rating.coerceIn(0, 5)
         if (current.rating != normalized) {
             val updated = current.copy(rating = normalized)
-            snapshot = updated
-            notifyListeners(updated)
+            publishSnapshot(updated)
         }
-        syncMediaSessionFavoriteRating()
+        mediaSession.syncMediaSessionFavoriteRating()
         AudioTagWriter.writeRatingAsync(service as? Context, current.guid, normalized, current.title)
-    }
-
-    // U3 queues the command. z3 applies the rating reported back by Neutron's player.
-    fun onFavoriteRatingConfirmed(guid: Long, rating: Int) {
-        val pending = pendingFavoriteAnnouncement ?: return
-        if (pending.guid != guid || pending.rating != rating) return
-        mainHandler.post {
-            if (pendingFavoriteAnnouncement !== pending) return@post
-            pendingFavoriteAnnouncement = null
-            if (SystemClock.elapsedRealtime() >= pending.expiresAt || snapshot.guid != guid) return@post
-            val session = pending.session.get() ?: return@post
-            if (mediaSessionRef?.get() !== session || !session.isActive) return@post
-            runCatching {
-                val extras = Bundle().apply { putInt("rating", rating) }
-                session.sendSessionEvent(FAVORITE_CHANGED_EVENT, extras)
-                XposedBridge.log("$TAG: sent confirmed favorite event, favorite=${rating == 5}")
-            }.onFailure {
-                XposedBridge.log("$TAG: confirmed favorite event failed: ${it.message}")
-            }
-        }
     }
 
     fun onLocalProviderMetadataJson(metaTitle: String, rawJson: String) {
@@ -772,8 +406,7 @@ object PlaybackStateStore {
                         isLossless = curLyrics.isLossless
                     )
                     val updated = current.copy(lyrics = upgraded)
-                    snapshot = updated
-                    notifyListeners(updated)
+                    publishSnapshot(updated)
                 }
             }
         }
@@ -815,8 +448,7 @@ object PlaybackStateStore {
                     }
                 }
                 val updated = current.copy(lyrics = finalResolved)
-                snapshot = updated
-                notifyListeners(updated)
+                publishSnapshot(updated)
 
                 if (context != null && finalResolved.lines.isNotEmpty() && !finalResolved.hasAiTranslation) {
                     val aiCfg = AiTranslationConfigStore(context).load()
@@ -882,8 +514,7 @@ object PlaybackStateStore {
                                 markAi = true
                             )
                             val next = cur.copy(lyrics = updatedLyrics)
-                            snapshot = next
-                            notifyListeners(next)
+                            publishSnapshot(next)
                         }
                     }
                 )
@@ -897,8 +528,7 @@ object PlaybackStateStore {
                             markAi = true
                         )
                         val next = cur.copy(lyrics = updatedLyrics)
-                        snapshot = next
-                        notifyListeners(next)
+                        publishSnapshot(next)
                     }
                 }
                 val msg = when {
@@ -925,8 +555,32 @@ object PlaybackStateStore {
         }
     }
 
+    // Track, progress and artwork callbacks can run while the main thread commits a mode change.
+    private fun publishSnapshot(next: PlaybackSnapshot) {
+        val updated = synchronized(snapshotLock) {
+            val current = snapshot
+            val merged = if (next.shuffleEnabled == current.shuffleEnabled && next.repeatMode == current.repeatMode) {
+                next
+            } else {
+                next.copy(shuffleEnabled = current.shuffleEnabled, repeatMode = current.repeatMode)
+            }
+            snapshot = merged
+            merged
+        }
+        notifyListeners(updated)
+    }
+
+    private fun publishModes(shuffle: Boolean = snapshot.shuffleEnabled, repeat: RepeatMode = snapshot.repeatMode) {
+        val updated = synchronized(snapshotLock) {
+            val current = snapshot
+            if (current.shuffleEnabled == shuffle && current.repeatMode == repeat) return
+            current.copy(shuffleEnabled = shuffle, repeatMode = repeat).also { snapshot = it }
+        }
+        notifyListeners(updated)
+    }
+
     private fun notifyListeners(s: PlaybackSnapshot) {
-        maybePublishLyricInfoForSnapshot(s)
+        mediaSession.maybePublishLyricInfoForSnapshot(s)
         for (l in listeners) {
             l.onSnapshotChanged(s)
         }
@@ -977,8 +631,7 @@ object PlaybackStateStore {
                 positionMs = clamped,
                 positionUpdatedRealtimeMs = SystemClock.elapsedRealtime()
             )
-            snapshot = updated
-            notifyListeners(updated)
+            publishSnapshot(updated)
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: seekTo failed: ${t.message}")
         }
@@ -1033,29 +686,16 @@ object PlaybackStateStore {
             val service = serviceRef?.get() ?: return@Runnable
             val current = snapshot
             val targetRating = if (favorited) 5 else 0
-            val previous = pendingFavoriteAnnouncement?.takeIf {
-                it.session.get() === requestSession && it.guid == current.guid &&
-                    SystemClock.elapsedRealtime() < it.expiresAt
+            mediaSession.prepareFavoriteAnnouncement(requestSession, current, favorited, targetRating) {
+                runCatching { XposedHelpers.getIntField(service, "t") }.getOrDefault(current.rating)
             }
-            val pending = if (requestSession != null && requestSession === mediaSessionRef?.get() && current.guid != 0L) {
-                val expectedRating = previous?.rating ?: runCatching {
-                    XposedHelpers.getIntField(service, "t")
-                }.getOrDefault(current.rating)
-                when {
-                    previous?.rating == targetRating -> previous
-                    (expectedRating >= 5) != favorited -> PendingFavoriteAnnouncement(requestSession, current.guid, targetRating)
-                    else -> null
-                }
-            } else null
-            pendingFavoriteAnnouncement = pending
             try {
                 XposedHelpers.callMethod(service, "U3", 33, targetRating)
                 val updated = current.copy(rating = targetRating)
-                snapshot = updated
-                notifyListeners(updated)
-                syncMediaSessionFavoriteRating(force = true)
+                publishSnapshot(updated)
+                mediaSession.syncMediaSessionFavoriteRating(force = true)
             } catch (t: Throwable) {
-                pendingFavoriteAnnouncement = null
+                mediaSession.cancelFavoriteAnnouncement()
                 XposedBridge.log("$TAG: setFavoriteRating($favorited) failed: ${t.message}")
             }
         }
@@ -1111,8 +751,12 @@ object PlaybackStateStore {
     }
 
     private fun prepareShuffleTransitionState(next: Boolean): Long {
-        lastKnownShuffleEnabled = next
-        prefetchedLiveQueue = null
+        synchronized(pendingLinearOrderLock) {
+            browseOrderGen.incrementAndGet()
+            if (next) pendingLinearOrder = null
+            lastKnownShuffleEnabled = next
+            prefetchedLiveQueue = null
+        }
         if (next) {
             shuffleSessionSeed = SystemClock.elapsedRealtimeNanos()
             synchronized(shuffleLock) {
@@ -1131,24 +775,13 @@ object PlaybackStateStore {
         return gen
     }
 
-    private fun onShuffleTransition(prev: Boolean, next: Boolean) {
-        if (prev == next) return
-        val gen = prepareShuffleTransitionState(next)
-        startShuffleTransitionPoll(
-            targetShuffled = next,
-            forceFresh = next,
-            gen = gen,
-            startMs = SystemClock.elapsedRealtime(),
-            attempt = 0
-        )
-    }
-
     private fun startShuffleTransitionPoll(
         targetShuffled: Boolean,
         forceFresh: Boolean,
         gen: Long,
         startMs: Long,
-        attempt: Int
+        attempt: Int,
+        browseGen: Long = browseOrderGen.get()
     ) {
         val delayMs = POLL_DELAYS_MS.getOrElse(attempt) { 220L }
         val task = Runnable {
@@ -1166,7 +799,7 @@ object PlaybackStateStore {
                     if (attempt + 1 < POLL_DELAYS_MS.size && snapshot.shuffleEnabled == targetShuffled) {
                         val nextDelay = POLL_DELAYS_MS[attempt + 1]
                         mainHandler.postDelayed({
-                            startShuffleTransitionPoll(targetShuffled, forceFresh, gen, startMs, attempt + 1)
+                            startShuffleTransitionPoll(targetShuffled, forceFresh, gen, startMs, attempt + 1, browseGen)
                         }, nextDelay)
                     } else if (gen == shuffleTransitionGen.get()) {
                         shuffleTransitionTarget = null
@@ -1191,8 +824,16 @@ object PlaybackStateStore {
                 } else {
                     val updated = HookEntry.getLiveActiveQueue()
                     if (updated != null && !updated.isShuffled && updated.guids.isNotEmpty()) {
-                        prefetchedLiveQueue = updated
-                        prefetchedLiveQueueAtMs = SystemClock.elapsedRealtime()
+                        val plan = synchronized(pendingLinearOrderLock) {
+                            if (browseGen != browseOrderGen.get()) return@synchronized null
+                            prefetchedLiveQueue = updated
+                            prefetchedLiveQueueAtMs = SystemClock.elapsedRealtime()
+                            pendingLinearOrder?.takeIf { it.matchesContainer(updated.pType, updated.pGuid) }
+                        }
+                        if (plan != null) {
+                            // 关闭随机后仍是同一容器才补排，此时当前曲目可能已自然播放到下一首。
+                            applyBrowseLinearOrder(plan, browseGen, updated)
+                        }
                     }
                 }
 
@@ -1229,6 +870,56 @@ object PlaybackStateStore {
         }
     }
 
+    enum class LibraryScanRequest { SUBMITTED, NO_SOURCES, UNAVAILABLE }
+
+    data class LibraryScanProgress(val completedSources: Int, val totalSources: Int) {
+        val finished: Boolean get() = totalSources > 0 && completedSources == totalSources
+    }
+
+    var libraryScanProgress: LibraryScanProgress? = null
+        private set
+    private val clearLibraryScanProgress = Runnable { publishLibraryScanProgress(null) }
+
+    fun requestLibraryRescan(onRequested: (LibraryScanRequest) -> Unit) {
+        if (libraryScanProgress?.finished == false) return
+        mainHandler.removeCallbacks(clearLibraryScanProgress)
+        publishLibraryScanProgress(LibraryScanProgress(0, 0))
+        val context = (serviceRef?.get() as? Context)?.applicationContext
+        libraryExecutor.execute {
+            val sources = TrackCatalog.readMusicSourceIds(context)
+            val requested = when {
+                sources == null -> LibraryScanRequest.UNAVAILABLE
+                sources.isEmpty() -> LibraryScanRequest.NO_SOURCES
+                HookEntry.requestLibraryRescan(sources) -> LibraryScanRequest.SUBMITTED
+                else -> LibraryScanRequest.UNAVAILABLE
+            }
+            mainHandler.post {
+                if (requested != LibraryScanRequest.SUBMITTED) publishLibraryScanProgress(null)
+                onRequested(requested)
+            }
+        }
+    }
+
+    fun onLibraryScanProgress(completedSources: Int, totalSources: Int) {
+        mainHandler.post {
+            val progress = LibraryScanProgress(completedSources, totalSources)
+            publishLibraryScanProgress(progress)
+            if (progress.finished) mainHandler.postDelayed(clearLibraryScanProgress, 3_000L)
+        }
+    }
+
+    private fun publishLibraryScanProgress(progress: LibraryScanProgress?) {
+        libraryScanProgress = progress
+        for (listener in listeners) listener.onLibraryScanProgressChanged()
+    }
+
+    fun onLibraryDatabaseUpdated() {
+        mainHandler.post {
+            mainHandler.removeCallbacks(invalidateLibrary)
+            mainHandler.postDelayed(invalidateLibrary, 250L)
+        }
+    }
+
     private fun syncNativeShuffleInternal(
         initialLive: LiveActiveQueue,
         curGuidHint: Long,
@@ -1258,100 +949,108 @@ object PlaybackStateStore {
         }
     }
 
-    fun refreshModes(service: Any? = serviceRef?.get(), force: Boolean = false) {
-        val target = service ?: return
-        if (!force && SystemClock.elapsedRealtime() < ignoreModeRefreshUntilMs) return
-        val (shuffleOn, repeatMode) = readModesFromService(target)
-        onShuffleTransition(lastKnownShuffleEnabled, shuffleOn)
-        val current = snapshot
-        if (current.shuffleEnabled != shuffleOn || current.repeatMode != repeatMode) {
-            val updated = current.copy(shuffleEnabled = shuffleOn, repeatMode = repeatMode)
-            snapshot = updated
-            notifyListeners(updated)
+    fun refreshModes(service: Any) {
+        if (serviceRef?.get() !== service) return
+        if (modeRefreshQueued.compareAndSet(false, true)) mainHandler.post(modeRefresh)
+    }
+
+    // The main looper owns mode commands and their readback. A callback from Neutron
+    // can run before the new settings arrive, so wait only for the mode being changed.
+    private fun readAndPublishModes() {
+        val service = serviceRef?.get() ?: return
+        resetModeConfirmationForService(service)
+        val now = SystemClock.uptimeMillis()
+        if (!modeConfirmation.isShufflePending(now) || !modeConfirmation.isRepeatPending(now)) {
+            val (hostShuffle, hostRepeat) = readModesFromService(service)
+            val current = snapshot
+            val shuffle = if (modeConfirmation.isShufflePending(now)) current.shuffleEnabled else hostShuffle
+            val repeat = if (modeConfirmation.isRepeatPending(now)) current.repeatMode else hostRepeat
+            if (lastKnownShuffleEnabled != shuffle) {
+                val gen = prepareShuffleTransitionState(shuffle)
+                publishModes(shuffle, repeat)
+                startShuffleTransitionPoll(shuffle, shuffle, gen, SystemClock.elapsedRealtime(), attempt = 0)
+            } else {
+                publishModes(shuffle, repeat)
+            }
         }
+        scheduleModeConfirmation(now)
+    }
+
+    private fun resetModeConfirmationForService(service: Any) {
+        if (modeService?.get() === service) return
+        modeService = WeakReference(service)
+        modeConfirmation.clear()
+    }
+
+    private fun scheduleModeConfirmation(now: Long) {
+        mainHandler.removeCallbacks(confirmModes)
+        modeConfirmation.nextCheckAt(now)?.let { mainHandler.postAtTime(confirmModes, it) }
     }
 
     fun toggleShuffle() {
-        val service = serviceRef?.get() ?: return
-        val cl = service.javaClass.classLoader
-        val prev = snapshot.shuffleEnabled
-        val next = !prev
-        ignoreModeRefreshUntilMs = SystemClock.elapsedRealtime() + 450L
-        val gen = prepareShuffleTransitionState(next)
         val block = Runnable {
-            try {
-                val updated = snapshot.copy(shuffleEnabled = next)
-                snapshot = updated
-                notifyListeners(updated)
+            val service = serviceRef?.get() ?: return@Runnable
+            val next = !snapshot.shuffleEnabled
+            resetModeConfirmationForService(service)
+            modeConfirmation.expectShuffle(SystemClock.uptimeMillis())
+            val gen = prepareShuffleTransitionState(next)
+            publishModes(shuffle = next)
 
-                val t0 = SystemClock.elapsedRealtime()
-                // T4(boolean) already sets NeutronMPService.G and calls z4("Shuffle", "1"/"0", true) -> APPSettingSet.
-                // Avoid duplicate APPSettingSet calls that trigger C++ shuffle rebuild twice on large lists.
-                val calledT4 = runCatching {
-                    XposedHelpers.callMethod(service, "T4", next)
-                }.isSuccess
-                if (!calledT4) {
-                    appSettingSet("Shuffle", if (next) "1" else "0", true, cl)
-                }
-                XposedBridge.log("$TAG: toggleShuffle(next=$next) T4 took ${SystemClock.elapsedRealtime() - t0}ms")
-                startShuffleTransitionPoll(
-                    targetShuffled = next,
-                    forceFresh = next,
-                    gen = gen,
-                    startMs = t0,
-                    attempt = 0
-                )
-                mainHandler.postDelayed({ refreshModes(service, force = true) }, 500L)
-            } catch (t: Throwable) {
-                XposedBridge.log("$TAG: toggleShuffle failed: ${t.message}")
-            }
+            val t0 = SystemClock.elapsedRealtime()
+            // T4 updates the service and writes the Shuffle setting once.
+            val calledT4 = runCatching { XposedHelpers.callMethod(service, "T4", next) }.isSuccess
+            if (!calledT4) appSettingSet("Shuffle", if (next) "1" else "0", true, service.javaClass.classLoader)
+            XposedBridge.log("$TAG: toggleShuffle(next=$next) T4 took " + (SystemClock.elapsedRealtime() - t0) + "ms")
+            startShuffleTransitionPoll(
+                targetShuffled = next,
+                forceFresh = next,
+                gen = gen,
+                startMs = t0,
+                attempt = 0
+            )
+            refreshModes(service)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
     }
 
     fun cycleRepeatMode() {
-        val service = serviceRef?.get() ?: return
-        val cl = service.javaClass.classLoader
-        val next = when (snapshot.repeatMode) {
-            RepeatMode.OFF -> RepeatMode.ALL
-            RepeatMode.ALL -> RepeatMode.ONE
-            RepeatMode.ONE -> RepeatMode.OFF
-        }
-        ignoreModeRefreshUntilMs = SystemClock.elapsedRealtime() + 450L
         val block = Runnable {
-            try {
-                when (next) {
-                    RepeatMode.OFF -> {
-                        // APPSettingSet("LoopMode", "None", true) calls 0x2fd558(0) directly without triggering PbModeToggle step (0x3991b8).
-                        appSettingSet("LoopMode", "None", true, cl)
-                        runCatching { XposedHelpers.setBooleanField(service, "H", false) }
-                    }
-                    RepeatMode.ALL -> {
-                        appSettingSet("LoopMode", "List", true, cl)
-                        runCatching { XposedHelpers.setIntField(service, "I", 3) }
-                        runCatching { XposedHelpers.setBooleanField(service, "H", true) }
-                    }
-                    RepeatMode.ONE -> {
-                        appSettingSet("LoopMode", "Track", true, cl)
-                        runCatching { XposedHelpers.setIntField(service, "I", 4) }
-                        runCatching { XposedHelpers.setBooleanField(service, "H", true) }
-                    }
-                }
-                val updated = snapshot.copy(repeatMode = next)
-                snapshot = updated
-                notifyListeners(updated)
-                mainHandler.postDelayed({ refreshModes(service, force = true) }, 500L)
-            } catch (t: Throwable) {
-                XposedBridge.log("$TAG: cycleRepeatMode failed: ${t.message}")
+            val service = serviceRef?.get() ?: return@Runnable
+            val next = when (snapshot.repeatMode) {
+                RepeatMode.OFF -> RepeatMode.ALL
+                RepeatMode.ALL -> RepeatMode.ONE
+                RepeatMode.ONE -> RepeatMode.OFF
             }
+            resetModeConfirmationForService(service)
+            modeConfirmation.expectRepeat(SystemClock.uptimeMillis())
+            publishModes(repeat = next)
+
+            val cl = service.javaClass.classLoader
+            when (next) {
+                RepeatMode.OFF -> {
+                    appSettingSet("LoopMode", "None", true, cl)
+                    runCatching { XposedHelpers.setBooleanField(service, "H", false) }
+                }
+                RepeatMode.ALL -> {
+                    appSettingSet("LoopMode", "List", true, cl)
+                    runCatching { XposedHelpers.setIntField(service, "I", 3) }
+                    runCatching { XposedHelpers.setBooleanField(service, "H", true) }
+                }
+                RepeatMode.ONE -> {
+                    appSettingSet("LoopMode", "Track", true, cl)
+                    runCatching { XposedHelpers.setIntField(service, "I", 4) }
+                    runCatching { XposedHelpers.setBooleanField(service, "H", true) }
+                }
+            }
+            refreshModes(service)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
     }
 
     private fun updateActiveContainerFromMediaId(mediaId: String?) {
         if (mediaId.isNullOrBlank()) return
-        val pType = LyricResolver.PTYPE_REGEX.find(mediaId)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val pGuid = LyricResolver.PGUID_REGEX.find(mediaId)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val pType = NeutronLibraryBrowser.PTYPE_REGEX.find(mediaId)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val pGuid = NeutronLibraryBrowser.PGUID_REGEX.find(mediaId)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
         if (pType > 0 && (pGuid != 0L || pType in setOf(6, 19, 20, 27))) {
             activeContainerType = pType
             activeContainerGuid = pGuid
@@ -1381,7 +1080,8 @@ object PlaybackStateStore {
 
             val nowMs = SystemClock.elapsedRealtime()
             val prefetched = prefetchedLiveQueue?.takeIf {
-                (nowMs - prefetchedLiveQueueAtMs) < 1500L && it.isShuffled == shuffleEnabled
+                (nowMs - prefetchedLiveQueueAtMs) < 1500L && it.isShuffled == shuffleEnabled &&
+                    it.currentGuid == currentGuid && it.pType == livePType && it.pGuid == livePGuid
             }
             val fromPrefetch = prefetched != null
             if (fromPrefetch) {
@@ -1414,7 +1114,7 @@ object PlaybackStateStore {
                 } else {
                     synced.guids
                 }
-                LyricResolver.enrichOrderedGuids(
+                QueueRepository.enrichOrderedGuids(
                     context = ctx,
                     guids = rotatedGuids,
                     currentGuid = currentGuid,
@@ -1426,7 +1126,7 @@ object PlaybackStateStore {
             }
             var fallbackHistory: List<QueueTrackItem>? = null
             val queueItems: List<QueueTrackItem> = nativeItems.ifEmpty {
-                val resolved = LyricResolver.resolveQueueAndHistory(
+                val resolved = QueueRepository.resolveQueueAndHistory(
                     context = ctx,
                     currentGuid = currentGuid,
                     livePType = livePType,
@@ -1445,7 +1145,7 @@ object PlaybackStateStore {
                 }
             }
             val historyItems = if (includeHistory) {
-                fallbackHistory ?: LyricResolver.queryHistoryMerged(ctx, currentGuid, memHistory)
+                fallbackHistory ?: QueueRepository.queryHistoryMerged(ctx, currentGuid, memHistory)
             } else {
                 null
             }
@@ -1469,29 +1169,65 @@ object PlaybackStateStore {
         val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
         val mpCls = findNeutronMPClass(service?.javaClass?.classLoader)
         val curGuid = snapshot.guid
-        queueExecutor.execute {
+        libraryExecutor.execute {
             if (mpCls == null) {
                 onLoaded(emptyList())
                 return@execute
             }
             val items = if (path == null) {
-                LyricResolver.browseTabRoot(mpCls, ctx, tab, curGuid)
+                NeutronLibraryBrowser.browseTabRoot(mpCls, ctx, tab, curGuid)
             } else {
-                LyricResolver.browseMlibPath(mpCls, ctx, path, curGuid)
+                NeutronLibraryBrowser.browseMlibPath(mpCls, ctx, path, curGuid)
             }
             onLoaded(items)
         }
     }
 
-    fun playLibraryTrack(item: LibraryBrowseItem) {
+    private fun BrowsePlayOrderPlan.matchesContainer(pType: Int, pGuid: Long): Boolean =
+        BrowseQueueOrderPlanner.containersMatch(pType, pGuid, containerType, containerGuid)
+
+    // 调用方持有 pendingLinearOrderLock。类型 9 和 10 是同一容器的两种表示。
+    private fun lastOverlayOrderMatches(pType: Int, pGuid: Long): Boolean {
+        val key = lastOverlaySortedContainerKey ?: return false
+        return if (pType in 9..10) key == "9:$pGuid" || key == "10:$pGuid" else key == "$pType:$pGuid"
+    }
+
+    private fun observeBrowseContainer(pType: Int, pGuid: Long, gen: Long) {
+        synchronized(pendingLinearOrderLock) {
+            if (gen != browseOrderGen.get()) return
+            val previous = lastObservedBrowseContainer
+            lastObservedBrowseContainer = pType to pGuid
+            // 宿主可能仍在构建新队列。再次读到上一容器时，保留新点播的等待计划。
+            if (previous != null &&
+                BrowseQueueOrderPlanner.containersMatch(pType, pGuid, previous.first, previous.second)
+            ) return
+            if (pendingLinearOrder?.matchesContainer(pType, pGuid) == false ||
+                (lastOverlaySortedContainerKey != null && !lastOverlayOrderMatches(pType, pGuid))
+            ) {
+                pendingLinearOrder = null
+                lastOverlaySortedContainerKey = null
+                prefetchedLiveQueue = null
+                browseOrderGen.incrementAndGet()
+            }
+        }
+    }
+
+    fun playLibraryTrack(item: LibraryBrowseItem, orderPlan: BrowsePlayOrderPlan? = null) {
         val service = serviceRef?.get() ?: return
         val mpCls = findNeutronMPClass(service.javaClass.classLoader) ?: return
         val mediaId = item.playMediaId.takeIf { it.isNotBlank() } ?: return
-        val newPType = LyricResolver.PTYPE_REGEX.find(mediaId)?.groupValues?.get(1)?.toIntOrNull()
-            ?: item.containerType
-        val newPGuid = LyricResolver.PGUID_REGEX.find(mediaId)?.groupValues?.get(1)?.toLongOrNull()
-            ?: item.containerGuid
+        val (newPType, newPGuid) = BrowseQueueOrderPlanner.resolveContainerIdentity(item)
         val newKey = if (newPType > 0) "$newPType:$newPGuid" else ""
+        val gen: Long
+        val planToApply: BrowsePlayOrderPlan?
+        synchronized(pendingLinearOrderLock) {
+            gen = browseOrderGen.incrementAndGet()
+            prefetchedLiveQueue = null
+            val wasOverlaySorted = lastOverlayOrderMatches(newPType, newPGuid)
+            if (!wasOverlaySorted) lastOverlaySortedContainerKey = null
+            pendingLinearOrder = orderPlan?.takeUnless { it.sortMode == BrowseSortMode.NEUTRON_DEFAULT }
+            planToApply = orderPlan?.takeIf { it.sortMode != BrowseSortMode.NEUTRON_DEFAULT || wasOverlaySorted }
+        }
         synchronized(shuffleLock) {
             if (newKey.isNotEmpty() && newKey != lockedShuffleContainerKey) {
                 lockedShuffleGuids.clear()
@@ -1502,11 +1238,114 @@ object PlaybackStateStore {
         val block = Runnable {
             runCatching {
                 XposedHelpers.callStaticMethod(mpCls, "APPMlibTreeLeaf", mediaId, "play")
+            }.onSuccess {
+                if (planToApply != null && HookEntry.isNativeHookReady()) {
+                    scheduleBrowseOrderApply(planToApply, gen, attempt = 0, isPostVerify = false)
+                }
             }.onFailure {
+                synchronized(pendingLinearOrderLock) {
+                    if (gen == browseOrderGen.get()) pendingLinearOrder = null
+                }
                 XposedBridge.log("$TAG: playLibraryTrack failed for $mediaId: ${it.message}")
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
+    }
+
+    private fun scheduleBrowseOrderApply(
+        plan: BrowsePlayOrderPlan,
+        gen: Long,
+        attempt: Int,
+        isPostVerify: Boolean
+    ) {
+        val delay = if (isPostVerify) BROWSE_ORDER_VERIFY_DELAY_MS else BROWSE_ORDER_POLL_DELAYS_MS[attempt]
+        mainHandler.postDelayed({
+            queueExecutor.execute {
+                if (gen != browseOrderGen.get()) return@execute
+                val live = HookEntry.getLiveActiveQueue()
+                if (live == null || !plan.matchesContainer(live.pType, live.pGuid) || live.currentGuid != plan.clickedGuid) {
+                    if (!isPostVerify && attempt + 1 < BROWSE_ORDER_POLL_DELAYS_MS.size) {
+                        scheduleBrowseOrderApply(plan, gen, attempt + 1, isPostVerify = false)
+                    }
+                    return@execute
+                }
+                observeBrowseContainer(live.pType, live.pGuid, gen)
+                if (live.isShuffled || lastKnownShuffleEnabled) return@execute
+
+                // 宿主可能先公布当前曲目，再填充完整队列。
+                if (!BrowseQueueOrderPlanner.sameUniqueGuidSet(live.guids, plan.desiredGuids)) {
+                    if (!isPostVerify && attempt + 1 < BROWSE_ORDER_POLL_DELAYS_MS.size) {
+                        scheduleBrowseOrderApply(plan, gen, attempt + 1, isPostVerify = false)
+                    } else {
+                        XposedBridge.log("$TAG: browseQueueOrder container=${plan.containerKey} GUID set mismatch")
+                    }
+                    return@execute
+                }
+
+                val outcome = applyBrowseLinearOrder(plan, gen, live)
+                when (outcome) {
+                    LinearReorderOutcome.ALREADY_ORDERED,
+                    LinearReorderOutcome.REORDERED_LIS,
+                    LinearReorderOutcome.REORDERED_SEQUENTIAL_FALLBACK -> {
+                        if (outcome != LinearReorderOutcome.ALREADY_ORDERED) notifyQueueInvalidated()
+                        if (!isPostVerify && plan.sortMode != BrowseSortMode.NEUTRON_DEFAULT) {
+                            scheduleBrowseOrderApply(plan, gen, attempt = 0, isPostVerify = true)
+                        }
+                    }
+                    LinearReorderOutcome.ABORTED_MOVE_FAILED,
+                    LinearReorderOutcome.FAILED_VERIFY_MISMATCH -> notifyQueueInvalidated()
+                    else -> Unit
+                }
+            }
+        }, delay)
+    }
+
+    private fun applyBrowseLinearOrder(
+        plan: BrowsePlayOrderPlan,
+        gen: Long,
+        initialQueue: LiveActiveQueue? = null
+    ): LinearReorderOutcome {
+        val started = SystemClock.elapsedRealtime()
+        val outcome = BrowseQueueOrderPlanner.applyLinearOrder(
+            desiredGuids = plan.desiredGuids,
+            expectedType = plan.containerType,
+            expectedGuid = plan.containerGuid,
+            currentQueueProvider = { HookEntry.getLiveActiveQueue() },
+            containerCheck = { HookEntry.getLiveActiveContainer() },
+            isCancelled = { gen != browseOrderGen.get() },
+            moveBatch = HookEntry::applyLinearQueueMoves,
+            initialQueue = initialQueue
+        )
+        XposedBridge.log(
+            "$TAG: browseQueueOrder container=${plan.containerKey} sort=${plan.sortMode} outcome=$outcome" +
+                " count=${plan.desiredGuids.size} took ${SystemClock.elapsedRealtime() - started}ms"
+        )
+        when (outcome) {
+            LinearReorderOutcome.ALREADY_ORDERED,
+            LinearReorderOutcome.REORDERED_LIS,
+            LinearReorderOutcome.REORDERED_SEQUENTIAL_FALLBACK -> {
+                val latest = HookEntry.getLiveActiveQueue()
+                synchronized(pendingLinearOrderLock) {
+                    if (gen != browseOrderGen.get()) return LinearReorderOutcome.ABORTED_CANCELLED
+                    lastOverlaySortedContainerKey = plan.containerKey.takeUnless {
+                        plan.sortMode == BrowseSortMode.NEUTRON_DEFAULT
+                    }
+                    prefetchedLiveQueue = latest?.takeIf {
+                        !it.isShuffled && plan.matchesContainer(it.pType, it.pGuid)
+                    }
+                    prefetchedLiveQueueAtMs = SystemClock.elapsedRealtime()
+                }
+            }
+            LinearReorderOutcome.ABORTED_MOVE_FAILED,
+            LinearReorderOutcome.FAILED_VERIFY_MISMATCH -> {
+                // 失败可能发生在部分移动之后，清掉旧缓存，让界面读取宿主实际顺序。
+                synchronized(pendingLinearOrderLock) {
+                    if (gen == browseOrderGen.get()) prefetchedLiveQueue = null
+                }
+            }
+            else -> Unit
+        }
+        return outcome
     }
 
     fun reorderActiveQueueTrack(
@@ -1517,6 +1356,11 @@ object PlaybackStateStore {
         pTypeOverride: Int = 0,
         pGuidOverride: Long = 0L
     ) {
+        synchronized(pendingLinearOrderLock) {
+            browseOrderGen.incrementAndGet()
+            pendingLinearOrder = null
+            prefetchedLiveQueue = null
+        }
         val service = serviceRef?.get()
         val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
         queueExecutor.execute {
@@ -1536,7 +1380,7 @@ object PlaybackStateStore {
                 } else {
                     updatedDisplayOrderGuids
                 }
-                LyricResolver.persistPlaylistTrackOrder(ctx, effType, effGuid, persistGuids)
+                QueueRepository.persistPlaylistTrackOrder(ctx, effType, effGuid, persistGuids)
             }
             XposedBridge.log("$TAG: reorderActiveQueueTrack from=$fromGuid to=$toGuid after=$placeAfter moved=$moved")
         }
@@ -1578,6 +1422,10 @@ object PlaybackStateStore {
     }
 
     fun playQueueTrack(item: QueueTrackItem, queueList: List<QueueTrackItem>) {
+        synchronized(pendingLinearOrderLock) {
+            browseOrderGen.incrementAndGet()
+            prefetchedLiveQueue = null
+        }
         val service = serviceRef?.get() ?: return
         val cl = service.javaClass.classLoader
         val mpCls = findNeutronMPClass(cl)

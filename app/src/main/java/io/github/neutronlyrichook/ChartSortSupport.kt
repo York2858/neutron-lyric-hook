@@ -91,8 +91,8 @@ class ChartSortData private constructor(
 
     fun rankFor(artist: String, album: String): Int? {
         if (entries.isEmpty()) return null
-        keyRanks[chartAlbumKey(artist, album)]?.let { return it }
         val albumKey = normalizeChartAlbum(album)
+        keyRanks["${normalizeChartArtist(artist)}|$albumKey"]?.let { return it }
         if (albumKey.isEmpty()) return null
         return albumRanks[albumKey]
     }
@@ -141,7 +141,7 @@ class ChartSortData private constructor(
     }
 }
 
-private fun compareChartDiscTrack(a: LibraryBrowseItem, b: LibraryBrowseItem): Int {
+internal fun compareDiscTrack(a: LibraryBrowseItem, b: LibraryBrowseItem): Int {
     val da = if (a.discNr > 0) a.discNr else Int.MAX_VALUE
     val db = if (b.discNr > 0) b.discNr else Int.MAX_VALUE
     if (da != db) return da.compareTo(db)
@@ -173,9 +173,13 @@ internal fun sortBrowseItemsByChart(
         fallbackIndex[item] ?: Int.MAX_VALUE
 
     val ranks = IdentityHashMap<LibraryBrowseItem, Int>(items.size)
+    val albumRankCache = HashMap<Pair<String, String>, Int>()
     for (item in items) {
         if (item.isGroup) continue
-        chart.rankFor(item.subtitle, item.album)?.let { ranks[item] = it }
+        val rank = albumRankCache.getOrPut(item.subtitle to item.album) {
+            chart.rankFor(item.subtitle, item.album) ?: Int.MAX_VALUE
+        }
+        if (rank != Int.MAX_VALUE) ranks[item] = rank
     }
 
     return items.sortedWith { a, b ->
@@ -187,7 +191,7 @@ internal fun sortBrowseItemsByChart(
         val cmp = when {
             ra != null && rb != null -> {
                 var c = if (descending) rb.compareTo(ra) else ra.compareTo(rb)
-                if (c == 0) c = compareChartDiscTrack(a, b)
+                if (c == 0) c = compareDiscTrack(a, b)
                 if (c == 0) c = fallbackOf(a).compareTo(fallbackOf(b))
                 c
             }
