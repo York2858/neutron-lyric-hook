@@ -380,6 +380,11 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
 
         rootView = object : FrameLayout(activity) {
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus) postOnAnimation { alignLyricsOnOpen() }
+            }
+
             override fun onConfigurationChanged(newConfig: Configuration) {
                 super.onConfigurationChanged(newConfig)
                 val land = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -1595,15 +1600,6 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 setActivePage(currentPage, animate = false)
                 updateHeroCoverPlayScale(currentSnapshot.isPlaying, animate = false)
                 updateLiveProgressAndHighlight(allowScroll = true)
-                lyricListView.post {
-                    if (dialog.isShowing) {
-                        if (lyricListView.height > 0) {
-                            applyLyricViewportPadding(lyricListView.height)
-                        }
-                        applyPerspectiveTransform()
-                        updateLiveProgressAndHighlight(allowScroll = true)
-                    }
-                }
             }
             backdropView.setPlaybackActive(active = true, playing = currentSnapshot.isPlaying)
             updateCoverVideoActivity()
@@ -1613,6 +1609,20 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             restartTickerIfNeeded()
         } else {
             dismissDialogOnly()
+        }
+    }
+
+    // The first window focus change can reset ListView's initial selection. Check after
+    // touch mode and insets have settled, even when playback is paused and no tick follows.
+    private fun alignLyricsOnOpen() {
+        if (!dialog.isShowing || !lyricListView.isShown || isManualScrolling ||
+            SystemClock.uptimeMillis() < userScrollingUntilMs
+        ) return
+        val target = activeFocusAdapterPos
+        if (target !in 0 until adapter.count) return
+        val row = lyricListView.getChildAt(target - lyricListView.firstVisiblePosition)
+        if (row == null || row.bottom <= 0 || row.top >= lyricListView.height) {
+            scrollToLineAnchored(target, smooth = false)
         }
     }
 

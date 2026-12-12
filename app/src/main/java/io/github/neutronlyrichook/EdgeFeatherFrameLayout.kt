@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RenderEffect
+import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
 import android.view.MotionEvent
@@ -19,9 +20,7 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/**
- * Exact Halcyon `MiniLyricsEdgeFeather` matching `miniLyricsEdgeFeather(16.dp, 16.dp)`.
- */
+/** Fade and soften only the top and bottom edges of the scrolling content. */
 class EdgeFeatherFrameLayout(
     context: Context,
     private val topEdgeDp: Float = 16f,
@@ -35,6 +34,9 @@ class EdgeFeatherFrameLayout(
     private var currentBottomFeatherDp: Float = bottomEdgeDp
     private var currentBottomClearPx: Float = 0f
     private var clearZoneAnimator: ValueAnimator? = null
+    private val edgeShader = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        runCatching { RuntimeShader(EDGE_SHADER) }.getOrNull()
+    } else null
     var onTouchObserver: ((MotionEvent) -> Unit)? = null
 
     init {
@@ -105,6 +107,11 @@ class EdgeFeatherFrameLayout(
         val botFrac = (bottomFeatherPx / h).coerceIn(0.005f, min(0.24f, maxFeatherFrac))
         val botFadeStart = (botFadeEnd - botFrac).coerceAtLeast(topFrac + 0.01f)
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            setRenderEffect(createEdgeRenderEffect(h, topFrac, botFadeStart, botFadeEnd, 2.8f * density))
+            return
+        }
+
         val shaderPositions = if (botFadeEnd < 0.999f) {
             floatArrayOf(0f, topFrac, botFadeStart, botFadeEnd, 1f)
         } else {
@@ -116,18 +123,6 @@ class EdgeFeatherFrameLayout(
             intArrayOf(Color.TRANSPARENT, Color.WHITE, Color.WHITE, Color.TRANSPARENT)
         }
         maskPaint.shader = LinearGradient(0f, 0f, 0f, h, shaderColors, shaderPositions, Shader.TileMode.CLAMP)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            setRenderEffect(
-                createEdgeRenderEffect(
-                    height = h,
-                    topFrac = topFrac,
-                    botFadeStart = botFadeStart,
-                    botFadeEnd = botFadeEnd,
-                    radius = 2.8f * density
-                )
-            )
-        }
     }
 
     override fun dispatchDraw(canvas: Canvas) {
@@ -152,6 +147,12 @@ class EdgeFeatherFrameLayout(
         botFadeEnd: Float,
         radius: Float
     ): RenderEffect {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && edgeShader != null) {
+            edgeShader.setFloatUniform("edges", topFrac * height, botFadeStart * height, botFadeEnd * height)
+            edgeShader.setFloatUniform("stepPx", radius * 1.414214f)
+            return RenderEffect.createRuntimeShaderEffect(edgeShader, "content")
+        }
+
         fun buildMask(soft: Boolean): RenderEffect {
             val positions = ArrayList<Float>(20)
             val colors = ArrayList<Int>(20)
@@ -189,5 +190,30 @@ class EdgeFeatherFrameLayout(
         val crispEdges = RenderEffect.createBlendModeEffect(input, buildMask(false), BlendMode.DST_IN)
         val blurredEdges = RenderEffect.createBlendModeEffect(blurred, buildMask(true), BlendMode.DST_IN)
         return RenderEffect.createBlendModeEffect(crispEdges, blurredEdges, BlendMode.PLUS)
+    }
+
+    private companion object {
+        // Match the two mask weights in one pass. The center needs only one texture read.
+        // Approximate the Gaussian inside the narrow fades with a 3x3 binomial kernel.
+        const val EDGE_SHADER = """
+            uniform shader content;
+            uniform float3 edges;
+            uniform float stepPx;
+
+            half4 main(float2 p) {
+                if (p.y >= edges.z) return half4(0);
+                half4 center = content.eval(p);
+                if (p.y >= edges.x && p.y <= edges.y) return center;
+                float a = smoothstep(0.0, edges.x, p.y) * (1.0 - smoothstep(edges.y, edges.z, p.y));
+                float2 dx = float2(stepPx, 0.0);
+                float2 dy = float2(0.0, stepPx);
+                half4 sides = content.eval(p - dx) + content.eval(p + dx)
+                            + content.eval(p - dy) + content.eval(p + dy);
+                half4 corners = content.eval(p - dx - dy) + content.eval(p + dx - dy)
+                              + content.eval(p - dx + dy) + content.eval(p + dx + dy);
+                half4 soft = center * 0.25 + sides * 0.125 + corners * 0.0625;
+                return mix(soft, center, a) * a;
+            }
+        """
     }
 }
