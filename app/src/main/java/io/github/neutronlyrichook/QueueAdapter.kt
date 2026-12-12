@@ -169,6 +169,7 @@ internal class QueueAdapter(
             val cover = RoundedCoverView(activity, cornerRadiusDp = 5f, elevationDp = 2f, strokeWidthDp = 1f)
             val groupBadge = TextView(activity).apply {
                 gravity = Gravity.CENTER
+                foregroundGravity = Gravity.CENTER
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -204,6 +205,11 @@ internal class QueueAdapter(
             }
             textCol.addView(titleTv)
             textCol.addView(artistTv)
+            val playCount = TextView(activity).apply {
+                typeface = assets.sfMedium
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                maxLines = 1
+            }
             val dragHandle = HalcyonVectorIconView(activity, assets, "ic_nowplaying_drag_handle", 22f, 22f)
             val chevron = TextView(activity).apply {
                 text = "›"
@@ -215,10 +221,11 @@ internal class QueueAdapter(
 
             rowView.addView(thumbBox, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(14) })
             rowView.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) })
+            rowView.addView(playCount, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             rowView.addView(dragHandle, LinearLayout.LayoutParams(dp(24), dp(24)))
             rowView.addView(chevron, LinearLayout.LayoutParams(dp(24), dp(24)))
 
-            holder = QueueRowHolder(cover, groupBadge, titleTv, artistTv, dragHandle, chevron, 0L, null)
+            holder = QueueRowHolder(cover, groupBadge, titleTv, artistTv, playCount, dragHandle, chevron, 0L, null)
             rowView.tag = holder
         } else {
             rowView = convertView as LinearLayout
@@ -232,14 +239,25 @@ internal class QueueAdapter(
         holder.pendingCoverTask?.let(queueCoverExecutor::remove)
         holder.pendingCoverTask = null
         holder.coverGeneration++
+        val count = (displayRow as? QueueDisplayRow.TrackRow)?.browseItem?.playCount
+        holder.playCount.visibility = if (count == null) View.GONE else View.VISIBLE
+        if (count != null) {
+            holder.playCount.text = "$count 次"
+            holder.playCount.setTextColor(HalcyonPalette.withAlpha(contentColor, 0.65f))
+        }
 
         when (displayRow) {
             is QueueDisplayRow.GroupRow -> {
                 val gItem = displayRow.item
                 holder.cover.visibility = View.GONE
                 holder.groupBadge.visibility = View.VISIBLE
-                holder.groupBadge.text = groupGlyph(gItem)
-                holder.groupBadge.setTextColor(HalcyonPalette.withAlpha(contentColor, 0.88f))
+                val tint = HalcyonPalette.withAlpha(contentColor, 0.88f)
+                val icon = BpmCatalog.scene(gItem.browsePath)?.let {
+                    assets.getTintedDrawable("ic_bpm_${it.id}", tint)
+                }
+                holder.groupBadge.foreground = icon
+                holder.groupBadge.text = if (icon == null) groupGlyph(gItem) else ""
+                holder.groupBadge.setTextColor(tint)
                 val artFile = gItem.iconPath?.takeIf { it.startsWith("/") }
                 if (artFile != null) {
                     val thumbKey = gItem.browsePath.hashCode().toLong()
@@ -323,6 +341,7 @@ private class QueueRowHolder(
     val groupBadge: TextView,
     val title: TextView,
     val artist: TextView,
+    val playCount: TextView,
     val dragHandle: HalcyonVectorIconView,
     val chevron: TextView,
     @Volatile var coverGeneration: Long,

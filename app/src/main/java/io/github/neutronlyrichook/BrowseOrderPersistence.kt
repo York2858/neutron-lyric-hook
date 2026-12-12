@@ -11,10 +11,11 @@ import java.io.FileNotFoundException
 internal class BrowseSortPreferences(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("neutron_browse_sort", Context.MODE_PRIVATE)
 
-    fun selected(tab: QueueTab): BrowseSortMode = read(tab.name)
+    fun selected(tab: QueueTab): BrowseSortMode =
+        read(tab.name).takeIf { it.availableIn(tab) } ?: BrowseSortMode.NEUTRON_DEFAULT
 
     fun fallback(tab: QueueTab): BrowseSortMode =
-        read("${tab.name}_fallback").takeUnless { it.isChart } ?: BrowseSortMode.NEUTRON_DEFAULT
+        read("${tab.name}_fallback").takeIf { !it.isChart && it.availableIn(tab) } ?: BrowseSortMode.NEUTRON_DEFAULT
 
     fun select(tab: QueueTab, mode: BrowseSortMode) {
         prefs.edit().apply {

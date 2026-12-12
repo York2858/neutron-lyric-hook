@@ -35,7 +35,7 @@ internal object QueueRepository {
         if (guid == 0L) return null
         val dbFile = resolveDbFile(null) ?: return null
         return try {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            LibrarySnapshot.open(dbFile).use { db ->
                 db.rawQuery(
                     """
                     SELECT d.path, m.filename
@@ -63,7 +63,7 @@ internal object QueueRepository {
     fun findQueueTracks(currentGuid: Long, plistPosRaw: String?): List<QueueTrackItem> {
         val dbFile = resolveDbFile(null) ?: return emptyList()
         return try {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            LibrarySnapshot.open(dbFile).use { db ->
                 val rawPos = plistPosRaw?.takeIf { it.isNotBlank() }
                     ?: db.rawQuery(
                         "SELECT data FROM settings WHERE name = 'SETTING__PLIST_POS' LIMIT 1",
@@ -175,7 +175,7 @@ internal object QueueRepository {
         val dbFile = resolveDbFile(null) ?: return emptyList()
         val capped = limit.coerceIn(1, 80)
         return try {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            LibrarySnapshot.open(dbFile).use { db ->
                 val guids = ArrayList<Long>(capped + 10)
                 db.rawQuery(
                     "SELECT guid FROM plist_recently_played_v2 GROUP BY guid ORDER BY MAX(timestamp) DESC LIMIT ?",
@@ -217,7 +217,7 @@ internal object QueueRepository {
         }
         val dbFile = resolveDbFile(null) ?: return emptyMap()
         return runCatching {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            LibrarySnapshot.open(dbFile).use { db ->
                 enrichTrackDetailsFromDb(db, cleanGuids)
             }
         }.getOrDefault(emptyMap())
@@ -432,11 +432,7 @@ internal object QueueRepository {
 
         var sharedDb: SQLiteDatabase? = null
         fun openDbOnce(): SQLiteDatabase {
-            return sharedDb ?: SQLiteDatabase.openDatabase(
-                dbFile.absolutePath,
-                null,
-                SQLiteDatabase.OPEN_READONLY
-            ).also { sharedDb = it }
+            return sharedDb ?: LibrarySnapshot.open(dbFile).also { sharedDb = it }
         }
 
         return try {
@@ -534,7 +530,7 @@ internal object QueueRepository {
     ): List<QueueTrackItem> {
         val dbFile = resolveDbFile(context) ?: return memHistory.take(30)
         return runCatching {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            LibrarySnapshot.open(dbFile).use { db ->
                 buildMergedHistoryWithDb(db, currentGuid, memHistory)
             }
         }.getOrDefault(memHistory.take(30))
@@ -564,7 +560,7 @@ internal object QueueRepository {
             val dbFile = resolveDbFile(context)
             if (dbFile != null) {
                 val loaded = runCatching {
-                    SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    LibrarySnapshot.open(dbFile).use { db ->
                         enrichTrackDetailsFromDb(db, missing)
                     }
                 }.getOrDefault(emptyMap())
@@ -596,6 +592,12 @@ internal object QueueRepository {
     fun persistPlaylistTrackOrder(context: Context?, pType: Int, pGuid: Long, orderedGuids: List<Long>) {
         if ((pType != 2 && pType != 7) || pGuid == 0L || orderedGuids.isEmpty()) return
         val dbFile = resolveDbFile(context) ?: return
+        LibrarySnapshot.persistOrder(pType, pGuid) {
+            saveOrder(dbFile, pType, pGuid, orderedGuids)
+        }
+    }
+
+    private fun saveOrder(dbFile: File, pType: Int, pGuid: Long, orderedGuids: List<Long>) {
         runCatching {
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
                 db.beginTransaction()

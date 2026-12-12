@@ -48,3 +48,33 @@ desktop.ini
 
 # Legacy unused native directory (active C++ source is under app/src/main/cpp)
 /native/
+
+# Local verification output
+/.tmp/
+/screenshots/
+/test-results/
+/diagnostics/
+/reports/
+/adb-*.txt
+/ui*.xml
+*.har
+
+# Local credentials and settings
+!.env.example
+!.env.sample
+!.env.template
+key.properties
+*.pfx
+*.key
+*.p8
+*.private.pem
+*-key.pem
+*_key.pem
+private*.pem
+/secrets/
+secrets.properties
+secrets.json
+credentials.json
+cookies.txt
+/.claude/
+/.codex/

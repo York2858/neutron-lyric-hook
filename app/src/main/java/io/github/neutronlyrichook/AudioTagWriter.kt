@@ -13,7 +13,65 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 
+internal data class AnalysisTags(val bpm: Int?, val linearGain: Float,
+    val peak: Double? = null, val reference: Double? = null,
+    val albumGain: Double? = null, val albumPeak: Double? = null
+) {
+    init { require(bpm == null || bpm in 1..65535) }
+
+    val trackGain: String? = linearGain.takeIf { it.isFinite() && it > 0f }?.let {
+        String.format(java.util.Locale.ROOT, "%+.2f dB", 20.0 * kotlin.math.log10(it.toDouble()))
+    }
+
+    val replayGain = buildMap {
+        val gain = trackGain ?: return@buildMap
+        fun format(pattern: String, v: Double) = String.format(java.util.Locale.ROOT, pattern, v)
+        put("REPLAYGAIN_TRACK_GAIN", gain)
+        peak?.let { put("REPLAYGAIN_TRACK_PEAK", format("%.8f", it)) }
+        reference?.let { put("REPLAYGAIN_REFERENCE_LOUDNESS", format("%.2f LUFS", it)) }
+        albumGain?.let { put("REPLAYGAIN_ALBUM_GAIN", format("%+.2f dB", it)) }
+        albumPeak?.let { put("REPLAYGAIN_ALBUM_PEAK", format("%.8f", it)) }
+    }
+}
+
+// File timestamps can be restored asynchronously after a successful rename.
+internal class AnalysisSource(file: File) {
+    private val length = file.length()
+    private val hash = digest(file)
+
+    private fun digest(file: File): ByteArray {
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(256 * 1024)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                sha.update(buffer, 0, n)
+            }
+        }
+        return sha.digest()
+    }
+
+    fun verify(file: File) {
+        if (file.length() != length || !hash.contentEquals(digest(file))) throw SourceChanged()
+    }
+
+    class SourceChanged : java.io.IOException("Audio file changed during analysis")
+}
+
 object AudioTagWriter {
+
+    internal fun writeAnalysis(file: File, tags: AnalysisTags, source: AnalysisSource = AnalysisSource(file)): Boolean = synchronized(writeLock) {
+        if (tags.bpm == null && tags.trackGain == null) return@synchronized false
+        if (!file.isFile || !file.canWrite()) return@synchronized false
+        when (file.extension.lowercase()) {
+            "m4a", "m4b", "mp4", "alac" -> writeMp4Tags(file, null, null, tags, source)
+            "mp3" -> writeId3v2Tags(file, null, null, tags, source)
+            "flac" -> writeFlacTags(file, null, null, tags, source)
+            else -> false
+        }
+    }
+
     private const val TAG = "NeutronLyricHook"
     private val writerExecutor = Executors.newSingleThreadExecutor()
     private val writeLock = Any()
@@ -86,7 +144,7 @@ object AudioTagWriter {
 
     private data class FlacBlock(val type: Int, val data: ByteArray)
 
-    private fun writeFlacTags(file: File, rating: Int?, lyrics: String?): Boolean {
+    private fun writeFlacTags(file: File, rating: Int?, lyrics: String?, analysis: AnalysisTags? = null, source: AnalysisSource? = null): Boolean {
         val totalLen = file.length()
         if (totalLen < 8L) return false
 
@@ -121,8 +179,10 @@ object AudioTagWriter {
         val updatedVorbisPayload = buildFlacVorbisComment(
             existing = if (vorbisIdx >= 0) blocks[vorbisIdx].data else null,
             rating = rating,
-            lyrics = lyrics
+            lyrics = lyrics,
+            analysis = analysis
         )
+        if (updatedVorbisPayload.size > 0xffffff) return false
 
         val nonPadding = ArrayList<FlacBlock>()
         for ((idx, b) in blocks.withIndex()) {
@@ -137,7 +197,7 @@ object AudioTagWriter {
         // Check if we can rewrite metadata region in-place without moving audio frames
         val canFitInPlace = requiredMetaPayloadAndHeaders == availableMetaRegion ||
             requiredMetaPayloadAndHeaders + 4L <= availableMetaRegion
-        if (canFitInPlace) {
+        if (canFitInPlace && analysis == null) {
             val out = ByteArrayOutputStream(availableMetaRegion.toInt())
             out.write("fLaC".toByteArray(StandardCharsets.US_ASCII))
             val paddingNeeded = (availableMetaRegion - requiredMetaPayloadAndHeaders).toInt()
@@ -166,7 +226,7 @@ object AudioTagWriter {
             writeFlacBlock(out, b.type, b.data, isLast = false)
         }
         writeFlacBlock(out, 1, ByteArray(4096), isLast = true)
-        return rewriteWithPrefix(file, audioStart, out.toByteArray())
+        return rewriteWithPrefix(file, audioStart, out.toByteArray(), source)
     }
 
     private fun writeFlacBlock(out: ByteArrayOutputStream, type: Int, payload: ByteArray, isLast: Boolean) {
@@ -178,21 +238,26 @@ object AudioTagWriter {
         out.write(payload)
     }
 
-    private fun buildFlacVorbisComment(existing: ByteArray?, rating: Int?, lyrics: String?): ByteArray {
+    private fun buildFlacVorbisComment(existing: ByteArray?, rating: Int?, lyrics: String?, analysis: AnalysisTags?): ByteArray {
         var vendor = "NeutronMP".toByteArray(StandardCharsets.UTF_8)
         val comments = ArrayList<String>()
 
+        if (existing != null && analysis != null) require(existing.size >= 8)
         if (existing != null && existing.size >= 8) {
             val buf = ByteBuffer.wrap(existing).order(ByteOrder.LITTLE_ENDIAN)
             val vLen = buf.int
+            if (analysis != null) require(vLen in 0..existing.size - 8)
             if (vLen >= 0 && vLen <= existing.size - 8) {
                 vendor = ByteArray(vLen)
                 buf.get(vendor)
                 val count = buf.int
+                if (analysis != null) require(count in 0..10000)
                 if (count in 0..10000) {
                     for (i in 0 until count) {
+                        if (analysis != null) require(buf.remaining() >= 4)
                         if (buf.remaining() < 4) break
                         val cLen = buf.int
+                        if (analysis != null) require(cLen in 0..buf.remaining())
                         if (cLen < 0 || cLen > buf.remaining()) break
                         val cBytes = ByteArray(cLen)
                         buf.get(cBytes)
@@ -200,6 +265,8 @@ object AudioTagWriter {
                         val key = str.substringBefore('=').uppercase()
                         if (rating != null && (key == "RATING" || key.startsWith("RATING:"))) continue
                         if (lyrics != null && (key == "LYRICS" || key == "SYNCEDLYRICS" || key == "UNSYNCEDLYRICS")) continue
+                        if (analysis?.bpm != null && key == "BPM") continue
+                        if (analysis?.replayGain?.containsKey(key) == true) continue
                         comments.add(str)
                     }
                 }
@@ -214,6 +281,8 @@ object AudioTagWriter {
         }
 
         val out = ByteArrayOutputStream()
+        analysis?.bpm?.let { comments.add("BPM=$it") }
+        analysis?.replayGain?.forEach { (key, value) -> comments.add("$key=$value") }
         writeLeInt(out, vendor.size)
         out.write(vendor)
         writeLeInt(out, comments.size)
@@ -229,7 +298,7 @@ object AudioTagWriter {
     // MP3 / ID3v2: POPM frame ("NeutronMP\0" + rating byte + 4-byte playcount)
     // -------------------------------------------------------------------------
 
-    private fun writeId3v2Tags(file: File, rating: Int?, lyrics: String?): Boolean {
+    private fun writeId3v2Tags(file: File, rating: Int?, lyrics: String?, analysis: AnalysisTags? = null, source: AnalysisSource? = null): Boolean {
         val len = file.length()
         val hasId3 = RandomAccessFile(file, "r").use { raf ->
             if (len < 10L) false else {
@@ -240,10 +309,11 @@ object AudioTagWriter {
         }
 
         if (!hasId3) {
-            if ((rating == null || rating <= 0) && lyrics == null) return true
+            if ((rating == null || rating <= 0) && lyrics == null && analysis == null) return true
             val frames = ByteArrayOutputStream()
             if (rating != null && rating > 0) frames.write(buildPopmFrame(majorVersion = 3, rating = rating))
             if (lyrics != null) frames.write(buildUsltFrame(majorVersion = 3, lyrics = lyrics))
+            analysis?.let { appendAnalysisFrames(frames, 3, it) }
             val frameBytes = frames.toByteArray()
             val tagBodySize = frameBytes.size + 1024
             val out = ByteArrayOutputStream(10 + tagBodySize)
@@ -254,7 +324,7 @@ object AudioTagWriter {
             writeSynchsafeInt(out, tagBodySize)
             out.write(frameBytes)
             out.write(ByteArray(1024))
-            return rewriteWithPrefix(file, 0L, out.toByteArray())
+            return rewriteWithPrefix(file, 0L, out.toByteArray(), source)
         }
 
         val hdr = ByteArray(10)
@@ -273,7 +343,7 @@ object AudioTagWriter {
                 ((hdr[7].toInt() and 0x7F) shl 14) or
                 ((hdr[8].toInt() and 0x7F) shl 7) or
                 (hdr[9].toInt() and 0x7F)
-            if (oldTagSize < 0 || 10L + oldTagSize > len) return false
+            if (oldTagSize < 0 || 10L + oldTagSize > len || oldTagSize > 64 * 1024 * 1024) return false
             oldTagBytes = ByteArray(oldTagSize)
             raf.readFully(oldTagBytes)
         }
@@ -283,6 +353,7 @@ object AudioTagWriter {
             return false
         }
 
+        if (analysis != null && flags != 0) return false
         var pos = 0
         val extHeaderBytes: ByteArray
         if ((flags and 0x40) != 0 && oldTagBytes.size >= 4) {
@@ -313,10 +384,26 @@ object AudioTagWriter {
             } else {
                 readBeInt(oldTagBytes, pos + 4)
             }
-            if (fSize < 0 || pos + 10 + fSize > oldTagBytes.size) {
+            if (fSize < 0 || fSize > oldTagBytes.size - pos - 10) {
                 return false
             }
-            if (frameId != "POPM" || rating == null) {
+            val replace = when {
+                frameId == "TBPM" -> analysis?.bpm != null
+                frameId == "TXXX" && analysis?.trackGain != null -> {
+                    if (oldTagBytes[pos + 9].toInt() != 0 || fSize < 2) return false
+                    val charset = when (oldTagBytes[pos + 10].toInt()) {
+                        0 -> Charsets.ISO_8859_1
+                        1 -> Charsets.UTF_16
+                        2 -> Charsets.UTF_16BE
+                        3 -> Charsets.UTF_8
+                        else -> return false
+                    }
+                    String(oldTagBytes, pos + 11, fSize - 1, charset)
+                        .substringBefore('\u0000').uppercase() in analysis.replayGain
+                }
+                else -> false
+            }
+            if (!replace && (frameId != "POPM" || rating == null)) {
                 if (frameId != "USLT" || lyrics == null) {
                     framesOut.write(oldTagBytes, pos, 10 + fSize)
                 }
@@ -331,8 +418,12 @@ object AudioTagWriter {
             framesOut.write(buildUsltFrame(majorVersion, lyrics))
         }
 
+        if (analysis != null) {
+            if ((pos until oldTagBytes.size).any { oldTagBytes[it].toInt() != 0 }) return false
+            appendAnalysisFrames(framesOut, majorVersion, analysis)
+        }
         val newFrames = framesOut.toByteArray()
-        if (newFrames.size <= oldTagSize) {
+        if (analysis == null && newFrames.size <= oldTagSize) {
             // Fast in-place rewrite inside existing ID3v2 padding
             RandomAccessFile(file, "rw").use { raf ->
                 raf.seek(10L)
@@ -352,7 +443,19 @@ object AudioTagWriter {
         writeSynchsafeInt(out, newTagBodySize)
         out.write(newFrames)
         out.write(ByteArray(1024))
-        return rewriteWithPrefix(file, 10L + oldTagSize, out.toByteArray())
+        return rewriteWithPrefix(file, 10L + oldTagSize, out.toByteArray(), source)
+    }
+
+    private fun appendAnalysisFrames(out: ByteArrayOutputStream, version: Int, tags: AnalysisTags) {
+        fun textFrame(id: String, text: String) {
+            val bytes = text.toByteArray(Charsets.ISO_8859_1)
+            out.write(id.toByteArray(Charsets.US_ASCII))
+            if (version == 4) writeSynchsafeInt(out, bytes.size + 1) else writeBeInt(out, bytes.size + 1)
+            out.write(byteArrayOf(0, 0, 0)) // flags and Latin-1 encoding
+            out.write(bytes)
+        }
+        tags.bpm?.let { textFrame("TBPM", it.toString()) }
+        tags.replayGain.forEach { (key, value) -> textFrame("TXXX", "$key\u0000$value") }
     }
 
     private fun buildPopmFrame(majorVersion: Int, rating: Int): ByteArray {
@@ -409,7 +512,7 @@ object AudioTagWriter {
 
     private data class AtomRef(val type: String, val start: Long, val size: Long, val headerSize: Int)
 
-    private fun writeMp4Tags(file: File, rating: Int?, lyrics: String?): Boolean {
+    private fun writeMp4Tags(file: File, rating: Int?, lyrics: String?, analysis: AnalysisTags? = null, source: AnalysisSource? = null): Boolean {
         val fileLen = file.length()
         if (fileLen < 16L) return false
 
@@ -419,6 +522,8 @@ object AudioTagWriter {
         val moovAtom = topAtoms.firstOrNull { it.type == "moov" } ?: return false
         val mdatAtom = topAtoms.firstOrNull { it.type == "mdat" }
 
+        if (analysis != null && (mdatAtom == null || moovAtom.headerSize != 8 ||
+                topAtoms.count { it.type == "mdat" } != 1 || topAtoms.any { it.type == "moof" })) return false
         val oldMoovSize = moovAtom.size
         if (oldMoovSize < 8L || oldMoovSize > 64L * 1024L * 1024L) return false
 
@@ -430,14 +535,16 @@ object AudioTagWriter {
 
         // Try fast in-place update inside existing moov padding (`free` atom) first!
         val moovChildren = readAtomsInBytes(oldMoov, moovAtom.headerSize, oldMoov.size)
-        val newMoov = rebuildMoovWithTags(oldMoov, moovAtom.headerSize, moovChildren, rating, lyrics)
+        if (analysis != null && (moovChildren.sumOf { it.size } + moovAtom.headerSize != oldMoovSize ||
+                moovChildren.count { it.type == "udta" } > 1)) return false
+        val newMoov = rebuildMoovWithTags(oldMoov, moovAtom.headerSize, moovChildren, rating, lyrics, analysis)
             ?: return false
 
         val freeTopRightAfterMoov = topAtoms.firstOrNull {
             it.type == "free" && it.start == moovAtom.start + moovAtom.size
         }
 
-        if (newMoov.size == oldMoov.size) {
+        if (analysis == null && newMoov.size == oldMoov.size) {
             RandomAccessFile(file, "rw").use { raf ->
                 raf.seek(moovAtom.start)
                 raf.write(newMoov)
@@ -447,7 +554,7 @@ object AudioTagWriter {
 
         // If `moov` grew or shrank but a top-level `free` atom immediately follows `moov` and can absorb delta:
         val delta = newMoov.size - oldMoov.size
-        if (freeTopRightAfterMoov != null && freeTopRightAfterMoov.size - delta >= 8L && delta < freeTopRightAfterMoov.size) {
+        if (analysis == null && freeTopRightAfterMoov != null && freeTopRightAfterMoov.size - delta >= 8L && delta < freeTopRightAfterMoov.size) {
             val newFreeSize = (freeTopRightAfterMoov.size - delta).toInt()
             RandomAccessFile(file, "rw").use { raf ->
                 raf.seek(moovAtom.start)
@@ -469,7 +576,7 @@ object AudioTagWriter {
             newMoov
         }
 
-        val tmpFile = File(file.parentFile, "${file.name}.lrc_tag_tmp")
+        val tmpFile = File.createTempFile(".neutron-", ".tmp", file.absoluteFile.parentFile)
         try {
             FileInputStream(file).use { input ->
                 FileOutputStream(tmpFile).use { output ->
@@ -481,7 +588,7 @@ object AudioTagWriter {
                     output.fd.sync()
                 }
             }
-            return replaceFileAtomically(tmpFile, file)
+            return replaceFileAtomically(tmpFile, file, source)
         } catch (t: Throwable) {
             runCatching { tmpFile.delete() }
             throw t
@@ -493,17 +600,21 @@ object AudioTagWriter {
         childrenStart: Int,
         moovChildren: List<AtomRef>,
         rating: Int?,
-        lyrics: String?
+        lyrics: String?,
+        analysis: AnalysisTags?
     ): ByteArray? {
         val udta = moovChildren.firstOrNull { it.type == "udta" }
         val newUdtaBytes = if (udta != null) {
             val udtaPayload = moovBytes.copyOfRange(udta.start.toInt() + udta.headerSize, (udta.start + udta.size).toInt())
             val udtaChildren = readAtomsInBytes(udtaPayload, 0, udtaPayload.size)
+            if (analysis != null && (udtaChildren.sumOf { it.size } != udtaPayload.size.toLong() ||
+                    udtaChildren.count { it.type == "meta" } > 1)) return null
             val meta = udtaChildren.firstOrNull { it.type == "meta" }
             val newMeta = buildMetaAtom(
                 if (meta != null) udtaPayload.copyOfRange(meta.start.toInt(), (meta.start + meta.size).toInt()) else null,
                 rating,
-                lyrics
+                lyrics,
+                analysis
             ) ?: return null
             val childrenOut = ByteArrayOutputStream()
             var wroteMeta = false
@@ -518,7 +629,7 @@ object AudioTagWriter {
             if (!wroteMeta) childrenOut.write(newMeta)
             wrapBox("udta", childrenOut.toByteArray())
         } else {
-            val newMeta = buildMetaAtom(null, rating, lyrics) ?: return null
+            val newMeta = buildMetaAtom(null, rating, lyrics, analysis) ?: return null
             wrapBox("udta", newMeta)
         }
 
@@ -564,14 +675,14 @@ object AudioTagWriter {
         return body
     }
 
-    private fun buildMetaAtom(existingMetaAtom: ByteArray?, rating: Int?, lyrics: String?): ByteArray? {
+    private fun buildMetaAtom(existingMetaAtom: ByteArray?, rating: Int?, lyrics: String?, analysis: AnalysisTags?): ByteArray? {
         val ratingStr = if (rating != null && rating > 0) (rating * 20).toString() else null
         val touchesRating = rating != null
         val touchesLyrics = lyrics != null
-        if (!touchesRating && !touchesLyrics) return existingMetaAtom
+        if (!touchesRating && !touchesLyrics && analysis == null) return existingMetaAtom
 
         if (existingMetaAtom == null) {
-            if (ratingStr == null && lyrics == null) return null
+            if (ratingStr == null && lyrics == null && analysis == null) return null
             val hdlr = ByteArrayOutputStream(33).apply {
                 write(ByteArray(4)) // version/flags
                 write(ByteArray(4)) // pre_defined
@@ -581,8 +692,9 @@ object AudioTagWriter {
                 write(0) // name null
             }.toByteArray()
             val ilstOut = ByteArrayOutputStream()
-            if (ratingStr != null) ilstOut.write(buildFreeformRatingAtom(ratingStr))
+            if (ratingStr != null) ilstOut.write(buildFreeformAtom("RATING", ratingStr))
             if (lyrics != null) ilstOut.write(buildLyricAtom(lyrics))
+            appendAnalysisAtoms(ilstOut, analysis)
             val ilst = wrapBox("ilst", ilstOut.toByteArray())
             val metaBody = ByteArrayOutputStream().apply {
                 write(ByteArray(4)) // meta version/flags
@@ -597,15 +709,21 @@ object AudioTagWriter {
         val hdrSize = if (readBeInt(existingMetaAtom, 0) == 1) 16 else 8
         if (hdrSize + 4 > existingMetaAtom.size) return null
         val metaChildren = readAtomsInBytes(existingMetaAtom, hdrSize + 4, existingMetaAtom.size)
+        if (analysis != null && (metaChildren.sumOf { it.size } + hdrSize + 4 != existingMetaAtom.size.toLong() ||
+                metaChildren.any { it.type == "keys" } || metaChildren.count { it.type == "ilst" } > 1)) return null
         val ilstRef = metaChildren.firstOrNull { it.type == "ilst" }
         val newIlst = if (ilstRef != null) {
             val ilstStart = ilstRef.start.toInt()
             val ilstEnd = (ilstRef.start + ilstRef.size).toInt()
             val items = readAtomsInBytes(existingMetaAtom, ilstStart + ilstRef.headerSize, ilstEnd)
+            if (analysis != null && items.sumOf { it.size } + ilstRef.headerSize != ilstRef.size) return null
             val ilstOut = ByteArrayOutputStream()
             for (item in items) {
                 val itemBytes = existingMetaAtom.copyOfRange(item.start.toInt(), (item.start + item.size).toInt())
-                if (touchesRating && item.type == "----" && isFreeformItunesRatingAtom(itemBytes, item.headerSize)) {
+                if (analysis?.bpm != null && item.type == "tmpo") continue
+                if (analysis?.trackGain != null && item.type == "----" &&
+                    analysis.replayGain.keys.any { isFreeformItunesAtom(itemBytes, item.headerSize, it) }) continue
+                if (touchesRating && item.type == "----" && isFreeformItunesAtom(itemBytes, item.headerSize, "RATING")) {
                     continue
                 }
                 if (touchesLyrics && item.type == "\u00A9lyr") {
@@ -614,17 +732,19 @@ object AudioTagWriter {
                 ilstOut.write(itemBytes)
             }
             if (ratingStr != null) {
-                ilstOut.write(buildFreeformRatingAtom(ratingStr))
+                ilstOut.write(buildFreeformAtom("RATING", ratingStr))
             }
             if (lyrics != null) {
                 ilstOut.write(buildLyricAtom(lyrics))
             }
+            appendAnalysisAtoms(ilstOut, analysis)
             wrapBox("ilst", ilstOut.toByteArray())
         } else {
-            if (ratingStr == null && lyrics == null) return existingMetaAtom
+            if (ratingStr == null && lyrics == null && analysis == null) return existingMetaAtom
             val ilstOut = ByteArrayOutputStream()
-            if (ratingStr != null) ilstOut.write(buildFreeformRatingAtom(ratingStr))
+            if (ratingStr != null) ilstOut.write(buildFreeformAtom("RATING", ratingStr))
             if (lyrics != null) ilstOut.write(buildLyricAtom(lyrics))
+            appendAnalysisAtoms(ilstOut, analysis)
             wrapBox("ilst", ilstOut.toByteArray())
         }
 
@@ -668,7 +788,15 @@ object AudioTagWriter {
         return wrapBox("meta", out.toByteArray())
     }
 
-    private fun isFreeformItunesRatingAtom(atomBytes: ByteArray, hdrSize: Int): Boolean {
+    private fun appendAnalysisAtoms(out: ByteArrayOutputStream, tags: AnalysisTags?) {
+        tags?.bpm?.let { bpm ->
+            val payload = ByteBuffer.allocate(10).putInt(21).putInt(0).putShort(bpm.toShort()).array()
+            out.write(wrapBox("tmpo", wrapBox("data", payload)))
+        }
+        tags?.replayGain?.forEach { (key, value) -> out.write(buildFreeformAtom(key, value)) }
+    }
+
+    private fun isFreeformItunesAtom(atomBytes: ByteArray, hdrSize: Int, key: String): Boolean {
         val children = readAtomsInBytes(atomBytes, hdrSize, atomBytes.size)
         var meanOk = false
         var nameOk = false
@@ -678,19 +806,19 @@ object AudioTagWriter {
             if (payloadStart > payloadEnd) continue
             val text = String(atomBytes, payloadStart, payloadEnd - payloadStart, StandardCharsets.UTF_8)
             if (c.type == "mean" && text == "com.apple.iTunes") meanOk = true
-            if (c.type == "name" && text.equals("RATING", ignoreCase = true)) nameOk = true
+            if (c.type == "name" && text.equals(key, ignoreCase = true)) nameOk = true
         }
         return meanOk && nameOk
     }
 
-    private fun buildFreeformRatingAtom(ratingStr: String): ByteArray {
+    private fun buildFreeformAtom(key: String, value: String): ByteArray {
         val mean = wrapFullBox("mean", "com.apple.iTunes".toByteArray(StandardCharsets.UTF_8))
-        val name = wrapFullBox("name", "RATING".toByteArray(StandardCharsets.UTF_8))
+        val name = wrapFullBox("name", key.toByteArray(StandardCharsets.UTF_8))
         // data box: 4 bytes (version=0, flags/type=1 UTF-8) + 4 bytes locale (0) + utf8 bytes
         val dataPayload = ByteArrayOutputStream().apply {
             write(0); write(0); write(0); write(1) // type = 1 (UTF-8)
             write(0); write(0); write(0); write(0) // locale = 0
-            write(ratingStr.toByteArray(StandardCharsets.UTF_8))
+            write(value.toByteArray(StandardCharsets.UTF_8))
         }.toByteArray()
         val data = wrapBox("data", dataPayload)
         val inner = ByteArrayOutputStream().apply {
@@ -819,8 +947,8 @@ object AudioTagWriter {
     // Helpers
     // -------------------------------------------------------------------------
 
-    private fun rewriteWithPrefix(file: File, skipBytes: Long, prefix: ByteArray): Boolean {
-        val tmpFile = File(file.parentFile, "${file.name}.lrc_tag_tmp")
+    private fun rewriteWithPrefix(file: File, skipBytes: Long, prefix: ByteArray, source: AnalysisSource?): Boolean {
+        val tmpFile = File.createTempFile(".neutron-", ".tmp", file.absoluteFile.parentFile)
         try {
             FileInputStream(file).use { input ->
                 skipExact(input, skipBytes)
@@ -830,14 +958,20 @@ object AudioTagWriter {
                     output.fd.sync()
                 }
             }
-            return replaceFileAtomically(tmpFile, file)
+            return replaceFileAtomically(tmpFile, file, source)
         } catch (t: Throwable) {
             runCatching { tmpFile.delete() }
             throw t
         }
     }
 
-    private fun replaceFileAtomically(tmpFile: File, targetFile: File): Boolean {
+    private fun replaceFileAtomically(tmpFile: File, targetFile: File, source: AnalysisSource?): Boolean {
+        if (source != null) {
+            source.verify(targetFile)
+            java.nio.file.Files.move(tmpFile.toPath(), targetFile.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            return true
+        }
         if (!tmpFile.isFile) return false
         if (tmpFile.renameTo(targetFile)) return true
         // Some Android filesystems forbid renameTo over existing file
@@ -868,7 +1002,7 @@ object AudioTagWriter {
         var left = totalBytes
         while (left > 0L) {
             val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-            if (n <= 0) break
+            if (n <= 0) throw java.io.EOFException()
             output.write(buf, 0, n)
             left -= n
         }
@@ -879,7 +1013,7 @@ object AudioTagWriter {
         while (left > 0L) {
             val skipped = input.skip(left)
             if (skipped <= 0L) {
-                if (input.read() == -1) break
+                if (input.read() == -1) throw java.io.EOFException()
                 left--
             } else {
                 left -= skipped

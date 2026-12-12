@@ -32,22 +32,21 @@ internal class LibraryScanProgressView(context: Context) : View(context) {
     fun bind(value: PlaybackStateStore.LibraryScanProgress?) {
         if (progress == value) return
         progress = value
-        fraction = if (value != null && value.totalSources > 0) {
+        fraction = if (value != null && !value.checkingTags && value.totalSources > 0) {
             value.completedSources.toFloat() / value.totalSources
         } else 0f
         val count = value?.scannedFiles
         text = when {
+            value?.waiting == true -> "!"
+            value?.checkingTags == true -> "标签"
+            value?.incremental == true && value.finished && value.needsRetry -> "重试"
+            value?.incremental == true && value.finished ->
+                if (value.hasChanges) "完成" else "无变化"
             value?.singleSource == true && count != null -> "${count}首"
             value?.singleSource == true && !value.finished -> "…"
             else -> value?.percent?.let { "$it%" } ?: "…"
         }
-        val status = when {
-            value == null -> null
-            value.finished -> "扫描完成"
-            value.totalSources == 0 -> "正在准备扫描"
-            value.singleSource -> "正在扫描"
-            else -> "正在扫描，已完成 ${value.completedSources}/${value.totalSources} 个音乐源"
-        }
+        val status = value?.status
         contentDescription = status?.let {
             val scanned = count?.let { files -> "，已扫描 $files 首" }.orEmpty()
             "$it$scanned。查看详情"

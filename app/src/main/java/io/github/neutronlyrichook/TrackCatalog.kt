@@ -3,6 +3,7 @@ package io.github.neutronlyrichook
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
+import android.system.Os
 import de.robv.android.xposed.XposedBridge
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -35,6 +36,24 @@ internal object TrackCatalog {
         }
     }
 
+    @Volatile private var openDatabaseHandle: Pair<String, File>? = null
+
+    private fun activeDatabase(): File? {
+        fun databaseAt(fd: String): File? {
+            val path = runCatching { Os.readlink(fd) }.getOrNull() ?: return null
+            if (!path.endsWith("/NeutronMP/neutronmp.db")) return null
+            return File(path)
+        }
+        openDatabaseHandle?.let { (fd, file) -> if (databaseAt(fd) == file) return file }
+        val handles = File("/proc/self/fd").listFiles() ?: return null
+        for (fd in handles) {
+            val file = databaseAt(fd.path) ?: continue
+            openDatabaseHandle = fd.path to file
+            return file
+        }
+        return null
+    }
+
     fun resolveDbFile(context: Context?): File? {
         val candidates = ArrayList<File>(3)
         if (context != null) {
@@ -42,6 +61,11 @@ internal object TrackCatalog {
         }
         candidates.add(File("/data/data/com.neutroncode.mp/files/NeutronMP/neutronmp.db"))
         candidates.add(File(NEUTRON_DB_PATH))
+        // After moving the library both copies may exist, even with identical
+        // sizes. Follow the database the host has opened, not the stale backup.
+        if (candidates.last().isFile && candidates.dropLast(1).any { it.isFile }) {
+            activeDatabase()?.let { return it }
+        }
         return candidates.firstOrNull { it.isFile }
     }
 
@@ -52,7 +76,7 @@ internal object TrackCatalog {
     ): LibraryScanScope? {
         val dbFile = resolveDbFile(context) ?: return null
         return runCatching {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            LibrarySnapshot.open(dbFile).use { db ->
                 // Only music sources have a registered top-level path in the library.
                 val sql = """
                     SELECT p.guid, p.name, root.guid, root.path
@@ -114,7 +138,7 @@ internal object TrackCatalog {
         if (guid == 0L) return null
         val dbFile = resolveDbFile(context) ?: return null
         return try {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            LibrarySnapshot.open(dbFile).use { db ->
                 db.rawQuery(
                     """
                     SELECT d.path, m.filename
@@ -142,7 +166,7 @@ internal object TrackCatalog {
         if (guid == 0L) return null
         val dbFile = resolveDbFile(context) ?: return null
         return try {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            LibrarySnapshot.open(dbFile).use { db ->
                 db.rawQuery(
                     "SELECT data FROM plist_lyrics WHERE guid = ? LIMIT 1",
                     arrayOf(guid.toString())

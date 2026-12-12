@@ -68,8 +68,10 @@ enum class QueueTab(val label: String) {
     HISTORY("历史记录"),
     PLAYLISTS("歌单"),
     RATINGS("评分"),
+    MOST_PLAYED("播放次数"),
     ARTISTS("艺术家"),
     GENRES("流派"),
+    BPM("BPM"),
     ALBUMS("专辑")
 }
 
@@ -79,6 +81,8 @@ enum class BrowseSortMode(
     val trackOnly: Boolean = false
 ) {
     NEUTRON_DEFAULT("默认（中子排序）", "默认（中子排序）", false),
+    BPM_ASC("BPM 从低到高", null, true),
+    BPM_DESC("BPM 从高到低", null, true),
     TITLE_ASC("标题 A → Z", "名称 A → Z", false),
     TITLE_DESC("标题 Z → A", "名称 Z → A", false),
     ARTIST_ASC("艺术家 A → Z", null, true),
@@ -95,6 +99,9 @@ enum class BrowseSortMode(
     /** Sort that needs a user-imported ranking TXT file. */
     val isChart: Boolean
         get() = this == CHART_ASC || this == CHART_DESC
+
+    fun availableIn(tab: QueueTab): Boolean =
+        tab == QueueTab.BPM || (this != BPM_ASC && this != BPM_DESC)
 
     fun labelFor(hasTracks: Boolean): String = if (!hasTracks && groupLabel != null) groupLabel else label
 }
@@ -133,7 +140,9 @@ data class LibraryBrowseItem(
     val durationSec: Long = 0L,
     val trackNr: Int = 0,
     val discNr: Int = 0,
-    val fileTime: Long = 0L
+    val fileTime: Long = 0L,
+    val playCount: Long? = null,
+    val bpm: Int = 0
 )
 
 data class LiveActiveQueue(

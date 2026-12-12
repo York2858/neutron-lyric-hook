@@ -176,7 +176,7 @@ object LyricResolver {
         // Neutron configured top-level and indexed music directories
         resolveDbFile(context)?.let { dbFile ->
             runCatching {
-                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                LibrarySnapshot.open(dbFile).use { db ->
                     db.rawQuery("SELECT path FROM plist_directory_top_level", null).use { c ->
                         while (c.moveToNext()) addDir(c.getString(0), 65)
                     }

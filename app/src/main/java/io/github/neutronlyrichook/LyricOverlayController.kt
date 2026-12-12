@@ -351,27 +351,21 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             setCancelable(false)
-            setOnShowListener { configureDialogWindow() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val back = android.window.OnBackInvokedCallback { handleOverlayBack() }
+                setOnShowListener {
+                    configureDialogWindow()
+                    onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, back
+                    )
+                }
+                setOnDismissListener { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back) }
+            } else {
+                setOnShowListener { configureDialogWindow() }
+            }
             setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                    val sheet = settingsSheet
-                    if (translatePopup != null) {
-                        dismissTranslatePopup()
-                    } else if (queuePage.isSortPopupOpen) {
-                        queuePage.dismissBrowseSortPopup()
-                    } else if (sheet != null) {
-                        if (!sheet.handleBack()) {
-                            dismissMenuSheet()
-                        }
-                    } else if (isQueuePage && queuePage.browseSearchVisible) {
-                        queuePage.closeBrowseSearch(clearQuery = true)
-                    } else if (isQueuePage && queuePage.popBrowseLevelIfPossible()) {
-                        // Returned to previous folder/category level inside Queue panel
-                    } else if (isQueuePage) {
-                        setActivePage(NowPlayingPage.COVER, animate = true)
-                    } else {
-                        closeNeutronLyricsAndDismiss()
-                    }
+                    handleOverlayBack()
                     true
                 } else {
                     false
@@ -1227,6 +1221,27 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 chrome.translationY = 0f
                 chrome.visibility = View.GONE
             }
+        }
+    }
+
+    private fun handleOverlayBack() {
+        val sheet = settingsSheet
+        if (translatePopup != null) {
+            dismissTranslatePopup()
+        } else if (queuePage.isSortPopupOpen) {
+            queuePage.dismissBrowseSortPopup()
+        } else if (sheet != null) {
+            if (!sheet.handleBack()) {
+                dismissMenuSheet()
+            }
+        } else if (isQueuePage && queuePage.browseSearchVisible) {
+            queuePage.closeBrowseSearch(clearQuery = true)
+        } else if (isQueuePage && queuePage.popBrowseLevelIfPossible()) {
+            // Returned to previous folder/category level inside Queue panel
+        } else if (isQueuePage) {
+            setActivePage(NowPlayingPage.COVER, animate = true)
+        } else {
+            closeNeutronLyricsAndDismiss()
         }
     }
 

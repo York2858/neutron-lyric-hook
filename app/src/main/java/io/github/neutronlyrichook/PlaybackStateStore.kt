@@ -851,16 +851,51 @@ object PlaybackStateStore {
         val completedSources: Int,
         val totalSources: Int,
         val scannedFiles: Long? = null,
-        val sourceName: String? = null
+        val sourceName: String? = null,
+        val incremental: Boolean = false,
+        val changedSources: Int = 0,
+        val checkingTags: Boolean = false,
+        val checkedFiles: Int = 0,
+        val updatedTags: Int = 0,
+        val failedTags: Int = 0,
+        val incomplete: Boolean = false,
+        val idleSeconds: Long = 0
     ) {
+        val action: String get() = if (incremental) "增量刷新" else "全量扫描"
+        val hasChanges: Boolean get() = changedSources > 0 || updatedTags > 0
+        val needsRetry: Boolean get() = failedTags > 0 || incomplete
+        val status: String get() = when {
+            finished && incremental && needsRetry -> "部分标签未能刷新"
+            finished && incremental && !hasChanges -> "未检测到变化"
+            finished -> if (incremental) "刷新完成" else "扫描完成"
+            waiting -> "等待进度更新"
+            checkingTags -> "正在检查歌曲标签"
+            totalSources == 0 -> "正在准备$action"
+            else -> "正在$action"
+        }
+        val waiting: Boolean get() = !finished && idleSeconds >= 30
+        fun sameCounts(other: LibraryScanProgress) =
+            completedSources == other.completedSources && totalSources == other.totalSources && scannedFiles == other.scannedFiles &&
+                checkingTags == other.checkingTags && checkedFiles == other.checkedFiles && updatedTags == other.updatedTags
+
         val singleSource: Boolean get() = totalSources == 1 || (totalSources == 0 && sourceName != null)
-        val finished: Boolean get() = totalSources > 0 && completedSources == totalSources
+        val finished: Boolean get() = !checkingTags && totalSources > 0 && completedSources == totalSources
         val percent: Int? get() =
-            if (totalSources > 0) (completedSources * 100L / totalSources).toInt() else null
+            if (!checkingTags && totalSources > 0) (completedSources * 100L / totalSources).toInt() else null
     }
 
     var libraryScanProgress: LibraryScanProgress? = null
         private set
+    private var lastScanChange = 0L
+    private var pendingSources = emptyList<LibraryScanSource>()
+    private val scanWatch = object : Runnable {
+        override fun run() {
+            val progress = libraryScanProgress?.takeUnless { it.finished } ?: return
+            val seconds = (SystemClock.elapsedRealtime() - lastScanChange) / 1000
+            if (seconds >= 30) publishLibraryScanProgress(progress.copy(idleSeconds = seconds))
+            mainHandler.postDelayed(this, 5_000L)
+        }
+    }
     private val clearLibraryScanProgress = Runnable { publishLibraryScanProgress(null) }
 
     internal fun loadLibraryScanScope(
@@ -875,15 +910,19 @@ object PlaybackStateStore {
         }
     }
 
-    internal fun requestLibraryRescan(sources: List<LibraryScanSource>, onUnavailable: () -> Unit) {
+    internal fun requestLibraryUpdate(sources: List<LibraryScanSource>, incremental: Boolean, onUnavailable: () -> Unit) {
         if (sources.isEmpty() || libraryScanProgress?.finished == false) return
         mainHandler.removeCallbacks(clearLibraryScanProgress)
+        pendingSources = sources
         val sourceName = sources.singleOrNull()?.label
-        publishLibraryScanProgress(LibraryScanProgress(0, 0, sourceName = sourceName))
+        publishLibraryScanProgress(LibraryScanProgress(0, 0, sourceName = sourceName, incremental = incremental))
         val sourceIds = IntArray(sources.size) { sources[it].guid.toInt() }
         libraryExecutor.execute {
-            if (!HookEntry.requestLibraryRescan(sourceIds)) {
+            LibrarySnapshot.beginScan()
+            if (!HookEntry.requestLibraryUpdate(sourceIds, incremental)) {
+                LibrarySnapshot.endScan()
                 mainHandler.post {
+                    pendingSources = emptyList()
                     publishLibraryScanProgress(null)
                     onUnavailable()
                 }
@@ -891,20 +930,57 @@ object PlaybackStateStore {
         }
     }
 
-    fun onLibraryScanProgress(completedSources: Int, totalSources: Int, scannedFiles: Long) {
+    fun onLibraryScanProgress(completedSources: Int, totalSources: Int, scannedFiles: Long, changedSources: Int) {
         mainHandler.post {
+            if (pendingSources.isEmpty()) return@post
             val progress = LibraryScanProgress(
                 completedSources,
                 totalSources,
                 scannedFiles.takeIf { it >= 0 },
-                libraryScanProgress?.sourceName
+                libraryScanProgress?.sourceName,
+                incremental = libraryScanProgress?.incremental == true,
+                changedSources = changedSources
             )
-            publishLibraryScanProgress(progress)
-            if (progress.finished) mainHandler.postDelayed(clearLibraryScanProgress, 3_000L)
+            if (libraryScanProgress?.sameCounts(progress) == true) return@post
+            if (!progress.finished) {
+                publishLibraryScanProgress(progress)
+                return@post
+            }
+            val sources = pendingSources
+            pendingSources = emptyList()
+            val context = (serviceRef?.get() as? Context)?.applicationContext
+            if (progress.incremental) publishLibraryScanProgress(progress.copy(checkingTags = true))
+            libraryExecutor.execute {
+                fun withTags(result: MetadataRefresh.Result, checking: Boolean) = progress.copy(
+                    checkingTags = checking, checkedFiles = result.checked, updatedTags = result.updated,
+                    failedTags = result.failed, incomplete = result.incomplete
+                )
+                val result = try {
+                    MetadataRefresh.refresh(context, sources, progress.incremental) { partial ->
+                        mainHandler.post { publishLibraryScanProgress(withTags(partial, true)) }
+                    }
+                } finally {
+                    LibrarySnapshot.endScan()
+                }
+                val finished = withTags(result, false)
+                resetBrowsePath = !progress.incremental || finished.hasChanges
+                mainHandler.post {
+                    publishLibraryScanProgress(finished)
+                    onLibraryDatabaseUpdated()
+                    mainHandler.postDelayed(clearLibraryScanProgress, 3_000L)
+                }
+            }
         }
     }
 
     private fun publishLibraryScanProgress(progress: LibraryScanProgress?) {
+        if (progress == null || progress.finished) {
+            mainHandler.removeCallbacks(scanWatch)
+        } else if (libraryScanProgress?.sameCounts(progress) != true) {
+            lastScanChange = SystemClock.elapsedRealtime()
+            mainHandler.removeCallbacks(scanWatch)
+            mainHandler.postDelayed(scanWatch, 30_000L)
+        }
         libraryScanProgress = progress
         for (listener in listeners) listener.onLibraryScanProgressChanged()
     }
@@ -956,11 +1032,11 @@ object PlaybackStateStore {
         val service = serviceRef?.get() ?: return
         resetModeConfirmationForService(service)
         val now = SystemClock.uptimeMillis()
-        if (!modeConfirmation.isShufflePending(now) || !modeConfirmation.isRepeatPending(now)) {
+        if (!modeConfirmation.isShufflePending(now) || !modeConfirmation.isRepeatSettling(now)) {
             val (hostShuffle, hostRepeat) = readModesFromService(service)
             val current = snapshot
             val shuffle = if (modeConfirmation.isShufflePending(now)) current.shuffleEnabled else hostShuffle
-            val repeat = if (modeConfirmation.isRepeatPending(now)) current.repeatMode else hostRepeat
+            val repeat = modeConfirmation.resolveRepeat(now, hostRepeat)
             if (lastKnownShuffleEnabled != shuffle) {
                 val gen = prepareShuffleTransitionState(shuffle)
                 publishModes(shuffle, repeat)
@@ -1014,7 +1090,7 @@ object PlaybackStateStore {
                 RepeatMode.ONE -> RepeatMode.OFF
             }
             resetModeConfirmationForService(service)
-            modeConfirmation.expectRepeat(SystemClock.uptimeMillis())
+            modeConfirmation.expectRepeat(SystemClock.uptimeMillis(), next)
             publishModes(repeat = next)
 
             val cl = service.javaClass.classLoader
@@ -1141,6 +1217,10 @@ object PlaybackStateStore {
         loadQueueAndHistoryAsync(includeHistory = false) { queue, _ -> onLoaded(queue) }
     }
 
+    // Accessed exclusively on libraryExecutor. Neutron may otherwise reuse
+    // the last open folder even after its database membership changed.
+    private var resetBrowsePath = false
+
     fun browseLibraryAsync(
         tab: QueueTab,
         path: String?,
@@ -1154,6 +1234,15 @@ object PlaybackStateStore {
             if (mpCls == null) {
                 onLoaded(emptyList())
                 return@execute
+            }
+            if (tab == QueueTab.BPM) {
+                onLoaded(BpmCatalog.browse(ctx, path, curGuid))
+                return@execute
+            }
+            val refreshPlaylist = resetBrowsePath && tab == QueueTab.PLAYLISTS
+            if (refreshPlaylist) {
+                resetBrowsePath = false
+                if (path != null) NeutronLibraryBrowser.browseTabRoot(mpCls, ctx, tab, curGuid)
             }
             val items = if (path == null) {
                 NeutronLibraryBrowser.browseTabRoot(mpCls, ctx, tab, curGuid)

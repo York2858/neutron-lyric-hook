@@ -87,15 +87,12 @@ internal class LibraryScanProgressPopup(
         if (displayedProgress == progress) return
         displayedProgress = progress
         renderProgress(progress)
+        if (popup.isShowing) popup.update(popup.width, WRAP_CONTENT)
     }
 
     private fun renderProgress(progress: PlaybackStateStore.LibraryScanProgress) {
         val value = progress.percent
-        status.text = when {
-            progress.finished -> "扫描完成"
-            value == null -> "正在准备扫描"
-            else -> "正在扫描音乐"
-        }
+        status.text = progress.status
         val tint = scanProgressColor(progress.finished)
         val fileCount = progress.scannedFiles?.let { "${numberFormat.format(it)} 首" }
         val showCount = progress.singleSource && fileCount != null
@@ -113,6 +110,7 @@ internal class LibraryScanProgressPopup(
         bar.progress = value ?: 0
         val sourceProgress = when {
             value == null -> ""
+            progress.incremental && progress.singleSource -> ""
             progress.singleSource && fileCount == null && !progress.finished -> "等待扫描首数"
             progress.singleSource -> ""
             progress.finished -> "已完成 ${progress.totalSources} 个音乐源"
@@ -120,6 +118,13 @@ internal class LibraryScanProgressPopup(
         }
         counts.text = listOfNotNull(
             progress.sourceName,
+            if (progress.incremental && progress.finished && !progress.singleSource)
+                "有变化的音乐源 ${progress.changedSources} 个" else null,
+            if (progress.checkingTags || progress.checkedFiles > 0)
+                "已检查 ${progress.checkedFiles} 首，重读标签 ${progress.updatedTags} 首" else null,
+            if (progress.failedTags > 0) "${progress.failedTags} 首未能读取，下次刷新会重试" else null,
+            if (progress.incremental && progress.incomplete) "标签检查未完成，请稍后重试" else null,
+            if (progress.waiting) "中子已有 ${progress.idleSeconds} 秒未报告新进度，任务可能仍在进行" else null,
             sourceProgress.takeIf { it.isNotEmpty() },
             fileCount?.takeUnless { progress.singleSource }?.let { "已扫描 $it" }
         ).joinToString("\n")

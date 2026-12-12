@@ -294,6 +294,17 @@ class LyricSettingsSheet(
         addCard(card2)
 
         val card3 = createCard()
+        val analysis = addActionRow(card3, "分析全部 BPM", 0xF0FFFFFF.toInt()) {
+            showAnalysisActions(gain = false)
+        }
+        val gainRow = addActionRow(card3, "全库增益计算", 0xF0FFFFFF.toInt()) {
+            showAnalysisActions(gain = true)
+        }
+        BpmAnalysis.observe(analysis) { message ->
+            val isGain = BpmAnalysis.isGain
+            analysis.text = if (message.isEmpty() || isGain) "分析全部 BPM" else "分析全部 BPM\n$message"
+            gainRow.text = if (message.isEmpty() || !isGain) "全库增益计算" else "全库增益计算\n$message"
+        }
         addActionRow(card3, "切换至 Neutron 原版歌词", 0xF0FFFFFF.toInt()) {
             onSwitchToOriginalNeutron()
         }
@@ -604,7 +615,7 @@ class LyricSettingsSheet(
         textColor: Int,
         showDivider: Boolean = true,
         onClick: () -> Unit
-    ) {
+    ): TextView {
         val tv = TextView(activity).apply {
             text = title
             typeface = assets.sfMedium
@@ -615,6 +626,7 @@ class LyricSettingsSheet(
         }
         parent.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         if (showDivider) addDivider(parent)
+        return tv
     }
 
     private fun addSlider(
@@ -1181,10 +1193,28 @@ class LyricSettingsSheet(
         view.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
+    private fun showAnalysisActions(gain: Boolean) {
+        if (BpmAnalysis.isRunning) {
+            showChoiceModal("停止分析？", listOf("停止添加", "取消"),
+                message = "当前歌曲会继续在中子曲库中分析，停止后不再写入新文件。") {
+                if (it == "停止添加") BpmAnalysis.stopAdding()
+            }
+            return
+        }
+        val action = if (gain) "增益计算" else "分析 BPM"
+        val detail = if (gain) "按中子设置（${BpmAnalysis.gainLabel()}）重新计算，按专辑写入曲目与专辑的增益、峰值和参考响度，保留 BPM。"
+            else "重新分析每首歌的 BPM，覆盖 BPM 标签，保留音量标签。"
+        showChoiceModal("写入全库歌曲文件？", listOf(action, "取消"),
+            message = "$detail\n\n结果将写入中子曲库和本地歌曲文件。支持 M4A、MP3、FLAC 等格式，建议先备份。") {
+            if (it == action) BpmAnalysis.start(activity, null, gain)
+        }
+    }
+
     private fun showChoiceModal(
         title: String,
         options: List<String>,
-        currentValue: String,
+        currentValue: String? = null,
+        message: String? = null,
         onSelect: (String) -> Unit
     ) {
         dismissModal()
@@ -1214,6 +1244,16 @@ class LyricSettingsSheet(
         card.addView(titleTv)
 
         val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        if (message != null) {
+            listCol.addView(TextView(activity).apply {
+                text = message
+                typeface = assets.sfRegular
+                textSize = 14f
+                setTextColor(0xBBFFFFFF.toInt())
+                setLineSpacing(dpF(3f), 1f)
+                setPadding(dp(6), 0, dp(6), dp(10))
+            })
+        }
         for (opt in options) {
             val active = opt.equals(currentValue, ignoreCase = true)
             val row = TextView(activity).apply {

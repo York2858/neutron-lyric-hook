@@ -87,10 +87,45 @@ class HookEntry : IXposedHookLoadPackage {
         external fun nativeInstall(): Boolean
 
         @JvmStatic
-        private external fun nativeRequestLibraryRescan(sourceIds: IntArray): Boolean
+        private external fun nativeRequestLibraryUpdate(sourceIds: IntArray, incremental: Boolean): Boolean
 
-        fun requestLibraryRescan(sourceIds: IntArray): Boolean =
-            nativeHooked && runCatching { nativeRequestLibraryRescan(sourceIds) }.getOrDefault(false)
+        @JvmStatic
+        private external fun nativeReloadMetadata(source: Int, guid: Long, path: ByteArray, size: Long, modified: Long): Boolean
+
+        internal fun reloadMetadata(source: Long, guid: Long, path: String, stamp: TrackStamp): Boolean =
+            nativeHooked && runCatching {
+                nativeReloadMetadata(source.toInt(), guid, path.toByteArray(), stamp.size, stamp.modified)
+            }.getOrDefault(false)
+
+        @JvmStatic
+        private external fun nativeAnalysis(guid: Long, path: ByteArray?, mode: Int, album: Long, genre: Int, directory: Long): Int
+
+        @JvmStatic
+        private external fun nativeReadBpms(ids: LongArray): IntArray?
+
+        @JvmStatic
+        private external fun nativeTakeAnalysis(guid: Long): DoubleArray?
+
+        @JvmStatic
+        private external fun nativeGainMode(): Int
+
+        internal fun gainMode(): Int =
+            if (!nativeHooked) -1 else runCatching { nativeGainMode() }.getOrDefault(-1)
+
+        internal fun takeAnalysis(guid: Long): DoubleArray? =
+            if (!nativeHooked) null else runCatching { nativeTakeAnalysis(guid) }.getOrNull()
+
+        internal fun readBpms(ids: List<Long>): IntArray? =
+            if (!nativeHooked) null else runCatching { nativeReadBpms(ids.toLongArray()) }.getOrNull()
+
+        internal fun analysisRemaining(mode: AnalysisMode, track: AnalysisTrack? = null): Int =
+            if (!nativeHooked) -1 else runCatching {
+                nativeAnalysis(track?.guid ?: 0L, track?.file?.path?.toByteArray(Charsets.UTF_8),
+                    mode.code, track?.album ?: 0L, track?.genre ?: 0, track?.directory ?: 0L)
+            }.getOrDefault(-1)
+
+        fun requestLibraryUpdate(sourceIds: IntArray, incremental: Boolean): Boolean =
+            nativeHooked && runCatching { nativeRequestLibraryUpdate(sourceIds, incremental) }.getOrDefault(false)
 
         @JvmStatic
         external fun nativeGetActiveContainer(outGuidTypeShuffle: LongArray): Boolean
@@ -199,13 +234,14 @@ class HookEntry : IXposedHookLoadPackage {
         }
 
         @JvmStatic
-        fun onNativeLibraryScanProgress(completedSources: Int, totalSources: Int, scannedFiles: Long) {
-            PlaybackStateStore.onLibraryScanProgress(completedSources, totalSources, scannedFiles)
+        fun onNativeLibraryScanProgress(completedSources: Int, totalSources: Int, scannedFiles: Long, changedSources: Int) {
+            PlaybackStateStore.onLibraryScanProgress(completedSources, totalSources, scannedFiles, changedSources)
         }
 
         @SuppressLint("UnsafeDynamicallyLoadedCode")
         @Synchronized
         fun ensureNativeHookInstalled(context: Context?) {
+            if (context != null) LibrarySnapshot.init(context)
             if (nativeHooked) return
             if (!nativeLoaded && context != null) {
                 try {

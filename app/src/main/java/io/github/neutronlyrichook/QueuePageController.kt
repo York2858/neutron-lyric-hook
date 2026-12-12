@@ -67,6 +67,8 @@ internal class QueuePageController(
     fun onLibraryInvalidated() {
         if (released) return
         libraryRevision++
+        historyNeedsRefresh = true
+        onQueueInvalidated()
         if (isActive() && isBrowseToolTab(activeQueueTab)) {
             renderCurrentBrowseLevel(restoreScroll = true)
         }
@@ -113,12 +115,12 @@ internal class QueuePageController(
         queueEmptyView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
         queueAdapter.setContentColor(onBg)
         scanProgressPopup?.applyPalette(palette)
-        scanSourcePopup?.applyPalette(palette)
+        choicePopup?.applyPalette(palette)
     }
 
     fun release() {
         released = true
-        scanSourcePopup?.dismiss()
+        choicePopup?.dismiss()
         scanProgressPopup?.dismiss()
         cancelBrowseRender()
         browseWorker.shutdownNow()
@@ -165,13 +167,14 @@ internal class QueuePageController(
     private var chartData: ChartSortData? = null
     private var pendingChartImport = false
     private var browseSortPopup: View? = null
-    private var scanSourcePopup: LibraryScanSourcePopup? = null
+    private var choicePopup: LibraryChoicePopup? = null
     private var scanSourceRequest = 0
     private var scanProgressPopup: LibraryScanProgressPopup? = null
     val isSortPopupOpen: Boolean get() = browseSortPopup != null
     var browseSearchVisible = false
         private set
     private var browseSearchQuery = ""
+    private var bpmFilter: BpmFilter? = null
     private var suppressBrowseSearchEvents = false
     private val browseWorker = Executors.newSingleThreadExecutor()
     private var browseIndex: BrowseIndex? = null // Accessed only on browseWorker.
@@ -201,7 +204,7 @@ internal class QueuePageController(
     fun suspendBrowsePage() {
         focusCurrentTrackOnOpen = false
         ++scanSourceRequest
-        scanSourcePopup?.dismiss()
+        choicePopup?.dismiss()
         scanProgressPopup?.dismiss()
         cancelBrowseRender()
         closeBrowseSearch(clearQuery = true, render = false)
@@ -328,15 +331,18 @@ internal class QueuePageController(
         }
         queueRescanBtn = FrameLayout(activity).apply {
             visibility = View.GONE
-            contentDescription = "重新扫描音乐文件"
-            tooltipText = contentDescription
+            contentDescription = "增量刷新音乐源，长按全量重扫"
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(14f)
                 setColor(0x22FFFFFF)
             }
             addView(queueRescanIcon, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
-            setOnClickListener { scanCurrentSources() }
+            setOnClickListener { scanCurrentSources(incremental = true) }
+            setOnLongClickListener {
+                scanCurrentSources(incremental = false)
+                true
+            }
         }
         queueSearchBtnIcon = HalcyonVectorIconView(activity, assets, "ic_browse_search", 16f, 16f).apply {
             setTint(0xF0FFFFFF.toInt(), 0.88f)
@@ -485,6 +491,34 @@ internal class QueuePageController(
             onDragStepMove = { from, to -> queueAdapter.swapRows(from, to) }
             onDragFinished = { _, finalPos -> handleQueueDragFinished(finalPos) }
             adapter = queueAdapter
+            setOnItemLongClickListener { _, view, position, _ ->
+                val row = queueAdapter.boundRow(view) ?: queueAdapter.getRow(position)
+                if (row is QueueDisplayRow.GroupRow) {
+                    val album = row.item
+                    // Neutron's Albums tab is TOP:3 but an album container is TYPE:5.
+                    if (album.containerType != 5 || album.containerGuid == 0L) return@setOnItemLongClickListener false
+                    showLibraryChoices(album.title) {
+                        addRow("专辑增益分析", "写入曲库及曲目、专辑增益和峰值、参考响度") {
+                            BpmAnalysis.start(activity, null, gain = true, album = album.containerGuid)
+                        }
+                        addRow("取消") {}
+                    }
+                    return@setOnItemLongClickListener true
+                }
+                if (row !is QueueDisplayRow.TrackRow) return@setOnItemLongClickListener false
+                val track = row.item
+                if (track.guid == 0L) return@setOnItemLongClickListener false
+                showLibraryChoices(track.title) {
+                    addRow("分析 BPM", "写入中子曲库和歌曲 BPM 标签") {
+                        BpmAnalysis.start(activity, track.guid)
+                    }
+                    addRow("增益计算", "${BpmAnalysis.gainLabel()} · 写入曲库及文件") {
+                        BpmAnalysis.start(activity, track.guid, gain = true)
+                    }
+                    addRow("取消") {}
+                }
+                true
+            }
             setOnItemClickListener { _, view, position, _ ->
                 val row = queueAdapter.boundRow(view)
                     ?: queueAdapter.getRow(position)
@@ -527,13 +561,10 @@ internal class QueuePageController(
     }
 
     private fun isBrowseToolTab(tab: QueueTab): Boolean =
-        tab == QueueTab.PLAYLISTS ||
-            tab == QueueTab.RATINGS ||
-            tab == QueueTab.ARTISTS ||
-            tab == QueueTab.GENRES ||
-            tab == QueueTab.ALBUMS
+        tab != QueueTab.UP_NEXT && tab != QueueTab.HISTORY
 
     private fun effectiveSortModeForLevel(tab: QueueTab, level: BrowseLevel?): BrowseSortMode {
+        if (tab == QueueTab.BPM && level?.path == null) return BrowseSortMode.NEUTRON_DEFAULT
         val stored = browseSortPreferences.selected(tab)
         val chosen = if (stored.isChart && chartDataForTab().isEmpty) fallbackSortModeFor(tab) else stored
         val hasTracks = level?.hasTracks == true
@@ -614,6 +645,26 @@ internal class QueuePageController(
         rootView.removeView(p)
     }
 
+    private fun showLibraryChoices(title: String, content: LibraryChoicePopup.() -> Unit) {
+        if (released || !rootView.isAttachedToWindow || choicePopup != null) return
+        ++scanSourceRequest
+        dismissOtherPopup()
+        dismissBrowseSortPopup()
+        val popup = LibraryChoicePopup(rootView, assets, title) { choicePopup = null }
+        popup.content()
+        choicePopup = popup
+        popup.show(playerPalette())
+    }
+
+    private fun showBpmFilter() {
+        showLibraryChoices("筛选 BPM") {
+            addBpmRange(bpmFilter) { range ->
+                bpmFilter = range
+                renderCurrentBrowseLevel(restoreScroll = false)
+            }
+        }
+    }
+
     private fun showBrowseSortPopup(anchor: View) {
         dismissOtherPopup()
         dismissBrowseSortPopup()
@@ -623,9 +674,17 @@ internal class QueuePageController(
         val level = browseStacks[tab]?.peek()
         val hasTracks = level == null || level.items.isEmpty() || level.hasTracks
         val activeSort = effectiveSortModeForLevel(tab, level)
-        val modes = BrowseSortMode.values().filter { hasTracks || !it.trackOnly }
+        val modes = BrowseSortMode.entries.filter { it.availableIn(tab) && (hasTracks || !it.trackOnly) }
 
         val entries = buildList<BrowseSortPopup.Entry?> {
+            if (tab == QueueTab.BPM && hasTracks) {
+                add(BrowseSortPopup.Entry(bpmFilter?.let { "筛选：${it.label}" } ?: "筛选 BPM…",
+                    selected = bpmFilter != null, onClick = {
+                        dismissBrowseSortPopup()
+                        showBpmFilter()
+                    }))
+                add(null)
+            }
             modes.forEachIndexed { idx, mode ->
                 add(BrowseSortPopup.Entry(mode.labelFor(hasTracks), selected = mode == activeSort, onClick = action@{
                     if (mode.isChart && chartDataForTab().isEmpty) {
@@ -762,8 +821,8 @@ internal class QueuePageController(
         )
 
         val level = browseStacks[activeQueueTab]?.peek()
-        val sortActive = isBrowseToolTab(activeQueueTab) &&
-            effectiveSortModeForLevel(activeQueueTab, level) != BrowseSortMode.NEUTRON_DEFAULT
+        val sortActive = bpmFilter != null || (isBrowseToolTab(activeQueueTab) &&
+            effectiveSortModeForLevel(activeQueueTab, level) != BrowseSortMode.NEUTRON_DEFAULT)
         (queueSortBtn.background as? GradientDrawable)?.setColor(
             if (sortActive) 0xE8FFFFFF.toInt() else 0x22FFFFFF
         )
@@ -773,8 +832,8 @@ internal class QueuePageController(
         )
     }
 
-    private fun scanCurrentSources() {
-        if (scanSourcePopup != null || PlaybackStateStore.libraryScanProgress?.finished == false) return
+    private fun scanCurrentSources(incremental: Boolean) {
+        if (choicePopup != null || PlaybackStateStore.libraryScanProgress?.finished == false) return
         dismissBrowseSortPopup()
         dismissOtherPopup()
         hideKeyboardFrom(queueSearchInput)
@@ -802,26 +861,26 @@ internal class QueuePageController(
             }
 
             dismissBrowseSortPopup()
-            if (scope.matched.isNotEmpty() &&
+            val action = if (incremental) "增强型增量刷新" else "全量重扫"
+            val matched = scope.matched.isNotEmpty() &&
                 (tracks.isEmpty() || level?.libraryRevision == libraryRevision)
-            ) {
-                requestLibraryRescan(scope.matched)
+            if (matched && incremental) {
+                requestLibraryUpdate(scope.matched, incremental)
                 return@loadLibraryScanScope
             }
-            val popup = LibraryScanSourcePopup(
-                rootView, assets, scope.sources, playerPalette(),
-                onSelected = ::requestLibraryRescan,
-                onDismiss = { scanSourcePopup = null }
-            )
-            scanSourcePopup = popup
-            popup.show()
+            showLibraryChoices("$action · 选择音乐源") {
+                addSources(if (matched) scope.matched else scope.sources, action) {
+                    requestLibraryUpdate(it, incremental)
+                }
+            }
         }
     }
 
-    private fun requestLibraryRescan(sources: List<LibraryScanSource>) {
-        PlaybackStateStore.requestLibraryRescan(sources) {
+    private fun requestLibraryUpdate(sources: List<LibraryScanSource>, incremental: Boolean) {
+        PlaybackStateStore.requestLibraryUpdate(sources, incremental) {
             if (!released && isActive()) {
-                Toast.makeText(activity, "当前中子版本或状态暂不支持重新扫描", Toast.LENGTH_SHORT).show()
+                val action = if (incremental) "增量刷新" else "全量重扫"
+                Toast.makeText(activity, "当前中子版本或状态暂不支持$action", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -842,6 +901,7 @@ internal class QueuePageController(
     private fun selectQueueTab(tab: QueueTab) {
         val tabChanged = activeQueueTab != tab
         if (tabChanged) {
+            bpmFilter = null
             dismissBrowseSortPopup()
             cancelBrowseRender()
             closeBrowseSearch(clearQuery = true, render = false)
@@ -852,12 +912,13 @@ internal class QueuePageController(
             updateQueueHeaderTabStyles()
         }
         when (tab) {
+            QueueTab.MOST_PLAYED -> loadMostPlayed()
             QueueTab.UP_NEXT, QueueTab.HISTORY -> {
                 updateQueueBreadcrumbBar()
                 updateDisplayedQueueList()
                 loadQueueIfVisible()
             }
-            QueueTab.PLAYLISTS, QueueTab.RATINGS, QueueTab.ARTISTS, QueueTab.GENRES, QueueTab.ALBUMS -> {
+            QueueTab.PLAYLISTS, QueueTab.RATINGS, QueueTab.ARTISTS, QueueTab.GENRES, QueueTab.BPM, QueueTab.ALBUMS -> {
                 val stack = browseStacks.getOrPut(tab) { ArrayDeque() }
                 if (stack.isEmpty()) {
                     val rootLevel = BrowseLevel(tab.label, null, isLoading = true)
@@ -875,6 +936,7 @@ internal class QueuePageController(
         if (tab == QueueTab.UP_NEXT || tab == QueueTab.HISTORY) return false
         val stack = browseStacks[tab] ?: return false
         if (stack.size <= 1) return false
+        bpmFilter = null
         dismissBrowseSortPopup()
         cancelBrowseRender()
         closeBrowseSearch(clearQuery = true, render = false)
@@ -884,7 +946,20 @@ internal class QueuePageController(
         return true
     }
 
-    private fun loadBrowseLevel(tab: QueueTab, level: BrowseLevel, restoreScroll: Boolean = false) {
+    private fun loadMostPlayed() {
+        focusCurrentTrackOnOpen = false
+        val tab = QueueTab.MOST_PLAYED
+        val root = BrowseLevel(tab.label, null, isLoading = true)
+        browseStacks[tab] = ArrayDeque<BrowseLevel>().apply { push(root) }
+        loadBrowseLevel(tab, root)
+    }
+
+    private fun loadBrowseLevel(
+        tab: QueueTab,
+        level: BrowseLevel,
+        restoreScroll: Boolean = false,
+        allowRecheck: Boolean = true
+    ) {
         cancelBrowseRender()
         showLoadingLevel()
         updateQueueBreadcrumbBar()
@@ -894,7 +969,7 @@ internal class QueuePageController(
             val finished = level.copy(
                 items = loaded,
                 hasTracks = loaded.any { !it.isGroup },
-                allTracks = loaded.isNotEmpty() && loaded.none { it.isGroup },
+                allTracks = if (loaded.isEmpty()) tab == QueueTab.BPM && level.path != null else loaded.none { it.isGroup },
                 isLoading = false,
                 libraryRevision = requestedRevision
             )
@@ -904,6 +979,29 @@ internal class QueuePageController(
                 if (stack.peek() !== level) return@post
                 stack.pop()
                 stack.push(finished)
+                val update = PlaybackStateStore.libraryScanProgress
+                if (allowRecheck && tab == QueueTab.PLAYLISTS && level.path != null &&
+                    update?.finished == true && update.incremental && update.changedSources > 0 &&
+                    loaded.size == level.items.size && loaded.indices.all { loaded[it].guid == level.items[it].guid }
+                ) {
+                    // The host can publish DB_UPDATED before its cached folder contents change.
+                    // Re-read the same visible level once, without submitting another refresh.
+                    handler.postDelayed({
+                        if (!released && isActive() && activeQueueTab == tab &&
+                            stack.peek() === finished && libraryRevision == requestedRevision &&
+                            PlaybackStateStore.libraryScanProgress?.finished != false
+                        ) {
+                            val retry = finished.copy(
+                                scrollIndex = listView.firstVisiblePosition,
+                                scrollTop = listView.getChildAt(0)?.top ?: 0,
+                                isLoading = true
+                            )
+                            stack.pop()
+                            stack.push(retry)
+                            loadBrowseLevel(tab, retry, restoreScroll = true, allowRecheck = false)
+                        }
+                    }, 2_200L)
+                }
                 if (activeQueueTab == tab && isActive()) renderCurrentBrowseLevel(restoreScroll)
             }
         }
@@ -950,6 +1048,7 @@ internal class QueuePageController(
         if (renderedBrowse?.levelItems !== level.items) showLoadingLevel()
 
         val query = browseSearchQuery
+        val range = bpmFilter
         val mode = effectiveSortModeForLevel(tab, level)
         val sort = BrowseIndex.Sort(mode, chartData.takeIf { mode.isChart }, fallbackSortModeFor(tab))
         val locateTrack = focusCurrentTrackOnOpen && !browseSearchVisible
@@ -958,10 +1057,11 @@ internal class QueuePageController(
             val index = browseIndex?.takeIf { it.items === level.items }
                 ?: BrowseIndex(level.items).also { browseIndex = it }
             val ordered = index.ordered(sort)
-            val shown = index.filter(ordered, query)
-            val filtered = query.isNotBlank()
+            val matches = index.filter(ordered, query)
+            val shown = if (range == null) matches else matches.filter(range::matches)
+            val filtered = query.isNotBlank() || range != null
             val first = ordered.firstOrNull()
-            val canDrag = !filtered && mode == BrowseSortMode.NEUTRON_DEFAULT && level.allTracks &&
+            val canDrag = tab != QueueTab.MOST_PLAYED && tab != QueueTab.BPM && !filtered && mode == BrowseSortMode.NEUTRON_DEFAULT && level.allTracks &&
                 first != null && (first.containerType == 2 || HookEntry.getLiveActiveContainer()?.let {
                     BrowseQueueOrderPlanner.containersMatch(it.second, it.first, first.containerType, first.containerGuid)
                 } == true)
@@ -1000,7 +1100,13 @@ internal class QueuePageController(
         updateQueueBreadcrumbBar(displayedCount = result.shown.size)
         listView.dragEnabled = result.canDrag
         queueAdapter.submitBrowse(result.shown, result.canDrag)
-        queueEmptyView.text = if (result.isFiltered) "未找到匹配项" else "暂无内容"
+        val scene = BpmCatalog.scene(level.path)
+        queueEmptyView.text = when {
+            result.isFiltered -> "未找到匹配项"
+            scene != null -> "暂无符合「${scene.title}」节奏的歌曲"
+            activeQueueTab == QueueTab.MOST_PLAYED -> "暂无播放次数记录"
+            else -> "暂无内容"
+        }
         queueEmptyView.visibility = if (result.shown.isEmpty()) View.VISIBLE else View.GONE
         listView.visibility = if (result.shown.isEmpty()) View.INVISIBLE else View.VISIBLE
         if (result.shown.isEmpty()) return
@@ -1013,6 +1119,7 @@ internal class QueuePageController(
 
     private fun updateVisibleBrowseTrack() {
         queueAdapter.notifyDataSetChanged()
+        if (activeQueueTab == QueueTab.MOST_PLAYED || activeQueueTab == QueueTab.BPM) return
         val result = renderedBrowse ?: return
         val first = result.ordered.firstOrNull() ?: return
         if (first.containerType == 2 || result.isFiltered || result.sort != BrowseSortMode.NEUTRON_DEFAULT ||
@@ -1069,7 +1176,7 @@ internal class QueuePageController(
         val total = topLevel?.items?.size ?: 0
         val shown = displayedCount ?: renderedBrowse?.takeIf { it.levelItems === topLevel?.items }?.shown?.size
         val suffix = if (topLevel?.allTracks == true) "首" else "项"
-        queueBreadcrumbCount.text = if (isToolTab && browseSearchQuery.isNotBlank() && shown != null) {
+        queueBreadcrumbCount.text = if (isToolTab && (browseSearchQuery.isNotBlank() || bpmFilter != null) && shown != null) {
             "$shown/$total $suffix"
         } else {
             "$total $suffix"
@@ -1077,7 +1184,8 @@ internal class QueuePageController(
         queueRescanBtn.visibility = if (activeQueueTab == QueueTab.PLAYLISTS) View.VISIBLE else View.GONE
         onLibraryScanProgressChanged()
         queueSearchBtn.visibility = if (isToolTab) View.VISIBLE else View.GONE
-        queueSortBtn.visibility = if (isToolTab) View.VISIBLE else View.GONE
+        val bpmRoot = activeQueueTab == QueueTab.BPM && topLevel?.path == null
+        queueSortBtn.visibility = if (isToolTab && !bpmRoot && activeQueueTab != QueueTab.MOST_PLAYED) View.VISIBLE else View.GONE
         queueBreadcrumbBar.visibility = View.VISIBLE
         if (isToolTab) {
             updateBrowseActionButtons()
@@ -1087,6 +1195,7 @@ internal class QueuePageController(
     private fun handleQueueRowClick(row: QueueDisplayRow) {
         when (row) {
             is QueueDisplayRow.GroupRow -> {
+                bpmFilter = null
                 dismissBrowseSortPopup()
                 closeBrowseSearch(clearQuery = true, render = false)
                 val stack = browseStacks.getOrPut(activeQueueTab) { ArrayDeque() }
@@ -1111,7 +1220,8 @@ internal class QueuePageController(
                 }
                 val visibleOrder = renderedBrowse ?: return
                 browseWorker.execute {
-                    val plan = BrowseQueueOrderPlanner.buildBrowsePlayOrderPlan(
+                    val plan = if (bItem.browsePath.startsWith("bpm:") && bItem.browsePath != BpmCatalog.ALL) null
+                    else BrowseQueueOrderPlanner.buildBrowsePlayOrderPlan(
                         visibleOrder.ordered, bItem, visibleOrder.sort
                     )
                     handler.post {
@@ -1253,6 +1363,7 @@ internal class QueuePageController(
 
     private fun updateDisplayedQueueList() {
         when (activeQueueTab) {
+            QueueTab.MOST_PLAYED -> loadMostPlayed()
             QueueTab.HISTORY -> {
                 listView.dragEnabled = false
                 val hist = rawHistoryItems.filterNot {

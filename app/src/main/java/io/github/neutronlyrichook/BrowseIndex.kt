@@ -100,6 +100,8 @@ internal class BrowseIndex(val items: List<LibraryBrowseItem>) {
                 BrowseSortMode.TRACK_ASC -> compareDiscTrack(first, second)
                 BrowseSortMode.DURATION_ASC -> knownLast(first.durationSec).compareTo(knownLast(second.durationSec))
                 BrowseSortMode.DURATION_DESC -> second.durationSec.compareTo(first.durationSec)
+                BrowseSortMode.BPM_ASC -> knownLast(first.bpm.toLong()).compareTo(knownLast(second.bpm.toLong()))
+                BrowseSortMode.BPM_DESC -> second.bpm.compareTo(first.bpm)
                 else -> 0
             }
             if (comparison != 0) comparison

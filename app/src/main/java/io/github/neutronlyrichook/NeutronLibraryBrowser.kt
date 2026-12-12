@@ -24,6 +24,7 @@ internal object NeutronLibraryBrowser {
         currentGuid: Long
     ): List<LibraryBrowseItem> {
         return when (tab) {
+            QueueTab.MOST_PLAYED -> browseMostPlayed(context, currentGuid)
             QueueTab.PLAYLISTS -> {
                 val folders = browseMlibPath(mpCls, context, "TOP:8,ITR:0,POS:0|", currentGuid)
                 val playlists = browseMlibPath(mpCls, context, "TOP:0,ITR:0,POS:0|", currentGuid)
@@ -63,6 +64,54 @@ internal object NeutronLibraryBrowser {
             QueueTab.ALBUMS -> browseMlibPath(mpCls, context, "TOP:3,ITR:0,POS:0|", currentGuid)
             else -> emptyList()
         }
+    }
+
+    private fun browseMostPlayed(context: Context?, currentGuid: Long): List<LibraryBrowseItem> {
+        val dbFile = resolveDbFile(context) ?: return emptyList()
+        return runCatching {
+            LibrarySnapshot.open(dbFile).use { db ->
+                val counts = linkedMapOf<Long, Long>()
+                db.rawQuery(
+                    "SELECT guid, times_play FROM plist_most_played WHERE times_play > 0 ORDER BY times_play DESC",
+                    null
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        counts.putIfAbsent(cursor.getLong(0), cursor.getLong(1))
+                    }
+                }
+                val details = enrichTrackDetailsFromDb(db, counts.keys.toList())
+                mostPlayedItems(counts, details, currentGuid)
+            }
+        }.onFailure {
+            XposedBridge.log("$TAG: browseMostPlayed failed: ${it.message}")
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun mostPlayedItems(
+        counts: Map<Long, Long>,
+        details: Map<Long, QueueTrackItem>,
+        currentGuid: Long
+    ): List<LibraryBrowseItem> = counts.mapNotNull { (guid, count) ->
+        val track = details[guid] ?: return@mapNotNull null
+        if (TrackCatalog.isPlaceholderTrackMeta(track.title, track.artist, track.filePath)) return@mapNotNull null
+        val mediaId = TrackCatalog.buildTrackMediaId(0L, 27, guid, 0L) ?: return@mapNotNull null
+        LibraryBrowseItem(
+            isGroup = false,
+            title = track.title,
+            subtitle = track.artist,
+            album = track.album,
+            playCount = count,
+            playMediaId = mediaId,
+            guid = guid,
+            containerType = 27,
+            filePath = track.filePath,
+            coverPath = track.coverPath,
+            isCurrent = guid == currentGuid,
+            durationSec = track.durationSec,
+            trackNr = track.trackNr,
+            discNr = track.discNr,
+            fileTime = track.fileTime
+        )
     }
 
     fun browseMlibPath(
@@ -136,7 +185,7 @@ internal object NeutronLibraryBrowser {
             val dbFile = resolveDbFile(context)
             if (dbFile != null) {
                 runCatching {
-                    SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    LibrarySnapshot.open(dbFile).use { db ->
                         enrichTrackDetailsFromDb(db, leafGuids)
                     }
                 }.getOrDefault(emptyMap())
@@ -158,6 +207,7 @@ internal object NeutronLibraryBrowser {
             val fallback = if (artist == null || album == null) sanitizeRawTrackSubtitle(item.subtitle) else null
             draft[index] = if (details != null) {
                 item.copy(
+                    title = details.title.ifBlank { item.title },
                     subtitle = artist ?: fallback?.first.orEmpty().ifBlank { details.artist },
                     filePath = details.filePath,
                     coverPath = details.coverPath,
