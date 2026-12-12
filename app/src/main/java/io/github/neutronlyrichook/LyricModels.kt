@@ -175,6 +175,12 @@ data class PlaybackSnapshot(
     val isFavorited: Boolean
         get() = rating >= 5
 
+    internal fun hasSamePresentationAs(other: PlaybackSnapshot): Boolean =
+        guid == other.guid && title == other.title && artist == other.artist && album == other.album &&
+            isPlaying == other.isPlaying && rating == other.rating && durationMs == other.durationMs &&
+            shuffleEnabled == other.shuffleEnabled && repeatMode == other.repeatMode &&
+            albumArt === other.albumArt && lyrics === other.lyrics
+
     fun estimatedPositionMs(nowRealtimeMs: Long): Long {
         if (!isPlaying || positionUpdatedRealtimeMs <= 0L) return positionMs.coerceAtLeast(0L)
         val elapsed = (nowRealtimeMs - positionUpdatedRealtimeMs).coerceAtLeast(0L)

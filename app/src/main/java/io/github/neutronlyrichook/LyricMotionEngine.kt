@@ -84,11 +84,13 @@ object LyricEmphasisMath {
     private const val FLAMINGO_LETTER_WINDOW = 0.68f
     private const val FLAMINGO_LETTER_SPREAD = 1f - FLAMINGO_LETTER_WINDOW
 
+    private val wordLiftSpring = ReferenceLyricSpring(0f, 0f, 1f, 1f, 2f * 0.93f * 5f, 25f)
+
     /** Apple Music `2dp` word lift spring (`dampingRatio = 0.93`, `stiffness = 25`). */
     fun appleReferenceWordLift(elapsedMs: Long): Float {
         if (elapsedMs <= 0L) return 0f
         val t = elapsedMs.coerceAtMost(10_000L) / 1000f
-        return ReferenceLyricSpring(0f, 0f, 1f, 1f, 2f * 0.93f * 5f, 25f).position(t)
+        return wordLiftSpring.position(t)
     }
 
     /** Duration-dependent attack + Flamingo 500ms trailing tail release. */
@@ -283,11 +285,11 @@ class LyricRowWaveAnimator : Choreographer.FrameCallback {
 
         val first = lv.firstVisiblePosition
         val last = first + lv.childCount - 1
-        val toRemove = ArrayList<Int>()
-
-        for ((pos, state) in rowSprings) {
+        val iterator = rowSprings.iterator()
+        while (iterator.hasNext()) {
+            val (pos, state) = iterator.next()
             if (pos !in first..last) {
-                toRemove.add(pos)
+                iterator.remove()
                 continue
             }
             val child = lv.getChildAt(pos - first) ?: continue
@@ -303,12 +305,11 @@ class LyricRowWaveAnimator : Choreographer.FrameCallback {
             state.velocity = v
             if (abs(p) <= 0.1f && abs(v) <= 0.1f) {
                 child.translationY = 0f
-                toRemove.add(pos)
+                iterator.remove()
             } else {
                 child.translationY = p
             }
         }
-        for (pos in toRemove) rowSprings.remove(pos)
 
         if (rowSprings.isNotEmpty()) {
             Choreographer.getInstance().postFrameCallback(this)
@@ -329,11 +330,13 @@ data class LyricInterlude(
     fun isActiveAt(positionMs: Long): Boolean = positionMs in startMs until endMs
 }
 
-fun computeLyricInterludes(lines: List<LyricLine>): List<LyricInterlude> {
+fun computeLyricInterludes(
+    lines: List<LyricLine>,
+    endTimes: LongArray = computeLineEndTimes(lines)
+): List<LyricInterlude> {
     if (lines.isEmpty()) return emptyList()
     val minGapMs = 7_000L
     val out = ArrayList<LyricInterlude>()
-    val endTimes = computeLineEndTimes(lines)
     lines.first().takeIf { it.timeMs >= minGapMs }?.let { first ->
         out.add(LyricInterlude(startMs = 0L, endMs = first.timeMs, nextLineIndex = 0))
     }
@@ -356,10 +359,9 @@ fun resolvePrimaryLineEndMs(
 ): Long {
     val nextStart = followingLine?.timeMs?.takeIf { it > line.timeMs }
     val bgWordEnd = line.backgroundWords.maxOfOrNull { it.endMs }
-    val bgTimedEnd = listOfNotNull(
-        line.backgroundEndMs.takeIf { it > line.timeMs },
-        bgWordEnd
-    ).maxOrNull()
+    val bgTimedEnd = if (line.backgroundEndMs > line.timeMs) {
+        max(line.backgroundEndMs, bgWordEnd ?: Long.MIN_VALUE)
+    } else bgWordEnd
 
     if (line.text.isBlank() && !line.backgroundText.isNullOrBlank()) {
         val bgOnlyEnd = bgTimedEnd
@@ -419,47 +421,21 @@ private fun normalizedDuetText(line: LyricLine): String = buildString {
 }.lowercase().replace(DUET_WS_REGEX, "")
 
 fun computeLineEndTimes(lines: List<LyricLine>): LongArray {
-    if (lines.isEmpty()) return LongArray(0)
-    return LongArray(lines.size) { i ->
-        val line = lines[i]
-        var following: LyricLine? = null
-        for (j in (i + 1) until lines.size) {
-            if (lines[j].timeMs > line.timeMs) {
-                following = lines[j]
-                break
-            }
+    val ends = LongArray(lines.size)
+    var start = 0
+    while (start < lines.size) {
+        val time = lines[start].timeMs
+        var next = start + 1
+        while (next < lines.size && lines[next].timeMs == time) next++
+        var following = next
+        while (following < lines.size && lines[following].timeMs <= time) following++
+        val nextLine = lines.getOrNull(following)
+        for (i in start until next) {
+            ends[i] = resolvePrimaryLineEndMs(lines[i], nextLine, next - start > 1)
         }
-        val sameTs = (i > 0 && lines[i - 1].timeMs == line.timeMs) ||
-            (i + 1 < lines.size && lines[i + 1].timeMs == line.timeMs)
-        resolvePrimaryLineEndMs(line, following, sameTs)
+        start = next
     }
-}
-
-fun computeActiveLineIndices(
-    lines: List<LyricLine>,
-    endTimesMs: LongArray,
-    primaryActiveIdx: Int,
-    posMs: Long,
-    hasActiveInterlude: Boolean
-): Set<Int> {
-    if (hasActiveInterlude || lines.isEmpty()) return emptySet()
-    val result = LinkedHashSet<Int>(4)
-    if (primaryActiveIdx in lines.indices) {
-        result.add(primaryActiveIdx)
-    }
-    for (i in lines.indices) {
-        val line = lines[i]
-        val sameTs = (i > 0 && lines[i - 1].timeMs == line.timeMs) ||
-            (i + 1 < lines.size && lines[i + 1].timeMs == line.timeMs)
-        val simultaneous = !line.isTtml && (line.words.isNotEmpty() || sameTs)
-        if ((line.isTtml || line.isDuetLine || simultaneous) &&
-            posMs >= line.timeMs &&
-            posMs < endTimesMs.getOrElse(i) { line.timeMs + 4_000L }
-        ) {
-            result.add(i)
-        }
-    }
-    return result
+    return ends
 }
 
 /**

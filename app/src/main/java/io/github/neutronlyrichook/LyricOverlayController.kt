@@ -37,7 +37,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
-import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -122,6 +122,12 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var activeShell: OverlayShellViews? = null
 
     private var currentSnapshot: PlaybackSnapshot = PlaybackSnapshot()
+    private var hasBoundSnapshot = false
+    private val snapshotPending = AtomicBoolean(false)
+    private val applyLatestSnapshot = Runnable {
+        snapshotPending.set(false)
+        applySnapshot(PlaybackStateStore.snapshot, forceScroll = false)
+    }
     private var albumPalette: HalcyonPalette = HalcyonPalette.Default
     private val activePalette: HalcyonPalette
         get() = videoCover.visibleAppearance?.palette ?: albumPalette
@@ -1069,8 +1075,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                 } else {
                     val previewMs = (currentSnapshot.durationMs * fraction).toLong()
                     val remMs = (currentSnapshot.durationMs - previewMs).coerceAtLeast(0L)
-                    timeCurrentView.text = formatTime(previewMs)
-                    timeRemainingView.text = "-${formatTime(remMs)}"
+                    timeCurrentView.showTime(previewMs)
+                    timeRemainingView.showTime(remMs, remaining = true)
                 }
             } else {
                 if (lyricOffsetSeekMode) {
@@ -1539,17 +1545,16 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         handler.removeCallbacks(chromeAutoHideRunnable)
         waveAnimator.cancelAndReset(lyricListView)
         PlaybackStateStore.removeListener(this)
+        handler.removeCallbacks(applyLatestSnapshot)
         hdrHelper.release(dialog.window)
-        backdropView.setPlaybackActive(active = false, playing = false)
         videoCover.release()
         dismissDialogOnly()
+        backdropView.release()
         queuePage.release()
     }
 
     override fun onSnapshotChanged(snapshot: PlaybackSnapshot) {
-        handler.post {
-            applySnapshot(PlaybackStateStore.snapshot, forceScroll = false)
-        }
+        if (snapshotPending.compareAndSet(false, true)) handler.post(applyLatestSnapshot)
     }
 
     override fun onLyricsScreenStateChanged(open: Boolean) {
@@ -2240,6 +2245,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun applySnapshot(snapshot: PlaybackSnapshot, forceScroll: Boolean) {
         val shell = activeShell ?: return
+        // Progress callbacks and seeks move the clock without changing the rest of the UI.
+        if (!forceScroll && hasBoundSnapshot && snapshot.hasSamePresentationAs(currentSnapshot)) {
+            currentSnapshot = snapshot
+            if (isResumed && dialog.isShowing) updateLiveProgressAndHighlight(allowScroll = false)
+            return
+        }
+        hasBoundSnapshot = true
         val trackChanged = snapshot.guid != currentSnapshot.guid || snapshot.title != currentSnapshot.title
         val shuffleChanged = snapshot.shuffleEnabled != currentSnapshot.shuffleEnabled
         val lyricsChanged = snapshot.lyrics !== currentSnapshot.lyrics
@@ -2296,8 +2308,6 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             44f,
             44f
         )
-        val remInitMs = (snapshot.durationMs - snapshot.positionMs).coerceAtLeast(0L)
-        shell.timeTotalView.text = "-${formatTime(remInitMs)}"
         updateQualityChipText()
         updateCornerActionStates()
         updateHeaderFavoriteState(shell, activePalette.onBackground)
@@ -2355,8 +2365,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
         if (lyricOffsetSeekMode || previewSeekFraction == null) {
             val remMs = (durMs - posMs).coerceAtLeast(0L)
-            shell.timeCurrentView.text = formatTime(posMs)
-            shell.timeTotalView.text = "-${formatTime(remMs)}"
+            shell.timeCurrentView.showTime(posMs)
+            shell.timeTotalView.showTime(remMs, remaining = true)
         }
 
         if (previewSeekFraction == null) {
@@ -2374,22 +2384,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         if (lines.isEmpty() || !currentSnapshot.lyrics.synced) return
 
         val lyricPosMs = (posMs - trackOffsetMs).coerceAtLeast(0L)
-        val endTimes = adapter.getEndTimesMs()
-        val targetInterlude = adapter.findActiveInterlude(lyricPosMs)
-        val rawLineIdx = PlaybackStateStore.findActiveLineIndex(lines, lyricPosMs, endTimes)
-        val visualLineIdx = if (targetInterlude != null) -1 else rawLineIdx
-        val activeIndices = computeActiveLineIndices(lines, endTimes, visualLineIdx, lyricPosMs, targetInterlude != null)
-        val focusAdapterPos = if (targetInterlude != null) {
-            targetInterlude.nextLineIndex
-        } else if (rawLineIdx >= 0) {
-            var earliestSameTs = rawLineIdx
-            while (earliestSameTs > 0 && lines[earliestSameTs - 1].timeMs == lines[rawLineIdx].timeMs) {
-                earliestSameTs--
-            }
-            earliestSameTs
-        } else {
-            -1
-        }
+        val (visualLineIdx, activeIndices, targetInterlude, focusAdapterPos) = adapter.highlightAt(lyricPosMs)
 
         val focusChanged = focusAdapterPos != activeFocusAdapterPos || adapter.currentInterlude() != targetInterlude
         val activeSetChanged = activeIndices != adapter.getActiveLineIndices()
@@ -2462,11 +2457,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
     }
 
-    private fun formatTime(ms: Long): String {
+    private fun TextView.showTime(ms: Long, remaining: Boolean = false) {
         val totalSec = (ms / 1000L).coerceAtLeast(0L)
-        val min = totalSec / 60L
+        // Each label has a fixed role and owns its cache across previews and orientation changes.
+        if ((tag as? Long) == totalSec) return
+        tag = totalSec
         val sec = totalSec % 60L
-        return String.format(Locale.US, "%d:%02d", min, sec)
+        val sign = if (remaining) "-" else ""
+        text = "$sign${totalSec / 60L}:${sec / 10L}${sec % 10L}"
     }
-
 }

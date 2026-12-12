@@ -226,11 +226,11 @@ class HalcyonGlowSeekBar(context: Context) : View(context) {
         }
 
         val trackHeight = currentTrackHeightPx.coerceAtMost(h)
-        shader.setFloatUniform("uResolution", floatArrayOf(w, h))
-        shader.setFloatUniform("uTrackCanvasSize", floatArrayOf(w, h))
-        shader.setFloatUniform("uTrackPosition", floatArrayOf(0f, h / 2f))
-        shader.setFloatUniform("uTrackSize", floatArrayOf(w, trackHeight))
-        shader.setFloatUniform("uHeadSize", floatArrayOf(headWidth, headHeight))
+        shader.setFloatUniform("uResolution", w, h)
+        shader.setFloatUniform("uTrackCanvasSize", w, h)
+        shader.setFloatUniform("uTrackPosition", 0f, h / 2f)
+        shader.setFloatUniform("uTrackSize", w, trackHeight)
+        shader.setFloatUniform("uHeadSize", headWidth, headHeight)
         shader.setFloatUniform("uTrackProgress", shown)
         shader.setFloatUniform("uHeadGlowAlpha", currentGlowAlpha)
         shader.setFloatUniform("uHdrBoost", 1f)

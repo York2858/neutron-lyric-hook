@@ -300,7 +300,9 @@ internal class QueueAdapter(
             return
         }
         holder.cover.setCoverBitmap(null, coverAccent())
-        if (released || (item.coverPath.isNullOrBlank() && item.filePath.isNullOrBlank())) return
+        if (released || QueueCoverRepository.isKnownMissing(item.guid) ||
+            (item.coverPath.isNullOrBlank() && item.filePath.isNullOrBlank())
+        ) return
 
         val generation = holder.coverGeneration
         val task = Runnable {

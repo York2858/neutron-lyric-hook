@@ -99,7 +99,7 @@ internal object LyricInfoPayload {
         for (line in lines) {
             if (line.text.isBlank()) continue
             val t = shift(line.timeMs, offsetMs)
-            sb.append('[').append(timestamp(t)).append(']')
+            sb.append('[').appendTimestamp(t).append(']')
             appendSingleLineText(sb, line.text)
             sb.append('\n')
         }
@@ -111,35 +111,48 @@ internal object LyricInfoPayload {
      * real word timing. Other rows retain their original line timing.
      */
     internal fun buildRawLrc(lines: List<LyricLine>, offsetMs: Int): String? {
+        if (lines.none { it.words.isNotEmpty() }) return null
         val sb = StringBuilder(lines.size * 48)
         var hasWordTiming = false
         for (line in lines) {
             if (line.text.isBlank()) continue
             val lineStart = shift(line.timeMs, offsetMs)
-            sb.append('[').append(timestamp(lineStart)).append(']')
-            val words = line.words.filter { it.text.isNotEmpty() }
-            if (words.none { it.text.isNotBlank() && it.endMs > it.beginMs } ||
-                words.any { it.beginMs < line.timeMs } ||
-                words.zipWithNext().any { (first, second) -> first.beginMs > second.beginMs }
-            ) {
+            sb.append('[').appendTimestamp(lineStart).append(']')
+            val last = lastTimedWord(line)
+            if (last == null) {
                 appendSingleLineText(sb, line.text)
                 sb.append('\n')
                 continue
             }
             hasWordTiming = true
-            for (word in words) {
-                sb.append('<').append(timestamp(shift(word.beginMs, offsetMs))).append('>')
+            for (word in line.words) {
+                if (word.text.isEmpty()) continue
+                sb.append('<').appendTimestamp(shift(word.beginMs, offsetMs)).append('>')
                 appendSingleLineText(sb, word.text)
             }
-            val last = words.last()
             val end = last.endMs.takeIf { it > last.beginMs } ?: line.endTimeMs
             val endTime = shift(end, offsetMs)
             if (endTime > shift(last.beginMs, offsetMs)) {
-                sb.append('<').append(timestamp(endTime)).append('>')
+                sb.append('<').appendTimestamp(endTime).append('>')
             }
             sb.append('\n')
         }
-        return sb.toString().takeIf { hasWordTiming }
+        return if (hasWordTiming) sb.toString() else null
+    }
+
+    // Validate before emitting any tags so malformed timing falls back to a plain line.
+    private fun lastTimedWord(line: LyricLine): LyricWordSpan? {
+        var previous = line.timeMs
+        var last: LyricWordSpan? = null
+        var timed = false
+        for (word in line.words) {
+            if (word.text.isEmpty()) continue
+            if (word.beginMs < previous) return null
+            if (word.endMs > word.beginMs && word.text.isNotBlank()) timed = true
+            previous = word.beginMs
+            last = word
+        }
+        return if (timed) last else null
     }
 
     /** Translation lane: one entry per main line, aligned by its absolute start time. */
@@ -152,7 +165,7 @@ internal object LyricInfoPayload {
             if (translation.isEmpty() || translation == line.text.trim()) continue
             val t = shift(line.timeMs, offsetMs)
             if (!seenTimes.add(t)) continue
-            sb.append('[').append(timestamp(t)).append(']')
+            sb.append('[').appendTimestamp(t).append(']')
             appendSingleLineText(sb, translation)
             sb.append('\n')
             emitted++
@@ -160,12 +173,18 @@ internal object LyricInfoPayload {
         return if (emitted == 0) null else sb.toString()
     }
 
-    internal fun timestamp(ms: Long): String {
+    private fun StringBuilder.appendTimestamp(ms: Long): StringBuilder {
         val clamped = ms.coerceAtLeast(0L)
         val minutes = clamped / 60_000L
         val seconds = (clamped % 60_000L) / 1000L
         val millis = clamped % 1000L
-        return String.format(Locale.US, "%02d:%02d.%03d", minutes, seconds, millis)
+        if (minutes < 10L) append('0')
+        append(minutes).append(':')
+        if (seconds < 10L) append('0')
+        append(seconds).append('.')
+        if (millis < 100L) append('0')
+        if (millis < 10L) append('0')
+        return append(millis)
     }
 
     private fun shift(timeMs: Long, offsetMs: Int): Long =

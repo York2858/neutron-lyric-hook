@@ -168,4 +168,27 @@ class LyricInfoPayloadTest {
         assertTrue(LyricInfoPayload.trackKey(snap).startsWith("t|"))
         assertTrue(LyricInfoPayload.trackKey(snap).contains("示例歌曲"))
     }
+
+    @Test
+    fun preservesPaddingAndMinutesBeyondTwoDigits() {
+        val lines = listOf(line(7, "a"), line(61_012, "b"), line(6_059_999, "c"))
+        assertEquals("[00:00.007]a\n[01:01.012]b\n[100:59.999]c\n", LyricInfoPayload.buildLineLrc(lines, 0))
+    }
+
+    @Test
+    fun ignoresEmptyWordsAndFallsBackForReversedOrEarlyWordTimes() {
+        val lines = listOf(
+            line(0, "ok", words = listOf(
+                LyricWordSpan(100, 200, "ok"), LyricWordSpan(0, 1, "")
+            )),
+            line(300, "reversed", words = listOf(
+                LyricWordSpan(500, 600, "rev"), LyricWordSpan(400, 500, "ersed")
+            )),
+            line(700, "early", words = listOf(LyricWordSpan(699, 800, "early")))
+        )
+        assertEquals(
+            "[00:00.000]<00:00.100>ok<00:00.200>\n[00:00.300]reversed\n[00:00.700]early\n",
+            LyricInfoPayload.buildRawLrc(lines, 0)
+        )
+    }
 }

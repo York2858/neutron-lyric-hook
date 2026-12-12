@@ -56,8 +56,16 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
     private val dstRect = RectF()
     private var scrimHeight = -1
 
-    private var dynPixels = IntArray(0)
-    private var dynTemp = IntArray(0)
+    // Worker-only scratch space. Published frames may still be in use by RenderThread.
+    private var flowBuffer: Bitmap? = null
+    private val flowCanvas = Canvas()
+    private val flowMatrix = Matrix()
+    private val flowBlur = BlurBuffer()
+
+    private class BlurBuffer {
+        var pixels = IntArray(0)
+        var temp = IntArray(0)
+    }
 
     // Backdrop mode & settings aligned with lyricon-source
     private var backgroundMode: Int = 0 // 0=AppleFlow, 1=BeautifulLyrics, 2=CoverBlur, 3=CoverGradient
@@ -142,12 +150,8 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
     }
 
     fun updatePlaybackPosition(posMs: Long) {
-        if (playbackPosMs != posMs) {
-            playbackPosMs = posMs
-            if (backgroundMode == 1 && isActive && isPlaying) {
-                invalidate()
-            }
-        }
+        // BeautifulLyrics already has its own frame scheduler.
+        playbackPosMs = posMs
     }
 
     private fun updateBackdropRenderEffect() {
@@ -206,7 +210,15 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun release() {
+        mainHandler.removeCallbacks(frameScheduler)
+        pendingRender = false
+        contentGeneration++
+        worker.shutdownNow()
+    }
+
     fun setPlaybackActive(active: Boolean, playing: Boolean) {
+        if (worker.isShutdown) return
         val wasAnimating = isActive && isPlaying
         if (wasAnimating && !(active && playing)) {
             pausedPhaseMs += SystemClock.uptimeMillis() - phaseStartMs
@@ -245,7 +257,7 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
 
     private fun requestFrameRender() {
         val cover = sourceCover ?: return
-        if (backgroundMode != 0 || width <= 0 || height <= 0 || cover.isRecycled) return
+        if (worker.isShutdown || backgroundMode != 0 || width <= 0 || height <= 0 || cover.isRecycled) return
         if (renderInFlight) {
             pendingRender = true
             return
@@ -305,8 +317,13 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         val downsample = if (densityDpi >= 420) 24f else 16f
         val w = ((viewportW * 1.3f) / downsample).roundToInt().coerceAtLeast(4)
         val h = ((viewportH * 1.3f) / downsample).roundToInt().coerceAtLeast(4)
-        val frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(frame)
+        val frame = flowBuffer?.takeIf { it.width == w && it.height == h }
+            ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                flowBuffer = it
+                flowCanvas.setBitmap(it)
+            }
+        frame.eraseColor(Color.TRANSPARENT)
+        val canvas = flowCanvas
 
         val diagonal = (max(w, h) * 1.3f).roundToInt().coerceAtLeast(1).toFloat()
         val coverScale = diagonal / max(cover.height, 1)
@@ -316,7 +333,7 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         val centerX = w / 2f
         val centerY = h / 2f
 
-        val matrix = Matrix()
+        val matrix = flowMatrix
         val rot = (timeMs % 70_000L) / 70_000f * 360f
         drawFlowLayer(
             canvas, cover, matrix, coverScale, rotatePivot, translateX, translateY,
@@ -337,19 +354,9 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         canvas.drawColor(washPrimaryArgb)
         canvas.drawColor(washSecondaryArgb)
 
-        val blurred = blurBitmapFast(frame, blurRadius)
-        val cropW = (blurred.width / 1.3f).roundToInt().coerceIn(1, blurred.width)
-        val cropH = (blurred.height / 1.3f).roundToInt().coerceIn(1, blurred.height)
-        val result = Bitmap.createBitmap(
-            blurred,
-            ((blurred.width - cropW) / 2).coerceAtLeast(0),
-            ((blurred.height - cropH) / 2).coerceAtLeast(0),
-            cropW,
-            cropH
-        )
-        if (result !== blurred) blurred.recycle()
-        if (frame !== blurred && frame !== result) frame.recycle()
-        return result
+        val cropW = (w / 1.3f).roundToInt().coerceIn(1, w)
+        val cropH = (h / 1.3f).roundToInt().coerceIn(1, h)
+        return blurBitmapFast(frame, blurRadius, flowBlur, cropW, cropH)
     }
 
     private fun drawFlowLayer(
@@ -382,16 +389,22 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         canvas.drawBitmap(cover, matrix, artPaint)
     }
 
-    private fun blurBitmapFast(bitmap: Bitmap, radius: Int): Bitmap {
+    private fun blurBitmapFast(
+        bitmap: Bitmap,
+        radius: Int,
+        buffer: BlurBuffer,
+        cropWidth: Int = bitmap.width,
+        cropHeight: Int = bitmap.height
+    ): Bitmap {
         val r = radius.coerceIn(1, 25)
         val width = bitmap.width
         val height = bitmap.height
         if (width <= 1 || height <= 1) return bitmap
         val count = width * height
-        if (dynPixels.size < count) dynPixels = IntArray(count)
-        if (dynTemp.size < count) dynTemp = IntArray(count)
-        val pixels = dynPixels
-        val temp = dynTemp
+        if (buffer.pixels.size < count) buffer.pixels = IntArray(count)
+        if (buffer.temp.size < count) buffer.temp = IntArray(count)
+        val pixels = buffer.pixels
+        val temp = buffer.temp
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
         val window = r * 2 + 1
 
@@ -440,8 +453,10 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
             }
         }
 
-        val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        result.setPixels(pixels, 0, width, 0, 0, width, height)
+        // Copy just the visible center from the blurred pixels, retaining the full blur margin.
+        val offset = ((height - cropHeight) / 2) * width + (width - cropWidth) / 2
+        val result = Bitmap.createBitmap(cropWidth, cropHeight, Bitmap.Config.ARGB_8888)
+        result.setPixels(pixels, offset, width, 0, 0, cropWidth, cropHeight)
         return result
     }
 
@@ -525,8 +540,9 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
                 if (staticBlurSourceRef !== cover || staticBlurCover == null) {
                     staticBlurSourceRef = cover
                     val small = Bitmap.createScaledBitmap(cover, 64, 64, true)
-                    staticBlurCover = blurBitmapFast(small, 12)
-                    if (staticBlurCover !== small) small.recycle()
+                    // A previous flow render can still be using its buffers during a mode switch.
+                    staticBlurCover = blurBitmapFast(small, 12, BlurBuffer())
+                    if (small !== cover && staticBlurCover !== small) small.recycle()
                 }
                 staticBlurCover ?: cover
             }

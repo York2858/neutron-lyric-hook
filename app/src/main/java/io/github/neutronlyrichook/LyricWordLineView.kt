@@ -66,7 +66,8 @@ class LyricWordLineView(context: Context) : View(context) {
         val units: List<VisualUnit>,
         val width: Float,
         var offsetX: Float = 0f,
-        var baselineY: Float = 0f
+        var baselineY: Float = 0f,
+        var rainbowShader: LinearGradient? = null
     )
 
     private val density = resources.displayMetrics.density
@@ -117,6 +118,7 @@ class LyricWordLineView(context: Context) : View(context) {
     private var rowHeightPx = 0f
     private var rowStepPx = 0f
     private var ascentPx = 0f
+    private var descentPx = 0f
     private var cachedBlurKey = -1
 
     private var downX = 0f
@@ -159,6 +161,7 @@ class LyricWordLineView(context: Context) : View(context) {
 
         val fm = bgPaint.fontMetrics
         ascentPx = -fm.ascent
+        descentPx = fm.descent
         val lineNatural = ceil((fm.descent - fm.ascent).toDouble()).toFloat()
         topPaddingPx = ceil((textPx * 0.16f).toDouble()).toFloat()
         rowHeightPx = lineNatural + topPaddingPx + ceil((textPx * 0.08f).toDouble()).toFloat()
@@ -207,6 +210,9 @@ class LyricWordLineView(context: Context) : View(context) {
             abs(hdrRatio - windowHdrRatio) > 0.01f ||
             wordSeekEnabled != wordSeek
 
+        if (hdrHighlightEnabled != hdrHighlight || hdrRatio != windowHdrRatio) {
+            for (row in visualRows) row.rainbowShader = null
+        }
         wordLiftEnabled = wordLift
         sustainMotion = sustainMotionEnabled
         sustainThresholdMs = sustainThreshold.coerceIn(300, 3000)
@@ -293,7 +299,7 @@ class LyricWordLineView(context: Context) : View(context) {
     private fun findUnitAt(x: Float, y: Float): VisualUnit? {
         for (row in visualRows) {
             val rowTop = row.baselineY - ascentPx - topPaddingPx * 0.5f
-            val rowBot = row.baselineY + bgPaint.fontMetrics.descent + rowStepPx * 0.25f
+            val rowBot = row.baselineY + descentPx + rowStepPx * 0.25f
             if (y < rowTop || y > rowBot) continue
             for (u in row.units) {
                 val ux0 = row.offsetX + u.x0
@@ -542,6 +548,7 @@ class LyricWordLineView(context: Context) : View(context) {
         val availWidth = (viewWidth - paddingLeft - paddingRight).coerceAtLeast(1)
         for (idx in visualRows.indices) {
             val r = visualRows[idx]
+            r.rainbowShader = null
             r.offsetX = paddingLeft + computeRowStartOffset(availWidth, r.width)
             r.baselineY = paddingTop + topPaddingPx + ascentPx + idx * rowStepPx
         }
@@ -570,7 +577,7 @@ class LyricWordLineView(context: Context) : View(context) {
         val clock = currentTimeMs
         val dimColor = ((255 * DEFAULT_KARAOKE_DIM_ALPHA).roundToInt() shl 24) or baseRgb
         val fillColor = if (rainbowEnabled) {
-            boostColorHdr(Color.HSVToColor(floatArrayOf(150f, 0.88f, 1f)))
+            boostColorHdr(RAINBOW_FILL)
         } else {
             boostColorHdr((0xFF shl 24) or baseRgb)
         }
@@ -579,7 +586,7 @@ class LyricWordLineView(context: Context) : View(context) {
             val rowLeft = row.offsetX
             val rowWidth = row.width.coerceAtLeast(1f)
             val rainbowShader = if (rainbowEnabled) {
-                buildRowRainbowShader(rowLeft, rowLeft + rowWidth)
+                row.rainbowShader ?: buildRowRainbowShader(rowLeft, rowLeft + rowWidth).also { row.rainbowShader = it }
             } else null
 
             for (i in row.units.indices) {
@@ -629,17 +636,27 @@ class LyricWordLineView(context: Context) : View(context) {
                     clampShiftX = (overflow - leftRoom).coerceAtLeast(0f) - (overflow - rightRoom).coerceAtLeast(0f)
                 }
 
-                val soft = if (sustainMotion) {
-                    (30f * density / uw).coerceIn(DEFAULT_KARAOKE_FEATHER, 1f)
-                } else {
-                    DEFAULT_KARAOKE_FEATHER
+                // All letters and their halos share the same reveal edge for this unit.
+                if (progress > 0f && progress < 1f) {
+                    val soft = if (sustainMotion) {
+                        (30f * density / uw).coerceIn(DEFAULT_KARAOKE_FEATHER, 1f)
+                    } else DEFAULT_KARAOKE_FEATHER
+                    val edge = progress * (1f + soft)
+                    val solidFrac = (edge - soft).coerceIn(0f, 1f)
+                    val clearFrac = edge.coerceIn(0f, 1f)
+                    val maskStartX = ux0 + solidFrac * uw
+                    val maskEndX = ux0 + max(solidFrac + 0.0005f, clearFrac) * uw
+                    maskPaint.shader = LinearGradient(
+                        maskStartX, 0f, maskEndX, 0f,
+                        Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP
+                    )
                 }
+                val glowStrength = sustainEnvelope.coerceIn(0f, if (hdrHighlightEnabled) 2.2f else 1.5f)
 
                 fun paintUnitPass(
                     subText: String,
                     subX: Float,
                     subWidth: Float,
-                    relXStart: Float,
                     subScale: Float,
                     subPivotX: Float,
                     subDy: Float
@@ -651,7 +668,6 @@ class LyricWordLineView(context: Context) : View(context) {
                     }
 
                     // Glow halo (masked to revealed range)
-                    val glowStrength = sustainEnvelope.coerceIn(0f, if (hdrHighlightEnabled) 2.2f else 1.5f)
                     if (glowStrength > 0.02f && progress > 0f) {
                         drawHalo(
                             canvas = canvas,
@@ -661,18 +677,12 @@ class LyricWordLineView(context: Context) : View(context) {
                             ux0 = ux0,
                             uw = uw,
                             progress = progress,
-                            soft = soft,
                             glow = glowStrength,
                             sustainDur = u.sustainDurationMs
                         )
                     }
 
                     // Dim + Feathered Bright Fill
-                    val glowShadow = glowStrength.takeIf { it > 0.05f }?.let { ga ->
-                        val sb = boostColorHdr((0xFF shl 24) or baseRgb)
-                        (6f * ga) to ((0.24f * ga).coerceIn(0f, 1f) to sb)
-                    }
-
                     when {
                         progress <= 0f -> {
                             bgPaint.color = dimColor
@@ -683,11 +693,10 @@ class LyricWordLineView(context: Context) : View(context) {
                         progress >= 1f -> {
                             hlPaint.shader = rainbowShader
                             hlPaint.color = fillColor
-                            if (glowShadow != null) {
-                                val (r, pair) = glowShadow
-                                val (a, col) = pair
-                                val aByte = (a * 255f).roundToInt().coerceIn(0, 255)
-                                hlPaint.setShadowLayer(r, 0f, 0f, (aByte shl 24) or (col and 0x00FFFFFF))
+                            if (glowStrength > 0.05f) {
+                                val col = boostColorHdr((0xFF shl 24) or baseRgb)
+                                val aByte = (0.24f * glowStrength * 255f).roundToInt().coerceIn(0, 255)
+                                hlPaint.setShadowLayer(6f * glowStrength, 0f, 0f, (aByte shl 24) or (col and 0x00FFFFFF))
                             } else {
                                 hlPaint.clearShadowLayer()
                             }
@@ -706,7 +715,7 @@ class LyricWordLineView(context: Context) : View(context) {
                                 subX - pad,
                                 row.baselineY - ascentPx - pad,
                                 subX + subWidth + pad,
-                                row.baselineY + bgPaint.fontMetrics.descent + pad,
+                                row.baselineY + descentPx + pad,
                                 null
                             )
                             hlPaint.shader = rainbowShader
@@ -714,23 +723,13 @@ class LyricWordLineView(context: Context) : View(context) {
                             canvas.drawText(subText, subX, row.baselineY, hlPaint)
                             hlPaint.shader = null
 
-                            val edge = progress * (1f + soft)
-                            val solidFrac = (edge - soft).coerceIn(0f, 1f)
-                            val clearFrac = edge.coerceIn(0f, 1f)
-                            val maskStartX = ux0 + solidFrac * uw
-                            val maskEndX = ux0 + max(solidFrac + 0.0005f, clearFrac) * uw
-                            maskPaint.shader = LinearGradient(
-                                maskStartX, 0f, maskEndX, 0f,
-                                Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP
-                            )
                             canvas.drawRect(
                                 subX - pad,
                                 row.baselineY - ascentPx - pad,
                                 subX + subWidth + pad,
-                                row.baselineY + bgPaint.fontMetrics.descent + pad,
+                                row.baselineY + descentPx + pad,
                                 maskPaint
                             )
-                            maskPaint.shader = null
                             canvas.restoreToCount(sc)
                         }
                     }
@@ -742,7 +741,6 @@ class LyricWordLineView(context: Context) : View(context) {
                         subText = u.text,
                         subX = ux0,
                         subWidth = uw,
-                        relXStart = 0f,
                         subScale = wordScale,
                         subPivotX = (ux0 + ux1) * 0.5f,
                         subDy = dyLift
@@ -767,7 +765,6 @@ class LyricWordLineView(context: Context) : View(context) {
                             subText = ch,
                             subX = cx,
                             subWidth = cw.coerceAtLeast(1f),
-                            relXStart = cx - ux0,
                             subScale = cScale,
                             subPivotX = cx + cw * 0.5f,
                             subDy = cDy
@@ -776,6 +773,7 @@ class LyricWordLineView(context: Context) : View(context) {
                         cx += cw
                     }
                 }
+                if (progress > 0f && progress < 1f) maskPaint.shader = null
             }
         }
     }
@@ -788,7 +786,6 @@ class LyricWordLineView(context: Context) : View(context) {
         ux0: Float,
         uw: Float,
         progress: Float,
-        soft: Float,
         glow: Float,
         sustainDur: Long
     ) {
@@ -802,7 +799,7 @@ class LyricWordLineView(context: Context) : View(context) {
             ux0 - pad,
             baselineY - ascentPx - pad,
             ux0 + uw + pad,
-            baselineY + bgPaint.fontMetrics.descent + pad,
+            baselineY + descentPx + pad,
             null
         )
         val key = (blurRadius * 2f).roundToInt()
@@ -821,23 +818,13 @@ class LyricWordLineView(context: Context) : View(context) {
         canvas.drawText(text, x, baselineY, haloPaint)
 
         if (progress < 1f) {
-            val edge = progress * (1f + soft)
-            val solidFrac = (edge - soft).coerceIn(0f, 1f)
-            val clearFrac = edge.coerceIn(0f, 1f)
-            val maskStartX = ux0 + solidFrac * uw
-            val maskEndX = ux0 + max(solidFrac + 0.0005f, clearFrac) * uw
-            maskPaint.shader = LinearGradient(
-                maskStartX, 0f, maskEndX, 0f,
-                Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP
-            )
             canvas.drawRect(
                 ux0 - pad,
                 baselineY - ascentPx - pad,
                 ux0 + uw + pad,
-                baselineY + bgPaint.fontMetrics.descent + pad,
+                baselineY + descentPx + pad,
                 maskPaint
             )
-            maskPaint.shader = null
         }
         canvas.restoreToCount(sc)
     }
@@ -855,6 +842,7 @@ class LyricWordLineView(context: Context) : View(context) {
         private const val DEFAULT_KARAOKE_DIM_ALPHA = 0.36f
         private const val DEFAULT_KARAOKE_FEATHER = 0.15f
 
+        private val RAINBOW_FILL = Color.HSVToColor(floatArrayOf(150f, 0.88f, 1f))
         private val RAINBOW_COLORS = intArrayOf(
             0xFFFF3B30.toInt(),
             0xFFFF9500.toInt(),

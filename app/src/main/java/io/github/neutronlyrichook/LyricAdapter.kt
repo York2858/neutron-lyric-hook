@@ -33,8 +33,7 @@ internal class LyricAdapter(
     private fun dp(v: Int): Int = (v * density + 0.5f).toInt()
 
     private var items: List<LyricLine> = emptyList()
-    private var endTimesMs: LongArray = LongArray(0)
-    private var interludes: List<LyricInterlude> = emptyList()
+    private var timeline = LyricTimeline(items, synced = false)
     private var activeInterlude: LyricInterlude? = null
     private var activeLineIdx: Int = -1
     private var activeLineIndices: Set<Int> = emptySet()
@@ -49,11 +48,10 @@ internal class LyricAdapter(
     private var compactLandscape: Boolean = false
     private var currentPosMs: Long = 0L
 
-    fun getEndTimesMs(): LongArray = endTimesMs
+    fun highlightAt(posMs: Long) = timeline.highlightAt(posMs)
     fun getActiveLineIndices(): Set<Int> = activeLineIndices
     fun currentInterlude(): LyricInterlude? = activeInterlude
     fun hasActiveInterlude(): Boolean = activeInterlude != null
-    fun findActiveInterlude(posMs: Long): LyricInterlude? = interludes.firstOrNull { it.isActiveAt(posMs) }
 
     fun isInterludePosition(adapterPos: Int): Boolean {
         val slot = activeInterlude?.nextLineIndex ?: return false
@@ -86,10 +84,11 @@ internal class LyricAdapter(
     }
 
     fun submit(newItems: List<LyricLine>, active: Int, playing: Boolean, synced: Boolean) {
+        if (items !== newItems || isSyncedLyrics != synced) {
+            timeline = LyricTimeline(newItems, synced)
+        }
         items = newItems
         isSyncedLyrics = synced
-        endTimesMs = computeLineEndTimes(newItems)
-        interludes = if (synced && newItems.isNotEmpty()) computeLyricInterludes(newItems) else emptyList()
         activeInterlude = null
         activeLineIdx = active
         activeLineIndices = if (active in newItems.indices) setOf(active) else emptySet()
@@ -295,7 +294,7 @@ internal class LyricAdapter(
         holder.boundLineIndex = lineIdx
 
         val line = items[lineIdx]
-        val endMs = endTimesMs.getOrElse(lineIdx) { line.timeMs + 4000L }
+        val endMs = timeline.endTimes.getOrElse(lineIdx) { line.timeMs + 4000L }
         val isActive = lineIdx in activeLineIndices
         val focusLineIdx = if (manualFocusActive && scrollFocusAdapterPos >= 0) {
             lineIndexForAdapterPos(scrollFocusAdapterPos)

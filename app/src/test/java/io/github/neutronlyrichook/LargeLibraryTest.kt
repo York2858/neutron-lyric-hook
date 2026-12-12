@@ -75,4 +75,24 @@ class LargeLibraryTest {
         assertEquals(desired, live.guids)
         assertEquals(100L, live.guids[live.currentIndex])
     }
+
+    @Test
+    fun numericSortsKeepGroupsFirstAndBreakTiesByTitle() {
+        val items = listOf(
+            LibraryBrowseItem(false, "B", fileTime = 123, durationSec = 30),
+            LibraryBrowseItem(true, "Group"),
+            LibraryBrowseItem(false, "A", fileTime = 123, durationSec = 30),
+            LibraryBrowseItem(false, "Unknown"),
+            LibraryBrowseItem(false, "C", fileTime = 100, durationSec = 20)
+        )
+        val index = BrowseIndex(items)
+        for (mode in listOf(BrowseSortMode.DATE_ASC, BrowseSortMode.DURATION_ASC)) {
+            val ordered = index.ordered(BrowseIndex.Sort(mode))
+            assertEquals(listOf("Group", "C", "A", "B", "Unknown"), ordered.map { it.title })
+        }
+        for (mode in listOf(BrowseSortMode.DATE_DESC, BrowseSortMode.DURATION_DESC)) {
+            val ordered = index.ordered(BrowseIndex.Sort(mode))
+            assertEquals(listOf("Group", "A", "B", "C", "Unknown"), ordered.map { it.title })
+        }
+    }
 }

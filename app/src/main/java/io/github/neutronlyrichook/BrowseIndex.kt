@@ -40,6 +40,7 @@ internal class BrowseIndex(val items: List<LibraryBrowseItem>) {
     fun ordered(sort: Sort): List<LibraryBrowseItem> = recentOrders.getOrPut(sort) { sortItems(sort) }
 
     fun filter(ordered: List<LibraryBrowseItem>, query: String): List<LibraryBrowseItem> {
+        if (query.isBlank()) return ordered
         val tokens = query.trim().lowercase(Locale.ROOT).split(WHITESPACE).filter(String::isNotEmpty)
         if (tokens.isEmpty()) return ordered
         val indexedText = searchText
@@ -71,10 +72,13 @@ internal class BrowseIndex(val items: List<LibraryBrowseItem>) {
             val trimmed = raw.trim()
             TextKey(trimmed, trimmed.takeIf(String::isNotEmpty)?.let(collator::getCollationKey))
         }
-        val rows = items.map { item ->
+        // Keep direct key access for text comparisons. Numeric sorts only need titles for ties.
+        val textSort = mode == BrowseSortMode.TITLE_ASC || mode == BrowseSortMode.TITLE_DESC ||
+            mode == BrowseSortMode.ARTIST_ASC || mode == BrowseSortMode.ALBUM_ASC
+        val rows = items.mapTo(ArrayList(items.size)) { item ->
             SortRow(
                 item,
-                key(item.title),
+                if (textSort) key(item.title) else null,
                 when (mode) {
                     BrowseSortMode.ARTIST_ASC -> key(item.subtitle)
                     BrowseSortMode.ALBUM_ASC -> key(item.album)
@@ -82,12 +86,12 @@ internal class BrowseIndex(val items: List<LibraryBrowseItem>) {
                 }
             )
         }
-        return rows.sortedWith { a, b ->
-            if (a.item.isGroup != b.item.isGroup) return@sortedWith if (a.item.isGroup) -1 else 1
+        rows.sortWith { a, b ->
+            if (a.item.isGroup != b.item.isGroup) return@sortWith if (a.item.isGroup) -1 else 1
             val first = a.item
             val second = b.item
             val comparison = when (mode) {
-                BrowseSortMode.TITLE_DESC -> b.title.compareTo(a.title)
+                BrowseSortMode.TITLE_DESC -> return@sortWith b.title!!.compareTo(a.title!!)
                 BrowseSortMode.ARTIST_ASC -> a.secondary!!.compareTo(b.secondary!!)
                 BrowseSortMode.ALBUM_ASC ->
                     a.secondary!!.compareTo(b.secondary!!).takeIf { it != 0 } ?: compareDiscTrack(first, second)
@@ -98,13 +102,15 @@ internal class BrowseIndex(val items: List<LibraryBrowseItem>) {
                 BrowseSortMode.DURATION_DESC -> second.durationSec.compareTo(first.durationSec)
                 else -> 0
             }
-            if (comparison != 0) comparison else a.title.compareTo(b.title)
-        }.map(SortRow::item)
+            if (comparison != 0) comparison
+            else (a.title ?: key(first.title)).compareTo(b.title ?: key(second.title))
+        }
+        return rows.map(SortRow::item)
     }
 
     private fun knownLast(value: Long): Long = if (value > 0L) value else Long.MAX_VALUE
 
-    private data class SortRow(val item: LibraryBrowseItem, val title: TextKey, val secondary: TextKey?)
+    private data class SortRow(val item: LibraryBrowseItem, val title: TextKey?, val secondary: TextKey?)
 
     private data class TextKey(val text: String, val key: CollationKey?) : Comparable<TextKey> {
         override fun compareTo(other: TextKey): Int {

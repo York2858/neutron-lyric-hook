@@ -7,8 +7,15 @@ import android.util.LruCache
 import java.io.File
 
 internal object QueueCoverRepository {
-    private val coverCache = LruCache<Long, Bitmap>(192)
+    // Keep the old 192-entry ceiling and bound the cost of large or non-square thumbnails.
+    private const val CACHE_BYTES = 24 * 1024 * 1024
+    private val coverCache = object : LruCache<Long, Bitmap>(CACHE_BYTES) {
+        override fun sizeOf(key: Long, value: Bitmap): Int =
+            value.allocationByteCount.coerceAtLeast(CACHE_BYTES / 192)
+    }
     private val noCoverCache = LruCache<Long, Boolean>(2048)
+
+    fun isKnownMissing(guid: Long): Boolean = guid != 0L && noCoverCache.get(guid) == true
 
     fun getCachedCoverThumbnail(guid: Long): Bitmap? {
         if (guid == 0L) return null
@@ -18,7 +25,7 @@ internal object QueueCoverRepository {
     fun loadCoverThumbnail(item: QueueTrackItem, targetPx: Int): Bitmap? {
         if (item.guid != 0L) {
             coverCache.get(item.guid)?.let { if (!it.isRecycled) return it }
-            if (noCoverCache.get(item.guid) == true) return null
+            if (isKnownMissing(item.guid)) return null
         }
         val side = targetPx.coerceIn(64, 240)
         var bmp: Bitmap? = null
@@ -47,7 +54,7 @@ internal object QueueCoverRepository {
 
         if (item.guid != 0L) {
             if (bmp != null) {
-                coverCache.put(item.guid, bmp)
+                if (bmp.allocationByteCount <= CACHE_BYTES) coverCache.put(item.guid, bmp)
             } else {
                 noCoverCache.put(item.guid, true)
             }

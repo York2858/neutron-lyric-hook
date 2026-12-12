@@ -589,38 +589,6 @@ object PlaybackStateStore {
         }
     }
 
-    fun findActiveLineIndex(
-        lines: List<LyricLine>,
-        posMs: Long,
-        precomputedEndTimesMs: LongArray? = null
-    ): Int {
-        if (lines.isEmpty()) return -1
-        if (lines[0].timeMs < 0L) return -1
-        val endTimes = precomputedEndTimesMs?.takeIf { it.size == lines.size } ?: computeLineEndTimes(lines)
-        for (i in lines.indices.reversed()) {
-            val line = lines[i]
-            val visible = line.text.isNotBlank() ||
-                !line.backgroundText.isNullOrBlank() ||
-                !line.translation.isNullOrBlank() ||
-                !line.pronunciation.isNullOrBlank()
-            if (!visible) continue
-            if (posMs >= line.timeMs && posMs < endTimes[i]) {
-                return i
-            }
-        }
-        for (i in lines.indices.reversed()) {
-            val line = lines[i]
-            val visible = line.text.isNotBlank() ||
-                !line.backgroundText.isNullOrBlank() ||
-                !line.translation.isNullOrBlank() ||
-                !line.pronunciation.isNullOrBlank()
-            if (visible && posMs >= line.timeMs) {
-                return i
-            }
-        }
-        return -1
-    }
-
     fun seekTo(targetMs: Long) {
         val service = serviceRef?.get() ?: return
         val clamped = if (snapshot.durationMs > 0L) {
