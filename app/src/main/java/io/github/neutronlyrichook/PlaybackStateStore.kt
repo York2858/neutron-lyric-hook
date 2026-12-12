@@ -120,8 +120,10 @@ object PlaybackStateStore {
     private val shuffleTransitionGen = AtomicLong(0L)
     private val POLL_DELAYS_MS = longArrayOf(0L, 15L, 25L, 40L, 60L, 80L, 120L, 160L, 220L)
     private val BROWSE_ORDER_POLL_DELAYS_MS = longArrayOf(40, 40, 60, 80, 100, 140, 180, 240, 320, 450)
+    private val SAVED_ORDER_POLL_DELAYS_MS = longArrayOf(0, 80, 160, 320, 640, 1200, 2400, 4000)
     private const val BROWSE_ORDER_VERIFY_DELAY_MS = 250L
     private val browseOrderGen = AtomicLong(0L)
+    private val savedOrderRequest = AtomicLong(0L)
     private val pendingLinearOrderLock = Any()
     private var pendingLinearOrder: BrowsePlayOrderPlan? = null
     private var lastOverlaySortedContainerKey: String? = null
@@ -182,6 +184,7 @@ object PlaybackStateStore {
     fun attachService(service: Any) {
         serviceRef = WeakReference(service)
         syncFromService(service)
+        scheduleSavedBrowseOrderRestore(service, savedOrderRequest.incrementAndGet(), restoreMode = true)
     }
 
     fun detachService(service: Any) {
@@ -781,7 +784,8 @@ object PlaybackStateStore {
         gen: Long,
         startMs: Long,
         attempt: Int,
-        browseGen: Long = browseOrderGen.get()
+        browseGen: Long = browseOrderGen.get(),
+        rememberMode: Boolean = false
     ) {
         val delayMs = POLL_DELAYS_MS.getOrElse(attempt) { 220L }
         val task = Runnable {
@@ -799,7 +803,7 @@ object PlaybackStateStore {
                     if (attempt + 1 < POLL_DELAYS_MS.size && snapshot.shuffleEnabled == targetShuffled) {
                         val nextDelay = POLL_DELAYS_MS[attempt + 1]
                         mainHandler.postDelayed({
-                            startShuffleTransitionPoll(targetShuffled, forceFresh, gen, startMs, attempt + 1, browseGen)
+                            startShuffleTransitionPoll(targetShuffled, forceFresh, gen, startMs, attempt + 1, browseGen, rememberMode)
                         }, nextDelay)
                     } else if (gen == shuffleTransitionGen.get()) {
                         shuffleTransitionTarget = null
@@ -833,11 +837,16 @@ object PlaybackStateStore {
                         if (plan != null) {
                             // 关闭随机后仍是同一容器才补排，此时当前曲目可能已自然播放到下一首。
                             applyBrowseLinearOrder(plan, browseGen, updated)
+                        } else {
+                            val service = serviceRef?.get()
+                            val saved = (service as? Context)?.let { BrowseQueueOrderFile(it).load() }
+                            if (saved != null) restoreSavedBrowseOrder(saved, updated, browseGen)
                         }
                     }
                 }
 
                 if (gen == shuffleTransitionGen.get()) {
+                    if (rememberMode) rememberSavedShuffleMode(targetShuffled, container)
                     shuffleTransitionTarget = null
                 }
                 XposedBridge.log(
@@ -870,39 +879,58 @@ object PlaybackStateStore {
         }
     }
 
-    enum class LibraryScanRequest { SUBMITTED, NO_SOURCES, UNAVAILABLE }
-
-    data class LibraryScanProgress(val completedSources: Int, val totalSources: Int) {
+    data class LibraryScanProgress(
+        val completedSources: Int,
+        val totalSources: Int,
+        val scannedFiles: Long? = null,
+        val sourceName: String? = null
+    ) {
+        val singleSource: Boolean get() = totalSources == 1 || (totalSources == 0 && sourceName != null)
         val finished: Boolean get() = totalSources > 0 && completedSources == totalSources
+        val percent: Int? get() =
+            if (totalSources > 0) (completedSources * 100L / totalSources).toInt() else null
     }
 
     var libraryScanProgress: LibraryScanProgress? = null
         private set
     private val clearLibraryScanProgress = Runnable { publishLibraryScanProgress(null) }
 
-    fun requestLibraryRescan(onRequested: (LibraryScanRequest) -> Unit) {
-        if (libraryScanProgress?.finished == false) return
-        mainHandler.removeCallbacks(clearLibraryScanProgress)
-        publishLibraryScanProgress(LibraryScanProgress(0, 0))
+    internal fun loadLibraryScanScope(
+        sourceRootPath: String?,
+        tracks: List<LibraryBrowseItem>,
+        onLoaded: (LibraryScanScope?) -> Unit
+    ) {
         val context = (serviceRef?.get() as? Context)?.applicationContext
         libraryExecutor.execute {
-            val sources = TrackCatalog.readMusicSourceIds(context)
-            val requested = when {
-                sources == null -> LibraryScanRequest.UNAVAILABLE
-                sources.isEmpty() -> LibraryScanRequest.NO_SOURCES
-                HookEntry.requestLibraryRescan(sources) -> LibraryScanRequest.SUBMITTED
-                else -> LibraryScanRequest.UNAVAILABLE
-            }
-            mainHandler.post {
-                if (requested != LibraryScanRequest.SUBMITTED) publishLibraryScanProgress(null)
-                onRequested(requested)
+            val scope = TrackCatalog.readLibraryScanScope(context, sourceRootPath, tracks)
+            mainHandler.post { onLoaded(scope) }
+        }
+    }
+
+    internal fun requestLibraryRescan(sources: List<LibraryScanSource>, onUnavailable: () -> Unit) {
+        if (sources.isEmpty() || libraryScanProgress?.finished == false) return
+        mainHandler.removeCallbacks(clearLibraryScanProgress)
+        val sourceName = sources.singleOrNull()?.label
+        publishLibraryScanProgress(LibraryScanProgress(0, 0, sourceName = sourceName))
+        val sourceIds = IntArray(sources.size) { sources[it].guid.toInt() }
+        libraryExecutor.execute {
+            if (!HookEntry.requestLibraryRescan(sourceIds)) {
+                mainHandler.post {
+                    publishLibraryScanProgress(null)
+                    onUnavailable()
+                }
             }
         }
     }
 
-    fun onLibraryScanProgress(completedSources: Int, totalSources: Int) {
+    fun onLibraryScanProgress(completedSources: Int, totalSources: Int, scannedFiles: Long) {
         mainHandler.post {
-            val progress = LibraryScanProgress(completedSources, totalSources)
+            val progress = LibraryScanProgress(
+                completedSources,
+                totalSources,
+                scannedFiles.takeIf { it >= 0 },
+                libraryScanProgress?.sourceName
+            )
             publishLibraryScanProgress(progress)
             if (progress.finished) mainHandler.postDelayed(clearLibraryScanProgress, 3_000L)
         }
@@ -990,27 +1018,23 @@ object PlaybackStateStore {
     fun toggleShuffle() {
         val block = Runnable {
             val service = serviceRef?.get() ?: return@Runnable
-            val next = !snapshot.shuffleEnabled
-            resetModeConfirmationForService(service)
-            modeConfirmation.expectShuffle(SystemClock.uptimeMillis())
-            val gen = prepareShuffleTransitionState(next)
-            publishModes(shuffle = next)
-
-            val t0 = SystemClock.elapsedRealtime()
-            // T4 updates the service and writes the Shuffle setting once.
-            val calledT4 = runCatching { XposedHelpers.callMethod(service, "T4", next) }.isSuccess
-            if (!calledT4) appSettingSet("Shuffle", if (next) "1" else "0", true, service.javaClass.classLoader)
-            XposedBridge.log("$TAG: toggleShuffle(next=$next) T4 took " + (SystemClock.elapsedRealtime() - t0) + "ms")
-            startShuffleTransitionPoll(
-                targetShuffled = next,
-                forceFresh = next,
-                gen = gen,
-                startMs = t0,
-                attempt = 0
-            )
-            refreshModes(service)
+            savedOrderRequest.incrementAndGet()
+            setShuffleMode(service, !snapshot.shuffleEnabled, remember = true)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
+    }
+
+    private fun setShuffleMode(service: Any, next: Boolean, remember: Boolean) {
+        resetModeConfirmationForService(service)
+        modeConfirmation.expectShuffle(SystemClock.uptimeMillis())
+        val gen = prepareShuffleTransitionState(next)
+        publishModes(shuffle = next)
+        val started = SystemClock.elapsedRealtime()
+        val calledT4 = runCatching { XposedHelpers.callMethod(service, "T4", next) }.isSuccess
+        if (!calledT4) appSettingSet("Shuffle", if (next) "1" else "0", true, service.javaClass.classLoader)
+        XposedBridge.log("$TAG: setShuffleMode(next=$next) T4 took ${SystemClock.elapsedRealtime() - started}ms")
+        startShuffleTransitionPoll(next, next, gen, started, attempt = 0, rememberMode = remember)
+        refreshModes(service)
     }
 
     fun cycleRepeatMode() {
@@ -1102,22 +1126,11 @@ object PlaybackStateStore {
                     activeContainerType = synced.pType
                     activeContainerGuid = synced.pGuid
                 }
-                val curPos = synced.currentIndex.takeIf { it in synced.guids.indices }
-                    ?: if (currentGuid != 0L) synced.guids.indexOf(currentGuid) else -1
-                val rotatedGuids = if (curPos >= 0 && synced.guids.size > 1) {
-                    val rotated = ArrayList<Long>(synced.guids.size)
-                    for (i in 1 until synced.guids.size) {
-                        rotated.add(synced.guids[(curPos + i) % synced.guids.size])
-                    }
-                    rotated.add(synced.guids[curPos])
-                    rotated
-                } else {
-                    synced.guids
-                }
+                val playingGuid = currentGuid.takeIf { it != 0L } ?: synced.currentGuid
                 QueueRepository.enrichOrderedGuids(
                     context = ctx,
-                    guids = rotatedGuids,
-                    currentGuid = currentGuid,
+                    guids = QueueRepository.orderLiveQueueGuids(synced, playingGuid),
+                    currentGuid = playingGuid,
                     pType = synced.pType,
                     pGuid = synced.pGuid
                 )
@@ -1216,6 +1229,7 @@ object PlaybackStateStore {
         val service = serviceRef?.get() ?: return
         val mpCls = findNeutronMPClass(service.javaClass.classLoader) ?: return
         val mediaId = item.playMediaId.takeIf { it.isNotBlank() } ?: return
+        savedOrderRequest.incrementAndGet()
         val (newPType, newPGuid) = BrowseQueueOrderPlanner.resolveContainerIdentity(item)
         val newKey = if (newPType > 0) "$newPType:$newPGuid" else ""
         val gen: Long
@@ -1239,6 +1253,12 @@ object PlaybackStateStore {
             runCatching {
                 XposedHelpers.callStaticMethod(mpCls, "APPMlibTreeLeaf", mediaId, "play")
             }.onSuccess {
+                val context = service as? Context
+                if (context != null && (orderPlan == null || orderPlan.sortMode == BrowseSortMode.NEUTRON_DEFAULT)) {
+                    queueExecutor.execute {
+                        if (gen == browseOrderGen.get()) BrowseQueueOrderFile(context).clear()
+                    }
+                }
                 if (planToApply != null && HookEntry.isNativeHookReady()) {
                     scheduleBrowseOrderApply(planToApply, gen, attempt = 0, isPostVerify = false)
                 }
@@ -1251,6 +1271,71 @@ object PlaybackStateStore {
         }
         if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
     }
+
+    private fun scheduleSavedBrowseOrderRestore(service: Any, request: Long, restoreMode: Boolean = false) {
+        val context = service as? Context ?: return
+        queueExecutor.execute {
+            if (!isSavedOrderRequestCurrent(service, request)) return@execute
+            val saved = BrowseQueueOrderFile(context).load() ?: return@execute
+            pollSavedBrowseOrder(service, saved, request, restoreMode, 0)
+        }
+    }
+
+    private fun isSavedOrderRequestCurrent(service: Any, request: Long): Boolean =
+        request == savedOrderRequest.get() && serviceRef?.get() === service
+
+    private fun pollSavedBrowseOrder(
+        service: Any,
+        saved: SavedBrowseQueueOrder,
+        request: Long,
+        restoreMode: Boolean,
+        attempt: Int
+    ) {
+        val delay = if (restoreMode && attempt == 0) 1200L else SAVED_ORDER_POLL_DELAYS_MS[attempt]
+        mainHandler.postDelayed({
+            queueExecutor.execute {
+                if (!isSavedOrderRequestCurrent(service, request)) return@execute
+                val active = HookEntry.getLiveActiveContainer()
+                val live = active?.takeIf {
+                    BrowseQueueOrderPlanner.containersMatch(it.second, it.first, saved.type, saved.guid)
+                }?.let { HookEntry.getLiveActiveQueue() }
+                if (live != null && (!restoreMode || live.currentGuid == snapshot.guid) && saved.matches(live)) {
+                    if (restoreMode && live.isShuffled != saved.shuffled) {
+                        mainHandler.post {
+                            if (!isSavedOrderRequestCurrent(service, request)) return@post
+                            val current = HookEntry.getLiveActiveContainer() ?: return@post
+                            if (BrowseQueueOrderPlanner.containersMatch(current.second, current.first, saved.type, saved.guid) &&
+                                current.third != saved.shuffled) {
+                                setShuffleMode(service, saved.shuffled, remember = false)
+                            }
+                        }
+                        return@execute
+                    }
+                    if (live.isShuffled || restoreSavedBrowseOrder(saved, live, browseOrderGen.get())) return@execute
+                }
+                if (attempt + 1 < SAVED_ORDER_POLL_DELAYS_MS.size) {
+                    pollSavedBrowseOrder(service, saved, request, restoreMode, attempt + 1)
+                }
+            }
+        }, delay)
+    }
+
+    private fun restoreSavedBrowseOrder(saved: SavedBrowseQueueOrder, live: LiveActiveQueue, gen: Long): Boolean {
+        val plan = saved.restorePlan(live) ?: return false
+        val outcome = applyBrowseLinearOrder(plan, gen, live, persist = false)
+        if (!outcome.hasAppliedOrder) return false
+        synchronized(pendingLinearOrderLock) {
+            if (gen != browseOrderGen.get()) return false
+            pendingLinearOrder = plan
+        }
+        if (outcome != LinearReorderOutcome.ALREADY_ORDERED) notifyQueueInvalidated()
+        return true
+    }
+
+    private val LinearReorderOutcome.hasAppliedOrder: Boolean
+        get() = this == LinearReorderOutcome.ALREADY_ORDERED ||
+            this == LinearReorderOutcome.REORDERED_LIS ||
+            this == LinearReorderOutcome.REORDERED_SEQUENTIAL_FALLBACK
 
     private fun scheduleBrowseOrderApply(
         plan: BrowsePlayOrderPlan,
@@ -1270,8 +1355,6 @@ object PlaybackStateStore {
                     return@execute
                 }
                 observeBrowseContainer(live.pType, live.pGuid, gen)
-                if (live.isShuffled || lastKnownShuffleEnabled) return@execute
-
                 // 宿主可能先公布当前曲目，再填充完整队列。
                 if (!BrowseQueueOrderPlanner.sameUniqueGuidSet(live.guids, plan.desiredGuids)) {
                     if (!isPostVerify && attempt + 1 < BROWSE_ORDER_POLL_DELAYS_MS.size) {
@@ -1282,7 +1365,12 @@ object PlaybackStateStore {
                     return@execute
                 }
 
-                val outcome = applyBrowseLinearOrder(plan, gen, live)
+                if (live.isShuffled || lastKnownShuffleEnabled) {
+                    saveBrowseOrder(plan, gen, shuffled = live.isShuffled)
+                    return@execute
+                }
+
+                val outcome = applyBrowseLinearOrder(plan, gen, live, persist = !isPostVerify)
                 when (outcome) {
                     LinearReorderOutcome.ALREADY_ORDERED,
                     LinearReorderOutcome.REORDERED_LIS,
@@ -1303,7 +1391,8 @@ object PlaybackStateStore {
     private fun applyBrowseLinearOrder(
         plan: BrowsePlayOrderPlan,
         gen: Long,
-        initialQueue: LiveActiveQueue? = null
+        initialQueue: LiveActiveQueue? = null,
+        persist: Boolean = true
     ): LinearReorderOutcome {
         val started = SystemClock.elapsedRealtime()
         val outcome = BrowseQueueOrderPlanner.applyLinearOrder(
@@ -1335,6 +1424,7 @@ object PlaybackStateStore {
                     }
                     prefetchedLiveQueueAtMs = SystemClock.elapsedRealtime()
                 }
+                if (persist) saveBrowseOrder(plan, gen)
             }
             LinearReorderOutcome.ABORTED_MOVE_FAILED,
             LinearReorderOutcome.FAILED_VERIFY_MISMATCH -> {
@@ -1348,6 +1438,23 @@ object PlaybackStateStore {
         return outcome
     }
 
+    private fun saveBrowseOrder(plan: BrowsePlayOrderPlan, gen: Long, shuffled: Boolean = false) {
+        val context = serviceRef?.get() as? Context ?: return
+        if (plan.sortMode == BrowseSortMode.NEUTRON_DEFAULT || gen != browseOrderGen.get()) return
+        BrowseQueueOrderFile(context).save(
+            SavedBrowseQueueOrder(plan.containerType, plan.containerGuid, plan.sortMode, plan.desiredGuids, shuffled)
+        )
+    }
+
+    private fun rememberSavedShuffleMode(shuffled: Boolean, container: Triple<Long, Int, Boolean>) {
+        val context = serviceRef?.get() as? Context ?: return
+        val file = BrowseQueueOrderFile(context)
+        val saved = file.load() ?: return
+        if (saved.shuffled != shuffled &&
+            BrowseQueueOrderPlanner.containersMatch(container.second, container.first, saved.type, saved.guid)
+        ) file.save(saved.copy(shuffled = shuffled))
+    }
+
     fun reorderActiveQueueTrack(
         fromGuid: Long,
         toGuid: Long,
@@ -1356,16 +1463,22 @@ object PlaybackStateStore {
         pTypeOverride: Int = 0,
         pGuidOverride: Long = 0L
     ) {
-        synchronized(pendingLinearOrderLock) {
-            browseOrderGen.incrementAndGet()
+        savedOrderRequest.incrementAndGet()
+        val gen = synchronized(pendingLinearOrderLock) {
             pendingLinearOrder = null
             prefetchedLiveQueue = null
+            browseOrderGen.incrementAndGet()
         }
         val service = serviceRef?.get()
         val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
         queueExecutor.execute {
             val moved = HookEntry.moveLiveActiveQueueTrack(fromGuid, toGuid, placeAfter)
             val live = HookEntry.getLiveActiveQueue()
+            if (moved && live != null && ctx != null && gen == browseOrderGen.get()) {
+                val file = BrowseQueueOrderFile(ctx)
+                val saved = file.load()
+                if (saved?.restorePlan(live) != null) file.save(saved.copy(guids = live.guids))
+            }
             if (live != null && live.isShuffled) {
                 synchronized(shuffleLock) {
                     lockedShuffleContainerKey = "${live.pType}:${live.pGuid}"
@@ -1422,9 +1535,10 @@ object PlaybackStateStore {
     }
 
     fun playQueueTrack(item: QueueTrackItem, queueList: List<QueueTrackItem>) {
+        val request = savedOrderRequest.incrementAndGet()
         synchronized(pendingLinearOrderLock) {
-            browseOrderGen.incrementAndGet()
             prefetchedLiveQueue = null
+            browseOrderGen.incrementAndGet()
         }
         val service = serviceRef?.get() ?: return
         val cl = service.javaClass.classLoader
@@ -1443,6 +1557,8 @@ object PlaybackStateStore {
                     XposedHelpers.callStaticMethod(mpCls, "APPMlibTreeLeaf", mediaId, "play")
                     if (snapshot.shuffleEnabled) {
                         mainHandler.postDelayed({ scheduleShuffleSync(forceFresh = false, retriesLeft = 2) }, 140L)
+                    } else {
+                        scheduleSavedBrowseOrderRestore(service, request)
                     }
                     return@Runnable
                 } catch (t: Throwable) {

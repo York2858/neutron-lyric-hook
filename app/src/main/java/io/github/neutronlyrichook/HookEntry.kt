@@ -199,8 +199,8 @@ class HookEntry : IXposedHookLoadPackage {
         }
 
         @JvmStatic
-        fun onNativeLibraryScanProgress(completedSources: Int, totalSources: Int) {
-            PlaybackStateStore.onLibraryScanProgress(completedSources, totalSources)
+        fun onNativeLibraryScanProgress(completedSources: Int, totalSources: Int, scannedFiles: Long) {
+            PlaybackStateStore.onLibraryScanProgress(completedSources, totalSources, scannedFiles)
         }
 
         @SuppressLint("UnsafeDynamicallyLoadedCode")

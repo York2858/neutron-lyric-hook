@@ -39,7 +39,7 @@ internal class QueuePageController(
     private val handler: Handler,
     private val interpolator: PathInterpolator,
     private val isActive: () -> Boolean,
-    private val contentColor: () -> Int,
+    private val playerPalette: () -> HalcyonPalette,
     private val coverAccent: () -> Int,
     private val verticalInsets: () -> Pair<Int, Int>,
     private val dismissOtherPopup: () -> Unit,
@@ -48,12 +48,14 @@ internal class QueuePageController(
     private val density = activity.resources.displayMetrics.density
     private fun dp(v: Int): Int = (v * density + 0.5f).toInt()
     private fun dpF(v: Float): Float = v * density
+    private fun contentColor(): Int = playerPalette().onBackground
 
     fun onPageShown() {
-        updateDisplayedQueueList()
-        onLibraryScanProgressChanged()
+        focusCurrentTrackOnOpen = activeQueueTab != QueueTab.HISTORY
         queueNeedsRefresh = true
         historyNeedsRefresh = true
+        updateDisplayedQueueList()
+        onLibraryScanProgressChanged()
         loadQueueIfVisible()
     }
 
@@ -72,7 +74,14 @@ internal class QueuePageController(
 
     fun onLibraryScanProgressChanged() {
         if (released) return
-        val progress = PlaybackStateStore.libraryScanProgress
+        val current = PlaybackStateStore.libraryScanProgress
+        val popup = scanProgressPopup
+        if (current != null) {
+            popup?.bind(current)
+        } else if (popup?.displayedProgress?.finished == false) {
+            popup.dismiss()
+        }
+        val progress = current ?: scanProgressPopup?.displayedProgress
         val scanning = progress?.finished == false
         queueScanProgressView.bind(progress)
         queueScanProgressView.visibility =
@@ -84,22 +93,33 @@ internal class QueuePageController(
     fun onPlaybackChanged(trackChanged: Boolean, shuffleChanged: Boolean) {
         if (trackChanged) {
             historyNeedsRefresh = true
-            if (isActive() && isBrowseToolTab(activeQueueTab)) updateVisibleBrowseTrack()
+            if (isActive() && isBrowseToolTab(activeQueueTab)) {
+                if (focusCurrentTrackOnOpen && renderedBrowse != null) {
+                    renderCurrentBrowseLevel(restoreScroll = true)
+                } else {
+                    updateVisibleBrowseTrack()
+                }
+            }
         }
         if (trackChanged || (shuffleChanged && !PlaybackStateStore.isShuffleTransitionInProgress())) {
             onQueueInvalidated()
         }
     }
 
-    fun applyPalette(onBg: Int) {
+    fun applyPalette(palette: HalcyonPalette) {
+        val onBg = palette.onBackground
         updateQueueModeButtons()
         updateQueueHeaderTabStyles()
         queueEmptyView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
         queueAdapter.setContentColor(onBg)
+        scanProgressPopup?.applyPalette(palette)
+        scanSourcePopup?.applyPalette(palette)
     }
 
     fun release() {
         released = true
+        scanSourcePopup?.dismiss()
+        scanProgressPopup?.dismiss()
         cancelBrowseRender()
         browseWorker.shutdownNow()
         queueAdapter.release()
@@ -132,6 +152,7 @@ internal class QueuePageController(
     private val queueEmptyView: TextView
     private val queueAdapter: QueueAdapter
     private var activeQueueTab: QueueTab = QueueTab.UP_NEXT
+    private var focusCurrentTrackOnOpen = false
     private var libraryRevision = 0L
     private var rawQueueItems: List<QueueTrackItem> = emptyList()
     private var queueNeedsRefresh = true
@@ -139,13 +160,14 @@ internal class QueuePageController(
     private var queueLoadInProgress = false
     private var rawHistoryItems: List<QueueTrackItem> = emptyList()
     private val browseStacks = LinkedHashMap<QueueTab, ArrayDeque<BrowseLevel>>()
-    private val browseSortModes = LinkedHashMap<QueueTab, BrowseSortMode>()
-    /** Sort used for tracks missing from the imported chart (last non-chart choice). */
-    private val browseFallbackSortModes = LinkedHashMap<QueueTab, BrowseSortMode>()
+    private val browseSortPreferences = BrowseSortPreferences(activity)
     private val chartStore = ChartRankStore(activity)
     private var chartData: ChartSortData? = null
     private var pendingChartImport = false
     private var browseSortPopup: View? = null
+    private var scanSourcePopup: LibraryScanSourcePopup? = null
+    private var scanSourceRequest = 0
+    private var scanProgressPopup: LibraryScanProgressPopup? = null
     val isSortPopupOpen: Boolean get() = browseSortPopup != null
     var browseSearchVisible = false
         private set
@@ -177,6 +199,10 @@ internal class QueuePageController(
     }
 
     fun suspendBrowsePage() {
+        focusCurrentTrackOnOpen = false
+        ++scanSourceRequest
+        scanSourcePopup?.dismiss()
+        scanProgressPopup?.dismiss()
         cancelBrowseRender()
         closeBrowseSearch(clearQuery = true, render = false)
     }
@@ -297,7 +323,9 @@ internal class QueuePageController(
             setPadding(dp(10), 0, dp(8), 0)
         }
         queueRescanIcon = HalcyonVectorIconView(activity, assets, "ic_browse_rescan", 16f, 16f)
-        queueScanProgressView = LibraryScanProgressView(activity)
+        queueScanProgressView = LibraryScanProgressView(activity).apply {
+            setOnClickListener { showScanProgressPopup() }
+        }
         queueRescanBtn = FrameLayout(activity).apply {
             visibility = View.GONE
             contentDescription = "重新扫描音乐文件"
@@ -308,7 +336,7 @@ internal class QueuePageController(
                 setColor(0x22FFFFFF)
             }
             addView(queueRescanIcon, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
-            setOnClickListener { requestLibraryRescan() }
+            setOnClickListener { scanCurrentSources() }
         }
         queueSearchBtnIcon = HalcyonVectorIconView(activity, assets, "ic_browse_search", 16f, 16f).apply {
             setTint(0xF0FFFFFF.toInt(), 0.88f)
@@ -437,7 +465,10 @@ internal class QueuePageController(
         )
 
         feather = EdgeFeatherFrameLayout(activity, topEdgeDp = 6f, bottomEdgeDp = 16f).apply {
-            onTouchObserver = { ev -> observeTouch(ev) }
+            onTouchObserver = { ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) focusCurrentTrackOnOpen = false
+                observeTouch(ev)
+            }
         }
         listView = QueueDragReorderListView(activity)
         queueAdapter = QueueAdapter(activity, assets, handler, coverAccent) { listView.draggingPosition }
@@ -485,7 +516,12 @@ internal class QueuePageController(
         browseWorker.execute {
             val loadedChart = runCatching { chartStore.load() }.getOrNull()
             handler.post {
-                if (!released && chartData == null) chartData = loadedChart
+                if (!released && chartData == null && loadedChart != null) {
+                    chartData = loadedChart
+                    if (isActive() && browseSortPreferences.selected(activeQueueTab).isChart) {
+                        renderCurrentBrowseLevel(restoreScroll = true)
+                    }
+                }
             }
         }
     }
@@ -498,7 +534,8 @@ internal class QueuePageController(
             tab == QueueTab.ALBUMS
 
     private fun effectiveSortModeForLevel(tab: QueueTab, level: BrowseLevel?): BrowseSortMode {
-        val chosen = browseSortModes[tab] ?: BrowseSortMode.NEUTRON_DEFAULT
+        val stored = browseSortPreferences.selected(tab)
+        val chosen = if (stored.isChart && chartDataForTab().isEmpty) fallbackSortModeFor(tab) else stored
         val hasTracks = level?.hasTracks == true
         return if (!hasTracks && chosen.trackOnly) BrowseSortMode.NEUTRON_DEFAULT else chosen
     }
@@ -507,15 +544,11 @@ internal class QueuePageController(
 
     /** Tracks absent from the chart keep the last non-chart sort the user picked. */
     private fun fallbackSortModeFor(tab: QueueTab): BrowseSortMode {
-        val stored = browseFallbackSortModes[tab]
-        return if (stored == null || stored.isChart) BrowseSortMode.NEUTRON_DEFAULT else stored
+        return browseSortPreferences.fallback(tab)
     }
 
     private fun applyBrowseSortMode(tab: QueueTab, mode: BrowseSortMode) {
-        if (!mode.isChart) {
-            browseFallbackSortModes[tab] = mode
-        }
-        browseSortModes[tab] = mode
+        browseSortPreferences.select(tab, mode)
     }
 
     private fun hideKeyboardFrom(view: View) {
@@ -531,6 +564,7 @@ internal class QueuePageController(
         if (browseSearchVisible) {
             closeBrowseSearch(clearQuery = true)
         } else {
+            focusCurrentTrackOnOpen = false
             browseSearchVisible = true
             queueSearchBar.visibility = View.VISIBLE
             updateBrowseActionButtons()
@@ -659,7 +693,7 @@ internal class QueuePageController(
     private fun clearImportedChart(tab: QueueTab) {
         browseWorker.execute { runCatching { chartStore.clear() } }
         chartData = ChartSortData.EMPTY
-        browseSortModes[tab] = fallbackSortModeFor(tab)
+        browseSortPreferences.select(tab, fallbackSortModeFor(tab))
         Toast.makeText(activity, "已清除榜单数据", Toast.LENGTH_SHORT).show()
         renderCurrentBrowseLevel(restoreScroll = false)
         updateBrowseActionButtons()
@@ -739,17 +773,70 @@ internal class QueuePageController(
         )
     }
 
-    private fun requestLibraryRescan() {
+    private fun scanCurrentSources() {
+        if (scanSourcePopup != null || PlaybackStateStore.libraryScanProgress?.finished == false) return
         dismissBrowseSortPopup()
-        PlaybackStateStore.requestLibraryRescan { result ->
-            if (released || !isActive()) return@requestLibraryRescan
-            val message = when (result) {
-                PlaybackStateStore.LibraryScanRequest.SUBMITTED -> return@requestLibraryRescan
-                PlaybackStateStore.LibraryScanRequest.NO_SOURCES -> "请先在中子播放器中添加音乐源"
-                PlaybackStateStore.LibraryScanRequest.UNAVAILABLE -> "当前中子版本或状态暂不支持重新扫描"
-            }
-            Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        dismissOtherPopup()
+        hideKeyboardFrom(queueSearchInput)
+        val request = ++scanSourceRequest
+        val stack = browseStacks[QueueTab.PLAYLISTS]
+        val level = stack?.peek()
+        val currentPath = level?.path
+        val tracks = level?.takeIf {
+            !it.isLoading && it.libraryRevision == libraryRevision && it.allTracks
+        }?.items.orEmpty()
+        val rootPath = stack?.descendingIterator()?.let {
+            if (it.hasNext()) it.next()
+            if (it.hasNext()) it.next().path else null
         }
+        PlaybackStateStore.loadLibraryScanScope(rootPath, tracks) { scope ->
+            if (released || request != scanSourceRequest || !isActive() || activeQueueTab != QueueTab.PLAYLISTS ||
+                currentPath != browseStacks[QueueTab.PLAYLISTS]?.peek()?.path || !rootView.isAttachedToWindow ||
+                scanProgressPopup != null || PlaybackStateStore.libraryScanProgress?.finished == false
+            ) return@loadLibraryScanScope
+
+            if (scope == null || scope.sources.isEmpty()) {
+                val message = if (scope == null) "暂时无法读取中子音乐源" else "请先在中子播放器中添加音乐源"
+                Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+                return@loadLibraryScanScope
+            }
+
+            dismissBrowseSortPopup()
+            if (scope.matched.isNotEmpty() &&
+                (tracks.isEmpty() || level?.libraryRevision == libraryRevision)
+            ) {
+                requestLibraryRescan(scope.matched)
+                return@loadLibraryScanScope
+            }
+            val popup = LibraryScanSourcePopup(
+                rootView, assets, scope.sources, playerPalette(),
+                onSelected = ::requestLibraryRescan,
+                onDismiss = { scanSourcePopup = null }
+            )
+            scanSourcePopup = popup
+            popup.show()
+        }
+    }
+
+    private fun requestLibraryRescan(sources: List<LibraryScanSource>) {
+        PlaybackStateStore.requestLibraryRescan(sources) {
+            if (!released && isActive()) {
+                Toast.makeText(activity, "当前中子版本或状态暂不支持重新扫描", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showScanProgressPopup() {
+        val progress = PlaybackStateStore.libraryScanProgress ?: return
+        if (scanProgressPopup != null || !isActive() || !rootView.isAttachedToWindow) return
+        dismissBrowseSortPopup()
+        dismissOtherPopup()
+        val popup = LibraryScanProgressPopup(rootView, assets, progress, playerPalette()) {
+            scanProgressPopup = null
+            onLibraryScanProgressChanged()
+        }
+        scanProgressPopup = popup
+        popup.show()
     }
 
     private fun selectQueueTab(tab: QueueTab) {
@@ -760,6 +847,8 @@ internal class QueuePageController(
             closeBrowseSearch(clearQuery = true, render = false)
             renderedBrowse = null
             activeQueueTab = tab
+            focusCurrentTrackOnOpen = tab != QueueTab.HISTORY
+            if (tab == QueueTab.UP_NEXT) queueNeedsRefresh = true
             updateQueueHeaderTabStyles()
         }
         when (tab) {
@@ -789,6 +878,7 @@ internal class QueuePageController(
         dismissBrowseSortPopup()
         cancelBrowseRender()
         closeBrowseSearch(clearQuery = true, render = false)
+        focusCurrentTrackOnOpen = false
         stack.pop()
         renderCurrentBrowseLevel(restoreScroll = true)
         return true
@@ -862,6 +952,7 @@ internal class QueuePageController(
         val query = browseSearchQuery
         val mode = effectiveSortModeForLevel(tab, level)
         val sort = BrowseIndex.Sort(mode, chartData.takeIf { mode.isChart }, fallbackSortModeFor(tab))
+        val locateTrack = focusCurrentTrackOnOpen && !browseSearchVisible
         browseFuture = browseWorker.submit {
             val startTime = SystemClock.elapsedRealtime()
             val index = browseIndex?.takeIf { it.items === level.items }
@@ -882,11 +973,26 @@ internal class QueuePageController(
                 )
             }
             val result = BrowsePresentation(level.items, ordered, shown, mode, filtered, canDrag)
+            val currentGuid = if (locateTrack) PlaybackStateStore.snapshot.guid else 0L
+            val currentPosition = if (currentGuid != 0L) {
+                shown.indexOfFirst { !it.isGroup && it.guid == currentGuid }
+            } else -1
             handler.post {
                 if (released || request != browseRenderRequest || activeQueueTab != tab) return@post
                 applyBrowsePresentation(result, level, restoreScroll)
+                if (locateTrack && focusCurrentTrackOnOpen && currentGuid != PlaybackStateStore.snapshot.guid) {
+                    renderCurrentBrowseLevel(restoreScroll = true)
+                } else {
+                    focusCurrentTrack(currentGuid, currentPosition)
+                }
             }
         }
+    }
+
+    private fun focusCurrentTrack(guid: Long, position: Int) {
+        if (!focusCurrentTrackOnOpen || guid == 0L || guid != PlaybackStateStore.snapshot.guid) return
+        focusCurrentTrackOnOpen = false
+        if (position >= 0) listView.setSelectionFromTop(position, 0)
     }
 
     private fun applyBrowsePresentation(result: BrowsePresentation, level: BrowseLevel, restoreScroll: Boolean) {
@@ -992,6 +1098,7 @@ internal class QueuePageController(
                 }
                 val nextLevel = BrowseLevel(row.item.title, row.item.browsePath, isLoading = true)
                 stack.push(nextLevel)
+                focusCurrentTrackOnOpen = true
                 loadBrowseLevel(activeQueueTab, nextLevel)
             }
             is QueueDisplayRow.TrackRow -> {
@@ -1029,20 +1136,10 @@ internal class QueuePageController(
 
         val nextRow = (currentRows.getOrNull(finalPos + 1) as? QueueDisplayRow.TrackRow)?.item
         val prevRow = (currentRows.getOrNull(finalPos - 1) as? QueueDisplayRow.TrackRow)?.item
-        val anchor: Pair<Long, Boolean>? = if (activeQueueTab == QueueTab.UP_NEXT) {
-            when {
-                finalPos == 0 && PlaybackStateStore.snapshot.guid != 0L -> PlaybackStateStore.snapshot.guid to true
-                prevRow != null -> prevRow.guid to true
-                nextRow != null -> nextRow.guid to false
-                else -> null
-            }
-        } else {
-            when {
-                finalPos == 0 && nextRow != null -> nextRow.guid to false
-                prevRow != null -> prevRow.guid to true
-                nextRow != null -> nextRow.guid to false
-                else -> null
-            }
+        val anchor = when {
+            prevRow != null -> prevRow.guid to true
+            nextRow != null -> nextRow.guid to false
+            else -> null
         }
 
         if (activeQueueTab == QueueTab.UP_NEXT) {
@@ -1133,7 +1230,11 @@ internal class QueuePageController(
         queueLoadInProgress = true
         queueNeedsRefresh = false
         if (includeHistory) historyNeedsRefresh = false
+        val focusGuid = if (focusCurrentTrackOnOpen && activeQueueTab == QueueTab.UP_NEXT) {
+            PlaybackStateStore.snapshot.guid
+        } else 0L
         PlaybackStateStore.loadQueueAndHistoryAsync(includeHistory = includeHistory) { loadedQueue, loadedHistory ->
+            val currentPosition = if (focusGuid != 0L && loadedQueue.firstOrNull()?.guid == focusGuid) 0 else -1
             handler.post {
                 if (released) return@post
                 queueLoadInProgress = false
@@ -1141,6 +1242,9 @@ internal class QueuePageController(
                 if (loadedHistory != null && !historyNeedsRefresh) rawHistoryItems = loadedHistory
                 if (isActive() && !isBrowseToolTab(activeQueueTab)) {
                     updateDisplayedQueueList()
+                    if (activeQueueTab == QueueTab.UP_NEXT && !queueNeedsRefresh) {
+                        focusCurrentTrack(focusGuid, currentPosition)
+                    }
                     loadQueueIfVisible()
                 }
             }

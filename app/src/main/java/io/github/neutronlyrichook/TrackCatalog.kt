@@ -45,26 +45,67 @@ internal object TrackCatalog {
         return candidates.firstOrNull { it.isFile }
     }
 
-    fun readMusicSourceIds(context: Context?): IntArray? {
+    fun readLibraryScanScope(
+        context: Context?,
+        sourceRootPath: String?,
+        tracks: List<LibraryBrowseItem>
+    ): LibraryScanScope? {
         val dbFile = resolveDbFile(context) ?: return null
         return runCatching {
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
                 // Only music sources have a registered top-level path in the library.
                 val sql = """
-                    SELECT DISTINCT p.guid
+                    SELECT p.guid, p.name, root.guid, root.path
                     FROM plist p JOIN plist_directory_top_level root ON root.plist = p.guid
                     WHERE p.guid BETWEEN 1 AND 4294967295
-                    ORDER BY p.guid
+                    ORDER BY p.guid, root.path
                 """.trimIndent()
-                db.rawQuery(sql, null).use { cursor ->
-                    val ids = ArrayList<Int>()
-                    while (cursor.moveToNext()) ids.add(cursor.getLong(0).toInt())
-                    ids.toIntArray()
+                val sources = db.rawQuery(sql, null).use { cursor ->
+                    val sources = LinkedHashMap<Long, LibraryScanSource>()
+                    while (cursor.moveToNext()) {
+                        val guid = cursor.getLong(0)
+                        val name = cursor.getString(1).orEmpty()
+                        val root = LibraryScanSource.Root(cursor.getLong(2), cursor.getString(3).orEmpty())
+                        val current = sources[guid]
+                        if (current == null) {
+                            sources[guid] = LibraryScanSource(guid, name, listOf(root))
+                        } else {
+                            sources[guid] = current.copy(roots = current.roots + root)
+                        }
+                    }
+                    sources.values.toList()
                 }
+                val current = currentScanSource(sources, sourceRootPath)
+                if (current != null) return@use LibraryScanScope(sources, listOf(current))
+                if (sources.isEmpty() || tracks.isEmpty()) return@use LibraryScanScope(sources)
+                val membership = readTrackSourceMembership(db, tracks, sources)
+                LibraryScanScope(sources, matchPlaylistScanSources(sources, tracks, membership))
             }
         }.onFailure {
             XposedBridge.log("$TAG: reading music sources failed: ${it.message}")
         }.getOrNull()
+    }
+
+    private fun readTrackSourceMembership(
+        db: SQLiteDatabase,
+        tracks: List<LibraryBrowseItem>,
+        sources: List<LibraryScanSource>
+    ): Map<Long, Set<Long>> {
+        val sourceIds = sources.mapTo(HashSet()) { it.guid }
+        val membership = HashMap<Long, MutableSet<Long>>()
+        // Use the (guid, plist) index and keep each statement below Android's bind limit.
+        val guids = tracks.mapNotNull { it.guid.takeIf { guid -> guid != 0L } }.distinct()
+        for (batch in guids.chunked(500)) {
+            val placeholders = batch.joinToString(",") { "?" }
+            val args = batch.map(Long::toString).toTypedArray()
+            db.rawQuery("SELECT guid, plist FROM plist_music WHERE guid IN ($placeholders)", args).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val source = cursor.getLong(1)
+                    if (source in sourceIds) membership.getOrPut(cursor.getLong(0)) { mutableSetOf() }.add(source)
+                }
+            }
+        }
+        return membership
     }
 
     fun findAudioFilePathByGuid(context: Context?, guid: Long): String? = findTrackPathInDb(context, guid)

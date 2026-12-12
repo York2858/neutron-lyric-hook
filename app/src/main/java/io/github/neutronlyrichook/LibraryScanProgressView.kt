@@ -35,12 +35,22 @@ internal class LibraryScanProgressView(context: Context) : View(context) {
         fraction = if (value != null && value.totalSources > 0) {
             value.completedSources.toFloat() / value.totalSources
         } else 0f
-        text = if (value == null || value.totalSources == 0) "…" else "${(fraction * 100).toInt()}%"
-        contentDescription = when {
+        val count = value?.scannedFiles
+        text = when {
+            value?.singleSource == true && count != null -> "${count}首"
+            value?.singleSource == true && !value.finished -> "…"
+            else -> value?.percent?.let { "$it%" } ?: "…"
+        }
+        val status = when {
             value == null -> null
-            value.finished -> "扫描完成，已处理 ${value.totalSources} 个音乐源"
+            value.finished -> "扫描完成"
             value.totalSources == 0 -> "正在准备扫描"
+            value.singleSource -> "正在扫描"
             else -> "正在扫描，已完成 ${value.completedSources}/${value.totalSources} 个音乐源"
+        }
+        contentDescription = status?.let {
+            val scanned = count?.let { files -> "，已扫描 $files 首" }.orEmpty()
+            "$it$scanned。查看详情"
         }
         invalidate()
     }
@@ -54,7 +64,7 @@ internal class LibraryScanProgressView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         val value = progress ?: return
-        val color = if (value.finished) 0xFF63D99B.toInt() else 0xFFFF6267.toInt()
+        val color = scanProgressColor(value.finished)
         ring.color = color
         ring.alpha = 65
         canvas.drawOval(bounds, ring)
@@ -65,7 +75,16 @@ internal class LibraryScanProgressView(context: Context) : View(context) {
             canvas.drawArc(bounds, -90f, fraction * 360f, false, ring)
         }
         label.color = color
+        label.textSize = 8.5f * density
+        val maxLabelWidth = bounds.width() - 4f * density
+        val labelWidth = label.measureText(text)
+        if (labelWidth > maxLabelWidth && maxLabelWidth > 0f) {
+            label.textSize *= maxLabelWidth / labelWidth
+        }
         val centerY = bounds.centerY() - (label.ascent() + label.descent()) / 2f
         canvas.drawText(text, bounds.centerX(), centerY, label)
     }
 }
+
+internal fun scanProgressColor(finished: Boolean): Int =
+    if (finished) 0xFF63D99B.toInt() else 0xFFFF6267.toInt()

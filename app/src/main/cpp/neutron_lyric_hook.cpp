@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <android/log.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -199,22 +200,53 @@ struct OffsetSet {
     uintptr_t scan_source;
     uintptr_t run_source_scan;
     uintptr_t scan_worker_ptr_off;
+    uintptr_t report_scan_counts;
 };
 
 static constexpr OffsetSet kKnownVersions[] = {
-    {"2.30.1", 0x4bb508, 0x4c91f0, 0x4c9268, 0x4d38a0, 0x194bde0, 0x25c0, 0x194b700, 0x3b5170, 0x3b5420, 0x194c408},
-    {"2.28.2", 0x4a4700, 0x4b13e8, 0x4b1460, 0x4bba98, 0x22a38f8, 0x25b0, 0x22a3210, 0, 0, 0},
+    {"2.30.1", 0x4bb508, 0x4c91f0, 0x4c9268, 0x4d38a0, 0x194bde0, 0x25c0, 0x194b700,
+     0x3b5170, 0x3b5420, 0x194c408, 0x33bc50},
+    {"2.28.2", 0x4a4700, 0x4b13e8, 0x4b1460, 0x4bba98, 0x22a38f8, 0x25b0, 0x22a3210,
+     0, 0, 0, 0},
 };
 
 std::atomic<uintptr_t> g_lib_base{0};
 const OffsetSet* g_matched_offsets = nullptr;
 
 using RunSourceScanFn = void (*)(uint32_t, const void*, bool);
+using ReportScanCountsFn = void (*)(uint32_t, uint32_t, uint32_t, const void*);
 RunSourceScanFn g_orig_run_source_scan = nullptr;
+ReportScanCountsFn g_orig_report_scan_counts = nullptr;
 std::mutex g_scan_mutex;
 std::unordered_set<uint32_t> g_pending_scan_sources;
 jint g_scan_total = 0;
 jint g_scan_completed = 0;
+jlong g_scan_audio_files = 0;
+std::chrono::steady_clock::time_point g_last_scan_update;
+thread_local uint32_t* g_active_source_audio_files = nullptr;
+
+void publishScanProgress() {
+    g_last_scan_update = std::chrono::steady_clock::now();
+    notifyJava(g_on_scan_progress_mid, g_scan_completed, g_scan_total,
+               g_orig_report_scan_counts ? g_scan_audio_files : static_cast<jlong>(-1));
+}
+
+void hook_report_scan_counts(uint32_t source, uint32_t audio_files, uint32_t changed_dirs, const void* path) {
+    g_orig_report_scan_counts(source, audio_files, changed_dirs, path);
+    // Neutron reports a cumulative file count for the source, including a final
+    // report with source == 0. Only count reports on a worker started by this batch.
+    auto* last = g_active_source_audio_files;
+    if (!last || audio_files <= *last) return;
+    const uint32_t added = audio_files - *last;
+    *last = audio_files;
+    std::lock_guard<std::mutex> lock(g_scan_mutex);
+    const bool first_audio_files = g_scan_audio_files == 0;
+    g_scan_audio_files += added;
+    if (first_audio_files ||
+        std::chrono::steady_clock::now() - g_last_scan_update >= std::chrono::milliseconds(200)) {
+        publishScanProgress();
+    }
+}
 
 void hook_run_source_scan(uint32_t source, const void* paths, bool show_progress) {
     bool tracked = false;
@@ -222,13 +254,21 @@ void hook_run_source_scan(uint32_t source, const void* paths, bool show_progress
         std::lock_guard<std::mutex> lock(g_scan_mutex);
         tracked = g_pending_scan_sources.erase(source) != 0;
     }
-    g_orig_run_source_scan(source, paths, show_progress);
-    if (tracked) {
-        std::lock_guard<std::mutex> lock(g_scan_mutex);
-        ++g_scan_completed;
-        LOGI("Music source rescan progress: %d/%d", g_scan_completed, g_scan_total);
-        notifyJava(g_on_scan_progress_mid, g_scan_completed, g_scan_total);
+    if (!tracked) {
+        g_orig_run_source_scan(source, paths, show_progress);
+        return;
     }
+    uint32_t audio_files = 0;
+    auto* previous = g_active_source_audio_files;
+    g_active_source_audio_files = &audio_files;
+    g_orig_run_source_scan(source, paths, show_progress);
+    g_active_source_audio_files = previous;
+
+    std::lock_guard<std::mutex> lock(g_scan_mutex);
+    ++g_scan_completed;
+    LOGI("Music source rescan progress: %d/%d, audio files: %lld",
+         g_scan_completed, g_scan_total, static_cast<long long>(g_scan_audio_files));
+    publishScanProgress();
 }
 
 struct ListNode {
@@ -458,12 +498,19 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInstall(JNIEnv* env, jclass claz
 
     if (ok_ctor && ok_base && ok_del) {
         if (matched->run_source_scan) {
-            g_on_scan_progress_mid = env->GetStaticMethodID(g_hook_entry_cls, "onNativeLibraryScanProgress", "(II)V");
+            g_on_scan_progress_mid = env->GetStaticMethodID(g_hook_entry_cls, "onNativeLibraryScanProgress", "(IIJ)V");
             if (!g_on_scan_progress_mid && env->ExceptionCheck()) env->ExceptionClear();
             static constexpr uint32_t expected[] = {0xd10683ffu, 0xfd009be8u, 0xa9146ffcu, 0xa91567fau};
             const uintptr_t target = phdr.base + matched->run_source_scan;
             if (g_on_scan_progress_mid &&
                 std::memcmp(reinterpret_cast<const void*>(target), expected, sizeof(expected)) == 0) {
+                static constexpr uint32_t expected_counts[] = {0xf81a0ffbu, 0xa90167fau, 0xa9025ff8u, 0xa90357f6u};
+                const uintptr_t report = phdr.base + matched->report_scan_counts;
+                if (matched->report_scan_counts &&
+                    std::memcmp(reinterpret_cast<const void*>(report), expected_counts, sizeof(expected_counts)) == 0) {
+                    installHook16(report, reinterpret_cast<void*>(hook_report_scan_counts),
+                                  reinterpret_cast<void**>(&g_orig_report_scan_counts), expected_counts[0]);
+                }
                 installHook16(target, reinterpret_cast<void*>(hook_run_source_scan),
                               reinterpret_cast<void**>(&g_orig_run_source_scan), expected[0]);
             }
@@ -504,7 +551,8 @@ Java_io_github_neutronlyrichook_HookEntry_nativeRequestLibraryRescan(JNIEnv* env
         g_pending_scan_sources.insert(sources.begin(), sources.end());
         g_scan_total = static_cast<jint>(g_pending_scan_sources.size());
         g_scan_completed = 0;
-        notifyJava(g_on_scan_progress_mid, g_scan_completed, g_scan_total);
+        g_scan_audio_files = 0;
+        publishScanProgress();
     }
 
     // The native "Scan" menu calls this scheduler after updating its own dialog.

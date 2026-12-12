@@ -569,7 +569,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         queuePage = QueuePageController(
             activity, assets, rootView, handler, appleMorphInterpolator,
             isActive = { isQueuePage && dialog.isShowing },
-            contentColor = { activePalette.onBackground },
+            playerPalette = { activePalette },
             coverAccent = { albumPalette.accent },
             verticalInsets = { insetTop to insetBottom },
             dismissOtherPopup = ::dismissTranslatePopup,
@@ -2177,7 +2177,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         shell.btnPlayPause.setTint(onBg, 0.94f)
         shell.btnNext.setTint(onBg, 0.94f)
         updateFooterPageIcons(shell, onBg)
-        queuePage.applyPalette(onBg)
+        queuePage.applyPalette(p)
 
         emptyStateView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
         adapter.setContentColor(onBg)

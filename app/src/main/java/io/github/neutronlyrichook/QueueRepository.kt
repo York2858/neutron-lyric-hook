@@ -680,6 +680,13 @@ internal object QueueRepository {
         return merged.take(30)
     }
 
+    fun orderLiveQueueGuids(live: LiveActiveQueue, currentGuid: Long): List<Long> {
+        val guids = live.guids
+        val currentIndex = live.currentIndex.takeIf { guids.getOrNull(it) == currentGuid }
+            ?: if (currentGuid != 0L) guids.indexOf(currentGuid) else -1
+        return startAtCurrentTrack(guids, currentIndex)
+    }
+
     fun orderQueueItems(
         baseTracks: List<QueueTrackItem>,
         currentGuid: Long,
@@ -700,13 +707,15 @@ internal object QueueRepository {
             }
             shuffled
         }
-        val curIdx = if (currentGuid != 0L) working.indexOfFirst { it.guid == currentGuid } else -1
-        if (curIdx < 0) return working
-        val rotated = ArrayList<QueueTrackItem>(working.size)
-        for (i in 1 until working.size) {
-            rotated.add(working[(curIdx + i) % working.size])
+        val currentIndex = if (currentGuid != 0L) working.indexOfFirst { it.guid == currentGuid } else -1
+        return startAtCurrentTrack(working, currentIndex)
+    }
+
+    private fun <T> startAtCurrentTrack(items: List<T>, currentIndex: Int): List<T> {
+        if (currentIndex <= 0 || currentIndex >= items.size) return items
+        return ArrayList<T>(items.size).apply {
+            addAll(items.subList(currentIndex, items.size))
+            addAll(items.subList(0, currentIndex))
         }
-        rotated.add(working[curIdx])
-        return rotated
     }
 }
