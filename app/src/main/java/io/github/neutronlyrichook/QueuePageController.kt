@@ -130,6 +130,7 @@ internal class QueuePageController(
         released = true
         cancelPlaylistAutoLocate()
         clearManualFocus()
+        actionSheet.dismiss(animate = false)
         choicePopup?.dismiss()
         scanProgressPopup?.dismiss()
         cancelBrowseRender()
@@ -190,6 +191,7 @@ internal class QueuePageController(
     private var bpmFilter: BpmFilter? = null
     private var suppressBrowseSearchEvents = false
     private val browseWorker = Executors.newSingleThreadExecutor()
+    private val actionSheet = AppleActionSheet(rootView, assets, { verticalInsets().second }, browseWorker)
     private var browseIndex: BrowseIndex? = null // Accessed only on browseWorker.
     private var browseFuture: Future<*>? = null
     private var browseRenderRequest = 0L
@@ -219,6 +221,7 @@ internal class QueuePageController(
         cancelPlaylistAutoLocate()
         clearManualFocus()
         ++scanSourceRequest
+        actionSheet.dismiss(animate = false)
         choicePopup?.dismiss()
         scanProgressPopup?.dismiss()
         cancelBrowseRender()
@@ -512,72 +515,15 @@ internal class QueuePageController(
             adapter = queueAdapter
             setOnItemLongClickListener { _, view, position, _ ->
                 val row = queueAdapter.boundRow(view) ?: queueAdapter.getRow(position)
-                if (row is QueueDisplayRow.GroupRow) {
-                    val group = row.item
-                    val key = ChartBindingScope.forGroup(activeQueueTab, group).takeIf {
-                        isBrowseToolTab(activeQueueTab) && activeQueueTab != QueueTab.MOST_PLAYED &&
-                            it != ChartBindingScope.GLOBAL_KEY
+                when (row) {
+                    is QueueDisplayRow.GroupRow -> showGroupActions(row.item)
+                    is QueueDisplayRow.TrackRow -> {
+                        if (row.item.guid == 0L) return@setOnItemLongClickListener false
+                        showTrackActions(row.item)
+                        true
                     }
-                    // Neutron's Albums tab is TOP:3 but an album container is TYPE:5.
-                    if (group.containerType == 5 && group.containerGuid != 0L) {
-                        showLibraryChoices(group.title) {
-                            if (key != null) addChartBindingRow(group, key)
-                            addRow("分析专辑 BPM", "本地曲目写入曲库和标签。$cloudAnalysisDescription") {
-                                BpmAnalysis.startForContainer(activity, group, gain = false)
-                            }
-                            addRow("专辑增益分析", "本地文件写入曲目和专辑增益标签。$cloudAnalysisDescription") {
-                                BpmAnalysis.start(activity, null, gain = true, album = group.containerGuid)
-                            }
-                            if (BpmAnalysis.isRunning) {
-                                addRow("停止当前分析", BpmAnalysis.currentStatus.ifBlank { "停止添加新的分析任务" }) {
-                                    BpmAnalysis.stopAdding()
-                                    Toast.makeText(activity, "已请求停止分析", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            addRow("取消") {}
-                        }
-                        return@setOnItemLongClickListener true
-                    }
-                    if (BpmAnalysis.isAnalyzablePlaylistGroup(activeQueueTab, group)) {
-                        showLibraryChoices(group.title) {
-                            if (key != null) addChartBindingRow(group, key)
-                            addRow("分析 BPM", "本地曲目写入曲库和标签。$cloudAnalysisDescription") {
-                                BpmAnalysis.startForContainer(activity, group, gain = false)
-                            }
-                            addRow("计算增益", "${BpmAnalysis.gainLabel()} · $cloudAnalysisDescription") {
-                                BpmAnalysis.startForContainer(activity, group, gain = true)
-                            }
-                            if (BpmAnalysis.isRunning) {
-                                addRow("停止当前分析", BpmAnalysis.currentStatus.ifBlank { "停止添加新的分析任务" }) {
-                                    BpmAnalysis.stopAdding()
-                                    Toast.makeText(activity, "已请求停止分析", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            addRow("取消") {}
-                        }
-                        return@setOnItemLongClickListener true
-                    }
-                    if (key == null) return@setOnItemLongClickListener false
-                    showLibraryChoices(group.title) {
-                        addChartBindingRow(group, key)
-                        addRow("取消") {}
-                    }
-                    return@setOnItemLongClickListener true
+                    else -> false
                 }
-                if (row !is QueueDisplayRow.TrackRow) return@setOnItemLongClickListener false
-                val track = row.item
-                if (track.guid == 0L) return@setOnItemLongClickListener false
-                val cloud = isPan115SourcePath(track.filePath) || Pan115Runtime.loaded()?.isPan115Track(track.guid) == true
-                showLibraryChoices(track.title) {
-                    addRow("分析 BPM", if (cloud) cloudAnalysisDescription else "写入中子曲库和歌曲 BPM 标签") {
-                        BpmAnalysis.start(activity, track.guid)
-                    }
-                    addRow("增益计算", "${BpmAnalysis.gainLabel()} · ${if (cloud) cloudAnalysisDescription else "写入曲库及文件"}") {
-                        BpmAnalysis.start(activity, track.guid, gain = true)
-                    }
-                    addRow("取消") {}
-                }
-                true
             }
             setOnItemClickListener { _, view, position, _ ->
                 val row = queueAdapter.boundRow(view)
@@ -718,8 +664,93 @@ internal class QueuePageController(
         rootView.removeView(p)
     }
 
+    fun dismissActionSheet(): Boolean = actionSheet.dismiss()
+
+    private fun showGroupActions(group: LibraryBrowseItem): Boolean {
+        val key = ChartBindingScope.forGroup(activeQueueTab, group).takeIf {
+            isBrowseToolTab(activeQueueTab) && activeQueueTab != QueueTab.MOST_PLAYED &&
+                it != ChartBindingScope.GLOBAL_KEY
+        }
+        // Neutron's Albums tab is TOP:3 but an album container is TYPE:5.
+        val isAlbum = group.containerType == 5 && group.containerGuid != 0L
+        val canAnalyze = isAlbum || BpmAnalysis.isAnalyzablePlaylistGroup(activeQueueTab, group)
+        if (key == null && !canAnalyze) return false
+
+        val actions = buildList {
+            if (key != null) add(chartBindingAction(group, key))
+            if (isAlbum) {
+                add(AppleSheetAction("ic_am_sheet_playnext", "加入队列") {
+                    PlaybackStateStore.addToActiveQueue(activity, playLater = false) {
+                        MediaDetailRepository.loadAlbumDetail(activity, group.containerGuid, group.title, group.subtitle)
+                            ?.tracks.orEmpty().map { it.guid }
+                    }
+                })
+            }
+            if (canAnalyze) {
+                val bpmLabel = if (isAlbum) "分析专辑 BPM" else "分析 BPM"
+                add(AppleSheetAction("ic_am_sheet_bpm", bpmLabel, "本地曲目写入曲库和标签。$cloudAnalysisDescription") {
+                    BpmAnalysis.startForContainer(activity, group, gain = false)
+                })
+                if (isAlbum) {
+                    add(AppleSheetAction("ic_am_sheet_gain", "专辑增益分析", "本地文件写入曲目和专辑增益标签。$cloudAnalysisDescription") {
+                        BpmAnalysis.start(activity, null, gain = true, album = group.containerGuid)
+                    })
+                } else {
+                    add(AppleSheetAction("ic_am_sheet_gain", "计算增益", "${BpmAnalysis.gainLabel()} · $cloudAnalysisDescription") {
+                        BpmAnalysis.startForContainer(activity, group, gain = true)
+                    })
+                }
+                if (BpmAnalysis.isRunning) {
+                    val detail = BpmAnalysis.currentStatus.ifBlank { "停止添加新的分析任务" }
+                    add(AppleSheetAction("ic_am_sheet_stop", "停止当前分析", detail) {
+                        BpmAnalysis.stopAdding()
+                        Toast.makeText(activity, "已请求停止分析", Toast.LENGTH_SHORT).show()
+                    })
+                }
+            }
+        }
+        val cover = QueueTrackItem(
+            group.coverTrackGuid, group.title, group.subtitle, group.album,
+            filePath = group.filePath,
+            coverPath = group.coverPath ?: group.iconPath?.takeIf { it.startsWith("/") }
+        )
+        val fallbackIcon = if (isAlbum) "ic_am_sheet_album" else "ic_playlist_all_folders"
+        if (prepareActionSheet()) {
+            actionSheet.show(group.title, group.subtitle, cover = cover, coverFallbackIcon = fallbackIcon, actions = actions)
+        }
+        return true
+    }
+
+    private fun showTrackActions(track: QueueTrackItem) {
+        if (!prepareActionSheet()) return
+        val cloud = isPan115SourcePath(track.filePath) || Pan115Runtime.loaded()?.isPan115Track(track.guid) == true
+        val bpmDetail = if (cloud) cloudAnalysisDescription else "写入中子曲库和歌曲 BPM 标签"
+        val gainDetail = if (cloud) cloudAnalysisDescription else "写入曲库及文件"
+        val actions = listOf(
+            AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放") {
+                PlaybackStateStore.addToActiveQueue(activity, playLater = true) { listOf(track.guid) }
+            },
+            AppleSheetAction("ic_am_sheet_bpm", "分析 BPM", bpmDetail) {
+                BpmAnalysis.start(activity, track.guid)
+            },
+            AppleSheetAction("ic_am_sheet_gain", "增益计算", "${BpmAnalysis.gainLabel()} · $gainDetail") {
+                BpmAnalysis.start(activity, track.guid, gain = true)
+            }
+        )
+        actionSheet.show(track.title, track.artist, track.album, cover = track, actions = actions)
+    }
+
+    private fun prepareActionSheet(): Boolean {
+        if (released || !isActive() || !rootView.isAttachedToWindow || choicePopup != null || actionSheet.isShowing) return false
+        ++scanSourceRequest
+        dismissOtherPopup()
+        dismissBrowseSortPopup()
+        hideKeyboardFrom(queueSearchInput)
+        return true
+    }
+
     private fun showLibraryChoices(title: String, content: LibraryChoicePopup.() -> Unit) {
-        if (released || !rootView.isAttachedToWindow || choicePopup != null) return
+        if (released || !rootView.isAttachedToWindow || choicePopup != null || actionSheet.isShowing) return
         ++scanSourceRequest
         dismissOtherPopup()
         dismissBrowseSortPopup()
@@ -808,13 +839,13 @@ internal class QueuePageController(
 
     // --- Imported chart (TXT) sorting -------------------------------------
 
-    private fun LibraryChoicePopup.addChartBindingRow(group: LibraryBrowseItem, key: String) {
+    private fun chartBindingAction(group: LibraryBrowseItem, key: String): AppleSheetAction {
         val snap = chartStore.peekSnapshot()
         val bound = snap.bindings[key]?.let(snap::chartById)
         val label = if (bound == null) "绑定榜单 TXT…" else "更换 / 管理榜单 TXT"
         val detail = if (bound == null) "为此歌单指定专属 TXT 排序榜单"
             else "当前已绑定：${bound.name}（${bound.entryCount} 项）"
-        addRow(label, detail) {
+        return AppleSheetAction("ic_playlist_chart", label, detail) {
             val mode = if (browseSortPreferences.selectedForScope(key)?.isChart == true) null else BrowseSortMode.CHART_ASC
             handler.post { openChartBindingChooser(key, group.title, mode) }
         }
@@ -990,7 +1021,7 @@ internal class QueuePageController(
     }
 
     private fun scanCurrentSources(incremental: Boolean) {
-        if (choicePopup != null || PlaybackStateStore.libraryScanProgress?.finished == false) return
+        if (choicePopup != null || actionSheet.isShowing || PlaybackStateStore.libraryScanProgress?.finished == false) return
         dismissBrowseSortPopup()
         dismissOtherPopup()
         hideKeyboardFrom(queueSearchInput)

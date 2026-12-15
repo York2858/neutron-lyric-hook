@@ -60,7 +60,7 @@ class LyricSettingsSheet(
 
     init {
         view = FrameLayout(activity).apply {
-            setBackgroundColor(0x88000000.toInt())
+            setBackgroundColor(PopupColors.BOTTOM_SHEET_SCRIM)
             isClickable = true
             setOnClickListener { onDismissRequest() }
         }
@@ -79,7 +79,7 @@ class LyricSettingsSheet(
                     0f, 0f,
                     0f, 0f
                 )
-                setColor(PopupColors.BACKGROUND)
+                setColor(PopupColors.BOTTOM_SHEET_BACKGROUND)
             }
             isClickable = true
         }

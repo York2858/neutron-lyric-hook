@@ -1736,6 +1736,87 @@ void walkListNodes(ListNode* sentinel, Fn&& cb) {
     }
 }
 
+using QueueTrackIdentities = std::unordered_map<void*, int64_t>;
+
+uintptr_t laterPlaylist = 0;
+int64_t laterPlaylistGuid = 0;
+int laterPlaylistType = 0;
+QueueTrackIdentities laterTracks;
+
+ListNode* playLaterAnchor(ListNode* current, const ListNode* sentinel,
+                              const QueueTrackIdentities& scheduled, QueueTrackIdentities* pending) {
+    auto* anchor = current;
+    while (anchor->next != sentinel) {
+        auto* next = anchor->next;
+        auto it = scheduled.find(next->value);
+        if (it == scheduled.end() || it->second != trackGuid(next->value)) break;
+        anchor = next;
+        if (pending) pending->insert(*it);
+    }
+    return anchor;
+}
+
+ListNode* placeQueueEntryAfter(ListNode* anchor, ListNode* entry) {
+    if (anchor->next != entry) {
+        unlinkNode(entry);
+        insertAfter(anchor, entry);
+    }
+    return entry;
+}
+ListNode* subgroupTracks(const ListNode* subgroup) {
+    return reinterpret_cast<ListNode*>(reinterpret_cast<uintptr_t>(subgroup->value) + 0x20);
+}
+
+struct QueueCursor {
+    ListNode* group = nullptr;
+    ListNode* node = nullptr;
+};
+
+QueueCursor resolveLinearCursor(uintptr_t plist, const void* track) {
+    QueueCursor result;
+    if (!track) return result;
+    auto* groups = reinterpret_cast<ListNode*>(plist + 0x70);
+    auto* hostCursor = *reinterpret_cast<ListNode* const*>(plist + 0x88);
+    walkListNodes(groups, [&](ListNode* group) {
+        if (!group->value) return;
+        walkListNodes(subgroupTracks(group), [&](ListNode* node) {
+            if (node->value == track && (!result.node || node == hostCursor)) result = {group, node};
+        });
+    });
+    return result;
+}
+
+bool isLaterQueue(uintptr_t plist) {
+    return laterPlaylist == plist &&
+        laterPlaylistGuid == *reinterpret_cast<const int64_t*>(plist + 0x28) &&
+        laterPlaylistType == *reinterpret_cast<const int*>(plist + 0x38);
+}
+
+ListNode* appendedQueueTail(ListNode* sentinel, ListNode* previousTail, int64_t guid) {
+    auto* tail = sentinel->prev;
+    if (tail == sentinel || tail == previousTail || previousTail->next != tail ||
+        tail->prev != previousTail || tail->next != sentinel) return nullptr;
+    return trackGuid(tail->value) == guid ? tail : nullptr;
+}
+
+void pinPendingShuffleTracks(uintptr_t plist, ListNode* sentinel, ListNode* current) {
+    if (!current || current == sentinel || !isLaterQueue(plist) || laterTracks.empty()) return;
+    const auto linear = resolveLinearCursor(plist, current->value);
+    if (!linear.node) return;
+    auto* end = subgroupTracks(linear.group);
+    auto* last = playLaterAnchor(linear.node, end, laterTracks, nullptr);
+    if (last == linear.node) return;
+
+    std::unordered_map<void*, ListNode*> shuffled;
+    walkListNodes(sentinel, [&](ListNode* node) { shuffled.emplace(node->value, node); });
+    auto* anchor = current;
+    for (auto* node = linear.node; node != last;) {
+        node = node->next;
+        auto found = shuffled.find(node->value);
+        if (found != shuffled.end()) anchor = placeQueueEntryAfter(anchor, found->second);
+    }
+}
+
 void spliceUnplayedIntoShuffleList(uintptr_t plist, bool shuffleUnplayed) {
     ListNode* poolSent = reinterpret_cast<ListNode*>(plist + 0x98);
     ListNode* shufSent = reinterpret_cast<ListNode*>(plist + 0x138);
@@ -1764,20 +1845,19 @@ void spliceUnplayedIntoShuffleList(uintptr_t plist, bool shuffleUnplayed) {
         insertBefore(shufSent, n);
     }
 
-    ListNode* curIter = *reinterpret_cast<ListNode**>(plist + 0x148);
-    if (!curIter || curIter == shufSent) {
-        void* curTrack = *reinterpret_cast<void**>(plist + 0xb0);
-        if (!curTrack) curTrack = *reinterpret_cast<void**>(plist + 0xa8);
-        ListNode* found = nullptr;
-        walkListNodes(shufSent, [&](ListNode* n) {
-            if (!found && curTrack && n->value == curTrack) {
-                found = n;
-            }
-        });
-        if (!found && shufSent->next != shufSent) {
-            found = shufSent->next;
-        }
-        *reinterpret_cast<ListNode**>(plist + 0x148) = found;
+    auto** cursor = reinterpret_cast<ListNode**>(plist + 0x148);
+    void* currentTrack = *reinterpret_cast<void* const*>(plist + 0xb0);
+    if (!currentTrack) currentTrack = *reinterpret_cast<void* const*>(plist + 0xa8);
+    ListNode* actual = nullptr;
+    walkListNodes(shufSent, [&](ListNode* node) {
+        if (node->value == currentTrack && (!actual || node == *cursor)) actual = node;
+    });
+    if (actual) {
+        const bool establishedCursor = actual != *cursor;
+        *cursor = actual;
+        if (establishedCursor) pinPendingShuffleTracks(plist, shufSent, actual);
+    } else if (!*cursor || *cursor == shufSent) {
+        *cursor = shufSent->next;
     }
 }
 
@@ -3383,6 +3463,11 @@ Java_io_github_neutronlyrichook_HookEntry_nativeApplyShuffleOrder(
     if (!curTrackPtr) curTrackPtr = *reinterpret_cast<void* const*>(plist + 0xa8);
     int64_t targetCurGuid = current_guid != 0 ? static_cast<int64_t>(current_guid) : trackGuid(curTrackPtr);
 
+    if (!ordered_guids && !force_fresh_shuffle) {
+        spliceUnplayedIntoShuffleList(plist, true);
+        return JNI_TRUE;
+    }
+
     std::unordered_set<void*> seenTracks;
     std::vector<ListNode*> allUnique;
     auto collectFrom = [&](ListNode* sent) {
@@ -3398,35 +3483,42 @@ Java_io_github_neutronlyrichook_HookEntry_nativeApplyShuffleOrder(
     collectFrom(poolSent);
     if (allUnique.empty()) return JNI_FALSE;
 
+    // A GUID can occur more than once. Prefer the host's exact cursor or track object.
+    ListNode* resolvedCur = nullptr;
+    for (ListNode* node : allUnique) {
+        if (node == curIter && (!curTrackPtr || node->value == curTrackPtr)) {
+            resolvedCur = node;
+            break;
+        }
+        if (curTrackPtr && node->value == curTrackPtr) resolvedCur = node;
+    }
+    if (!resolvedCur && targetCurGuid) {
+        auto it = std::find_if(allUnique.begin(), allUnique.end(), [&](ListNode* node) {
+            return trackGuid(node->value) == targetCurGuid;
+        });
+        if (it != allUnique.end()) resolvedCur = *it;
+    }
+
     if (force_fresh_shuffle) {
-        ListNode* curNode = nullptr;
         std::vector<ListNode*> rest;
         rest.reserve(allUnique.size());
-        for (ListNode* n : allUnique) {
-            if (!curNode && (n == curIter ||
-                (curTrackPtr && n->value == curTrackPtr) ||
-                (targetCurGuid != 0 && trackGuid(n->value) == targetCurGuid))) {
-                curNode = n;
-            } else {
-                rest.push_back(n);
-            }
+        for (ListNode* node : allUnique) {
+            if (node != resolvedCur) rest.push_back(node);
         }
         if (rest.size() > 1) {
             auto rng = makeSeededRng();
             std::shuffle(rest.begin(), rest.end(), rng);
         }
-        if (curNode) {
-            insertBefore(shufSent, curNode);
+        if (resolvedCur) {
+            insertBefore(shufSent, resolvedCur);
         }
         for (ListNode* n : rest) {
             insertBefore(shufSent, n);
         }
-        *reinterpret_cast<ListNode**>(plist + 0x148) = curNode ? curNode : shufSent->next;
-        return JNI_TRUE;
-    }
-
-    if (!ordered_guids) {
-        spliceUnplayedIntoShuffleList(plist, true);
+        if (resolvedCur && resolvedCur->value == curTrackPtr) {
+            pinPendingShuffleTracks(plist, shufSent, resolvedCur);
+        }
+        *reinterpret_cast<ListNode**>(plist + 0x148) = resolvedCur ? resolvedCur : shufSent->next;
         return JNI_TRUE;
     }
 
@@ -3442,16 +3534,6 @@ Java_io_github_neutronlyrichook_HookEntry_nativeApplyShuffleOrder(
         byGuid[trackGuid(n->value)].push_back(n);
     }
 
-    ListNode* resolvedCur = nullptr;
-    auto checkCur = [&](ListNode* n) {
-        if (!resolvedCur &&
-            ((targetCurGuid != 0 && trackGuid(n->value) == targetCurGuid) ||
-             (curTrackPtr && n->value == curTrackPtr) ||
-             n == curIter)) {
-            resolvedCur = n;
-        }
-    };
-
     std::unordered_set<ListNode*> placed;
     placed.reserve(allUnique.size());
     for (jlong g : desired) {
@@ -3460,7 +3542,6 @@ Java_io_github_neutronlyrichook_HookEntry_nativeApplyShuffleOrder(
         for (ListNode* n : it->second) {
             if (placed.insert(n).second) {
                 insertBefore(shufSent, n);
-                checkCur(n);
                 break;
             }
         }
@@ -3468,7 +3549,6 @@ Java_io_github_neutronlyrichook_HookEntry_nativeApplyShuffleOrder(
     for (ListNode* n : allUnique) {
         if (placed.insert(n).second) {
             insertBefore(shufSent, n);
-            checkCur(n);
         }
     }
     *reinterpret_cast<ListNode**>(plist + 0x148) =
@@ -3636,12 +3716,13 @@ Java_io_github_neutronlyrichook_HookEntry_nativeMoveActiveQueueTrack(
         ListNode* shufSent = reinterpret_cast<ListNode*>(plist + 0x138);
         ListNode* src = nullptr;
         ListNode* dst = nullptr;
+        int sources = 0, targets = 0;
         walkListNodes(shufSent, [&](ListNode* n) {
             int64_t g = trackGuid(n->value);
-            if (!src && g == fGuid) src = n;
-            if (!dst && g == tGuid) dst = n;
+            if (g == fGuid) { src = n; ++sources; }
+            if (g == tGuid) { dst = n; ++targets; }
         });
-        if (!src || !dst || src == dst) return JNI_FALSE;
+        if (sources != 1 || targets != 1) return JNI_FALSE;
         unlinkNode(src);
         if (place_after) insertAfter(dst, src); else insertBefore(dst, src);
         return JNI_TRUE;
@@ -3649,11 +3730,220 @@ Java_io_github_neutronlyrichook_HookEntry_nativeMoveActiveQueueTrack(
 
     LinearTrackNodes source{};
     LinearTrackNodes target{};
+    int sources = 0, targets = 0;
     walkLinearTracks(plist, [&](int64_t guid, LinearTrackNodes track) {
-        if (!source.track && guid == fGuid) source = track;
-        if (!target.track && guid == tGuid) target = track;
+        if (guid == fGuid) { source = track; ++sources; }
+        if (guid == tGuid) { target = track; ++targets; }
     });
-    if (!source.track || !target.track) return JNI_FALSE;
+    if (sources != 1 || targets != 1) return JNI_FALSE;
     moveLinearTrack(plist, fGuid, source, target, place_after);
     return JNI_TRUE;
+}
+
+
+namespace {
+struct HostTrackLoad {
+    int type = 20;
+    int reserved = 0;
+    const char* albumName;
+    int64_t album = 0;
+    int64_t directory = 0;
+    void* albumGroup = nullptr;
+    int source = -1;
+    bool skipDuplicates = false;
+    uint8_t padding[3] = {};
+    // GNU red-black tree header and size used by the host to cache source lookups.
+    uintptr_t tree[6] = {};
+};
+static_assert(offsetof(HostTrackLoad, tree) == 0x30 && sizeof(HostTrackLoad) == 0x60);
+
+constexpr uintptr_t kQueueEmptyStringSlot = 0x193dde8;
+constexpr uintptr_t kQueueEmptyStringRep = 0x1994c40;
+
+bool inHostLoadSegment(const dl_phdr_info& info, uintptr_t offset, size_t bytes, unsigned flags) {
+    for (size_t i = 0; i < info.dlpi_phnum; ++i) {
+        const auto& segment = info.dlpi_phdr[i];
+        if (segment.p_type != PT_LOAD || (segment.p_flags & flags) != flags ||
+            offset < segment.p_vaddr || bytes > segment.p_memsz) continue;
+        if (offset - segment.p_vaddr <= segment.p_memsz - bytes) return true;
+    }
+    return false;
+}
+
+bool supportsQueueInsertion(uintptr_t base) {
+    if (!base || !g_matched_offsets || std::strcmp(g_matched_offsets->version_label, "2.30.1")) return false;
+    // Fingerprint the audited routines and the helpers that establish node ownership.
+    static constexpr struct { uintptr_t offset; size_t size; uint64_t hash; } code[] = {
+        {0x14a02f0, 0x60, 0x33bca26b24a80a40ULL}, // allocator
+        {0x3a6928, 0x16c, 0x6576911d8890b37cULL}, // playlist constructor
+        {0x3a6cd0, 0x59c, 0xc317f470fccfa2aaULL}, // playlist destructor and deleting destructor
+        {0x3b1718, 0xc8, 0x6c9671c88b92997aULL}, // first subgroup
+        {0x3b18f0, 0xac, 0xa607f185ad7af158ULL}, // Track lookup
+        {0x3b1a80, 0x53c, 0xc5d76fd81c4192b4ULL}, // Track load and ownership
+        {0x365918, 0x50, 0xd03aaed728d69f7cULL}, // load context tree cleanup
+        {0x12f4b5c, 0xf0, 0x5453331350ee51dcULL}, // GNU string assignment
+        {0x3b9018, 0x1fc, 0xf82da234a5dba274ULL}, // Track clone and append
+        {0x12cd9c4, 0x1c, 0x6b0179bcfee6487eULL}, // host list append primitive
+        {0x3b94c0, 0x138, 0xf939191840fb6b5fULL}, // subgroup hash and track index rebuild
+    };
+    return dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) {
+        const auto base = *static_cast<const uintptr_t*>(data);
+        if (info->dlpi_addr != base) return 0;
+        const auto& offsets = *g_matched_offsets;
+        if (offsets.engine_ptr_off != 0x194bde0 || offsets.global_mutex_off != 0x194b700 ||
+            offsets.active_plist_off != 0x25c0 ||
+            !inHostLoadSegment(*info, offsets.engine_ptr_off, sizeof(void*), PF_R | PF_W) ||
+            !inHostLoadSegment(*info, offsets.global_mutex_off, 2 * sizeof(void*), PF_R | PF_W) ||
+            !inHostLoadSegment(*info, kQueueEmptyStringSlot, sizeof(void*), PF_R) ||
+            !inHostLoadSegment(*info, kQueueEmptyStringRep, 25, PF_R)) return -1;
+        for (const auto& range : code) {
+            if (!inHostLoadSegment(*info, range.offset, range.size, PF_R | PF_X)) return -1;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(base + range.offset);
+            uint64_t hash = 0xcbf29ce484222325ULL;
+            for (size_t i = 0; i < range.size; ++i) hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
+            if (hash != range.hash) return -1;
+        }
+        const auto rep = *reinterpret_cast<const uintptr_t*>(base + kQueueEmptyStringSlot);
+        if (rep != base + kQueueEmptyStringRep || *reinterpret_cast<const size_t*>(rep) ||
+            *reinterpret_cast<const char*>(rep + 24)) return -1;
+        return 1;
+    }, &base) == 1;
+}
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeInsertActiveQueueTracks(
+    JNIEnv* env, jclass, jlongArray requested, jboolean playLater,
+    jint expectedType, jlong expectedGuid, jlong expectedCurrent
+) {
+    if (!requested) return 0;
+    const jsize count = env->GetArrayLength(requested);
+    if (count <= 0 || count > static_cast<jsize>(kMaxListWalk)) return 0;
+    std::vector<jlong> guids(count);
+    env->GetLongArrayRegion(requested, 0, count, guids.data());
+    if (env->ExceptionCheck()) return 0;
+
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    if (!supportsQueueInsertion(base)) return -1;
+    NeutronMutexGuard lock(base, g_matched_offsets);
+    if (!lock.locked()) return -1;
+    const uintptr_t plist = getActivePlaylistPtr();
+    if (!plist || !expectedType) return -2;
+    if (*reinterpret_cast<const int*>(plist + 0x38) != expectedType ||
+        *reinterpret_cast<const int64_t*>(plist + 0x28) != expectedGuid) return -3;
+
+    auto* groups = reinterpret_cast<ListNode*>(plist + 0x70);
+    auto* firstGroup = groups->next;
+    if (firstGroup == groups) return -2;
+    if (!firstGroup->value) return -4;
+    auto* firstTracks = subgroupTracks(firstGroup);
+    if (firstTracks->next == firstTracks) return -4;
+
+    auto* shuffleList = reinterpret_cast<ListNode*>(plist + 0x138);
+    auto* shufflePool = reinterpret_cast<ListNode*>(plist + 0x98);
+    const bool shuffled = *reinterpret_cast<const uint8_t*>(plist + 0x91);
+    void* currentTrack = *reinterpret_cast<void* const*>(plist + (shuffled ? 0xb0 : 0xa8));
+    if (!currentTrack && shuffled) currentTrack = *reinterpret_cast<void* const*>(plist + 0xa8);
+    if (expectedCurrent && trackGuid(currentTrack) != expectedCurrent) return -3;
+
+    QueueCursor linearCursor;
+    if (playLater) {
+        linearCursor = resolveLinearCursor(plist, currentTrack);
+        if (!linearCursor.node) return -4;
+    }
+
+    auto* linearGroup = playLater ? linearCursor.group : groups->prev;
+    if (!linearGroup->value) return -4;
+    auto* linearEnd = subgroupTracks(linearGroup);
+    auto* linearAnchor = playLater ? linearCursor.node : linearEnd->prev;
+    if (linearAnchor == linearEnd) return -4;
+
+    if (shuffled) spliceUnplayedIntoShuffleList(plist, true);
+    auto* shuffleAnchor = shuffleList->prev;
+    if (shuffled && playLater) {
+        shuffleAnchor = nullptr;
+        auto* hostCursor = *reinterpret_cast<ListNode* const*>(plist + 0x148);
+        walkListNodes(shuffleList, [&](ListNode* node) {
+            if (node->value == currentTrack && (!shuffleAnchor || node == hostCursor)) shuffleAnchor = node;
+        });
+        if (!shuffleAnchor) return -4;
+        *reinterpret_cast<ListNode**>(plist + 0x148) = shuffleAnchor;
+    }
+
+    if (!isLaterQueue(plist)) {
+        laterPlaylist = plist;
+        laterPlaylistType = expectedType;
+        laterPlaylistGuid = expectedGuid;
+        laterTracks.clear();
+    }
+
+    if (playLater) {
+        QueueTrackIdentities pending;
+        if (shuffled) shuffleAnchor = playLaterAnchor(shuffleAnchor, shuffleList, laterTracks, &pending);
+        linearAnchor = playLaterAnchor(linearAnchor, linearEnd, laterTracks, shuffled ? nullptr : &pending);
+        laterTracks = std::move(pending);
+    }
+
+    using Allocate = void* (*)(size_t, size_t);
+    using PlaylistFn = void (*)(void*);
+    using EnsureFirstGroup = void* (*)(void*);
+    using LoadTrack = void* (*)(void*, HostTrackLoad*, void*, const int64_t*);
+    using AppendTrack = bool (*)(void*, void*, bool);
+    auto* temporary = reinterpret_cast<Allocate>(base + 0x14a02f0)(0x150, 16);
+    if (!temporary) return 0;
+    reinterpret_cast<PlaylistFn>(base + 0x3a6928)(temporary);
+    std::unique_ptr<void, PlaylistFn> cleanup(temporary, reinterpret_cast<PlaylistFn>(base + 0x3a7240));
+    auto* subgroup = reinterpret_cast<EnsureFirstGroup>(base + 0x3b1718)(temporary);
+    if (!subgroup) return 0;
+    const char* empty = *reinterpret_cast<const char* const*>(base + kQueueEmptyStringSlot) + 24;
+    using Assign = void* (*)(const char**, const char* const*);
+    // The host's add-by-GUID path at 0x3529f0 initializes this context and
+    // calls the tree cleanup at 0x352aac before releasing its GNU string.
+    std::vector<void*> tracks;
+    tracks.reserve(count);
+    for (jlong guid : guids) {
+        if (!guid) continue;
+        HostTrackLoad load{};
+        load.albumName = empty;
+        load.tree[3] = load.tree[4] = reinterpret_cast<uintptr_t>(&load.tree[1]);
+        const int64_t key[2] = {guid, 0};
+        auto* track = reinterpret_cast<LoadTrack>(base + 0x3b18f0)(temporary, &load, subgroup, key);
+        using DestroyTree = void (*)(void*, uintptr_t);
+        reinterpret_cast<DestroyTree>(base + 0x365918)(load.tree, load.tree[2]);
+        reinterpret_cast<Assign>(base + 0x12f4b5c)(&load.albumName, &empty);
+        if (trackGuid(track) != guid) continue;
+        tracks.push_back(track);
+    }
+
+    auto* active = reinterpret_cast<void*>(plist);
+    auto append = reinterpret_cast<AppendTrack>(base + 0x3b9018);
+    auto* unique = reinterpret_cast<uint8_t*>(plist + 0x93);
+    const uint8_t savedUnique = *unique;
+    *unique = 0;
+    jint added = 0;
+    for (void* track : tracks) {
+        const auto guid = trackGuid(track);
+        auto* oldLinearTail = firstTracks->prev;
+        auto* oldPoolTail = shufflePool->prev;
+        if (!append(active, track, true)) continue;
+        ++added;
+
+        // 0x3b909c selects the first subgroup, 0x3b919c appends the clone there,
+        // and 0x3b91c8 appends a second node for the same clone to the shuffle pool.
+        auto* node = appendedQueueTail(firstTracks, oldLinearTail, guid);
+        auto* shuffleNode = shuffled ? appendedQueueTail(shufflePool, oldPoolTail, guid) : nullptr;
+        if (!node || node->value == track ||
+            (shuffled && (!shuffleNode || shuffleNode->value != node->value))) {
+            LOGE("Unexpected host append result; stopping after %d additions", added);
+            break;
+        }
+        linearAnchor = placeQueueEntryAfter(linearAnchor, node);
+        if (shuffled) shuffleAnchor = placeQueueEntryAfter(shuffleAnchor, shuffleNode);
+        if (playLater) laterTracks.emplace(node->value, guid);
+    }
+    *unique = savedUnique;
+    // Rebuild the host's GUID index from the final subgroup/node pairs and refresh
+    // track indices. The source subgroup retains all of its original nodes.
+    if (added) reinterpret_cast<PlaylistFn>(base + 0x3b94c0)(active);
+    return added;
 }

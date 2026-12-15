@@ -608,6 +608,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             isActive = { isSearchPage && dialog.isShowing },
             contentColor = { activePalette.onBackground },
             coverAccent = { albumPalette.accent },
+            bottomInset = { insetBottom },
             observeTouch = searchChromeSwipeTracker::onTouch,
             dismissOtherPopup = ::dismissTranslatePopup
         )
@@ -1270,6 +1271,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             artistPickerPopup = null
         } else if (detail != null) {
             detail.handleBack()
+        } else if (isSearchPage && searchPage.dismissActionSheet()) {
+            return
+        } else if (isQueuePage && queuePage.dismissActionSheet()) {
+            return
         } else if (translatePopup != null) {
             dismissTranslatePopup()
         } else if (queuePage.isSortPopupOpen) {

@@ -572,7 +572,7 @@ internal object QueueRepository {
             override fun get(index: Int): QueueTrackItem {
                 val g = guids[index]
                 val details = detailsMap[g]
-                val isCurrent = g != 0L && g == currentGuid
+                val isCurrent = index == 0 && g != 0L && g == currentGuid
                 val mediaId = if (pType > 0 && g != 0L) buildTrackMediaId(pGuid, pType, g, 0L) else details?.mediaId
                 return details?.copy(mediaId = mediaId, isCurrent = isCurrent)
                     ?: QueueTrackItem(

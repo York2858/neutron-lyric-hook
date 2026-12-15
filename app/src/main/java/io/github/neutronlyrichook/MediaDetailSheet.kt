@@ -109,6 +109,7 @@ internal class MediaDetailSheet(
     private val trackRowBinders = ArrayList<() -> Unit>()
 
     private val root: FrameLayout
+    private val actionSheet: AppleActionSheet
     private val backdropView: HalcyonFlowBackdropView
     private val scrollView: ScrollView
     private val scrollContent: LinearLayout
@@ -158,6 +159,8 @@ internal class MediaDetailSheet(
             translationY = dpF(28f)
         }
 
+        actionSheet = AppleActionSheet(root, assets, { verticalInsets().second }, executor)
+
         val displaySettings = runCatching { LyricSettingsStore(activity).load() }.getOrNull()
         backdropView = HalcyonFlowBackdropView(activity).apply {
             if (displaySettings != null) {
@@ -185,7 +188,6 @@ internal class MediaDetailSheet(
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
-            setShadowLayer(dpF(10f), 0f, dpF(2f), 0x66000000)
         }
         heroSubtitleView = TextView(activity).apply {
             typeface = assets.sfSemibold
@@ -193,7 +195,6 @@ internal class MediaDetailSheet(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(5), 0, 0)
-            setShadowLayer(dpF(8f), 0f, dpF(1.5f), 0x55000000)
         }
         heroMetaView = TextView(activity).apply {
             typeface = assets.sfMedium
@@ -329,6 +330,7 @@ internal class MediaDetailSheet(
     }
 
     fun handleBack(): Boolean {
+        if (actionSheet.dismiss()) return true
         if (bottomSheetOverlay != null) {
             dismissBottomSheet()
             return true
@@ -1548,13 +1550,8 @@ internal class MediaDetailSheet(
         PlaybackStateStore.playLibraryTrack(pick, null)
     }
 
-    private data class AppleSheetAction(
-        val iconName: String,
-        val label: String,
-        val onClick: () -> Unit
-    )
-
     private fun dismissBottomSheet(animate: Boolean = true) {
+        actionSheet.dismiss(animate)
         val overlay = bottomSheetOverlay ?: return
         bottomSheetOverlay = null
         if (!animate || overlay.childCount == 0) {
@@ -1584,162 +1581,17 @@ internal class MediaDetailSheet(
     ) {
         if (released) return
         dismissBottomSheet(animate = false)
-
-        val overlay = FrameLayout(activity).apply {
-            setBackgroundColor(0x99000000.toInt())
-            isClickable = true
-            isFocusable = true
-            alpha = 0f
-            setOnClickListener { dismissBottomSheet() }
-        }
-
-        val (_, insetBottom) = verticalInsets()
-        val panel = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            isClickable = true
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadii = floatArrayOf(
-                    dpF(20f), dpF(20f),
-                    dpF(20f), dpF(20f),
-                    0f, 0f,
-                    0f, 0f
-                )
-                setColor(0xFF161618.toInt())
-            }
-            setPadding(0, 0, 0, insetBottom + dp(12))
-        }
-
-        // Apple Music Action Sheet Header (artwork + bold title + artist + genre/album)
-        val header = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(18), dp(18), dp(16))
-        }
-        val thumb = ImageView(activity).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(8f)
-                setColor(0xFF28282C.toInt())
-            }
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: android.graphics.Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dpF(8f))
-                }
-            }
-            clipToOutline = true
-        }
-        if (coverBitmap != null && !coverBitmap.isRecycled) {
-            thumb.setImageBitmap(coverBitmap)
-        } else if (coverTrackGuid != 0L || !coverFilePath.isNullOrBlank() || !coverArtPath.isNullOrBlank()) {
-            loadThumbAsync(thumb, coverTrackGuid, coverFilePath, coverArtPath, dp(56))
-        }
-        header.addView(thumb, LinearLayout.LayoutParams(dp(56), dp(56)))
-
-        val headerText = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), 0, 0, 0)
-        }
-        headerText.addView(TextView(activity).apply {
-            text = title
-            typeface = assets.sfSemibold
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
-            setTextColor(Color.WHITE)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        if (subtitle.isNotBlank()) {
-            headerText.addView(TextView(activity).apply {
-                text = subtitle
-                typeface = assets.sfRegular
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTextColor(0xFFE0E0E4.toInt())
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(2), 0, 0)
-            })
-        }
-        if (tertiary.isNotBlank()) {
-            headerText.addView(TextView(activity).apply {
-                text = tertiary
-                typeface = assets.sfRegular
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(0xFF8E8E93.toInt())
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(2), 0, 0)
-            })
-        }
-        header.addView(headerText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        panel.addView(header)
-
-        // Full-width divider
-        panel.addView(
-            View(activity).apply { setBackgroundColor(0x22FFFFFF) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+        actionSheet.show(
+            title,
+            subtitle,
+            tertiary,
+            coverBitmap,
+            cover = QueueTrackItem(
+                coverTrackGuid, title, subtitle, "",
+                filePath = coverFilePath, coverPath = coverArtPath
+            ),
+            actions = actions
         )
-
-        val rowsContainer = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(4))
-        }
-        for (item in actions) {
-            val row = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(52)
-                setPadding(dp(20), dp(12), dp(20), dp(12))
-                setOnClickListener {
-                    dismissBottomSheet()
-                    item.onClick()
-                }
-            }
-            val icon = HalcyonVectorIconView(activity, assets, item.iconName, 22f, 22f).apply {
-                setTint(Color.WHITE, 0.92f)
-            }
-            val labelTv = TextView(activity).apply {
-                text = item.label
-                typeface = assets.sfRegular
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setTextColor(Color.WHITE)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            row.addView(icon, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(18) })
-            row.addView(labelTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            rowsContainer.addView(row)
-        }
-
-        val maxBodyHeight = (activity.resources.displayMetrics.heightPixels * 0.62f).toInt()
-        val scroll = ScrollView(activity).apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(rowsContainer)
-        }
-        panel.addView(
-            scroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                if (actions.size > 7) height = maxBodyHeight
-            }
-        )
-
-        overlay.addView(
-            panel,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
-        )
-        root.addView(
-            overlay,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
-        bottomSheetOverlay = overlay
-        panel.translationY = dpF(110f)
-        overlay.animate().alpha(1f).setDuration(180L).start()
-        panel.animate()
-            .translationY(0f)
-            .setDuration(220L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
     }
 
     private fun showAlbumDescriptionSheet(albumName: String, note: String) {
@@ -1829,14 +1681,10 @@ internal class MediaDetailSheet(
             add(AppleSheetAction("ic_am_sheet_play", "立即播放") {
                 playTracksOrdered(pool, index)
             })
-            if (!isCurrent) {
-                add(AppleSheetAction("ic_am_sheet_playnext", "插播（下一首播放）") {
-                    PlaybackStateStore.moveTrackToPlayNext(track.guid) { moved ->
-                        val msg = if (moved) "已设为下一首播放" else "当前播放队列不含此曲，可直接点击播放"
-                        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
-                    }
-                })
-            } else {
+            add(AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放") {
+                PlaybackStateStore.addToActiveQueue(activity, playLater = true) { listOf(track.guid) }
+            })
+            if (isCurrent) {
                 val favLabel = if (snap.isFavorited) "取消喜爱" else "喜爱"
                 add(AppleSheetAction("ic_am_sheet_favorite", favLabel) {
                     PlaybackStateStore.toggleFavoriteRating()
@@ -1926,6 +1774,9 @@ internal class MediaDetailSheet(
             add(AppleSheetAction("ic_am_sheet_shuffle", "随机播放") {
                 playTracksShuffled(data.tracks)
             })
+            add(AppleSheetAction("ic_am_sheet_playnext", "加入队列") {
+                PlaybackStateStore.addToActiveQueue(activity, playLater = false) { data.tracks.map { it.guid } }
+            })
             if (data.artistName.isNotBlank()) {
                 add(AppleSheetAction("ic_am_sheet_artist", "前往歌手") {
                     openArtistFromName(data.artistName, data.tracks.firstOrNull()?.guid ?: 0L)
@@ -1974,6 +1825,12 @@ internal class MediaDetailSheet(
             })
             add(AppleSheetAction("ic_am_sheet_shuffle", "随机播放此专辑") {
                 loadAndPlayAlbum(album.albumGuid, album.albumName, artistName, shuffle = true)
+            })
+            add(AppleSheetAction("ic_am_sheet_playnext", "加入队列") {
+                PlaybackStateStore.addToActiveQueue(activity, playLater = false) {
+                    MediaDetailRepository.loadAlbumDetail(activity, album.albumGuid, album.albumName, artistName)
+                        ?.tracks.orEmpty().map { it.guid }
+                }
             })
             add(AppleSheetAction("ic_am_sheet_album", "查看专辑详情") {
                 pushRoute(MediaDetailRoute.Album(album.albumGuid, album.albumName, artistName, album.coverTrackGuid))

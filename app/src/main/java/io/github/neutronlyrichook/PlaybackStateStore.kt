@@ -212,7 +212,8 @@ object PlaybackStateStore {
     fun attachService(service: Any) {
         serviceRef = WeakReference(service)
         syncFromService(service)
-        scheduleSavedBrowseOrderRestore(service, savedOrderRequest.incrementAndGet(), restoreMode = true)
+        val request = savedOrderRequest.incrementAndGet()
+        scheduleSavedBrowseOrderRestore(service, request, restoreMode = true)
     }
 
     fun detachService(service: Any) {
@@ -1631,7 +1632,9 @@ object PlaybackStateStore {
                 val context = service as? Context
                 if (context != null && (orderPlan == null || orderPlan.sortMode == BrowseSortMode.NEUTRON_DEFAULT)) {
                     queueExecutor.execute {
-                        if (gen == browseOrderGen.get()) BrowseQueueOrderFile(context).clear()
+                        if (gen == browseOrderGen.get()) {
+                            BrowseQueueOrderFile(context).clear()
+                        }
                     }
                 }
                 if (planToApply != null && HookEntry.isNativeHookReady()) {
@@ -1874,36 +1877,66 @@ object PlaybackStateStore {
         }
     }
 
-    fun moveTrackToPlayNext(guid: Long, onResult: (Boolean) -> Unit) {
-        if (guid == 0L) {
-            mainHandler.post { onResult(false) }
-            return
-        }
-        val service = serviceRef?.get()
-        val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
+    private fun rememberInsertedShuffleOrder(queue: LiveActiveQueue) {
+        if (!queue.isShuffled) return
+        lockedShuffleContainerKey = "${queue.pType}:${queue.pGuid}"
+        lockedShuffleGuids = queue.guids.toMutableList()
+        pendingFreshShuffle = false
+    }
+
+    fun addToActiveQueue(context: Context, playLater: Boolean, loadGuids: () -> List<Long>) {
+        val appContext = context.applicationContext
         queueExecutor.execute {
-            val before = HookEntry.getLiveActiveQueue()
-            if (before == null || before.currentGuid == 0L || before.currentGuid == guid || guid !in before.guids) {
-                mainHandler.post { onResult(false) }
-                return@execute
-            }
-            val moved = HookEntry.moveLiveActiveQueueTrack(guid, before.currentGuid, true)
-            val after = if (moved) HookEntry.getLiveActiveQueue() else null
-            if (moved && after != null) {
-                if (ctx != null) {
-                    val file = BrowseQueueOrderFile(ctx)
-                    val saved = file.load()
-                    if (saved?.restorePlan(after) != null) file.save(saved.copy(guids = after.guids))
-                }
-                if (after.isShuffled) {
-                    synchronized(shuffleLock) {
-                        lockedShuffleContainerKey = "${after.pType}:${after.pGuid}"
-                        lockedShuffleGuids = after.guids.toMutableList()
+            val container = HookEntry.getLiveActiveContainer()
+            val guids = if (container == null) emptyList() else runCatching(loadGuids).getOrDefault(emptyList())
+            val added = when {
+                container == null -> -2
+                guids.isEmpty() -> 0
+                else -> {
+                    val before = HookEntry.getLiveActiveQueue()
+                    if (before == null) {
+                        -2
+                    } else if (before.pType != container.second || before.pGuid != container.first) {
+                        -3
+                    } else {
+                        val result = synchronized(shuffleLock) {
+                            val result = HookEntry.insertActiveQueueTracks(
+                                guids.toLongArray(), playLater, before
+                            )
+                            if (result > 0) {
+                                val after = HookEntry.getLiveActiveQueue()
+                                if (after != null && after.pType == before.pType && after.pGuid == before.pGuid) {
+                                    rememberInsertedShuffleOrder(after)
+                                }
+                            }
+                            result
+                        }
+                        if (result > 0) {
+                            savedOrderRequest.incrementAndGet()
+                            synchronized(pendingLinearOrderLock) {
+                                pendingLinearOrder = null
+                                prefetchedLiveQueue = null
+                                browseOrderGen.incrementAndGet()
+                            }
+                            notifyQueueInvalidated()
+                        }
+                        result
                     }
                 }
-                notifyQueueInvalidated()
             }
-            mainHandler.post { onResult(moved) }
+            mainHandler.post {
+                val message = when {
+                    added == -1 -> "此版本的中子播放器暂不支持加入队列"
+                    added == -2 -> "请先播放一首歌曲，建立播放队列"
+                    added == -4 -> "当前播放队列暂时无法插入曲目"
+                    added == -3 -> "播放队列已切换，请重试"
+                    added == 0 -> "无法加入播放队列"
+                    added < guids.size -> "已加入 ${added} 首，${guids.size - added} 首未加入"
+                    playLater -> "已加入稍后播放"
+                    else -> "已将 ${added} 首歌曲加入队列"
+                }
+                android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

@@ -80,9 +80,59 @@ std::vector<jlong> movesFor(const std::vector<jlong>& target) {
     return moves;
 }
 
+void testQueueInsertion() {
+    TestQueue queue(6, 3);
+    const auto plist = queue.playlist();
+    auto* groups = reinterpret_cast<ListNode*>(plist + 0x70);
+    auto* first = subgroupTracks(groups->next);
+    auto* second = subgroupTracks(groups->prev);
+    auto* oldTail = first->prev;
+    auto* staleCursor = *reinterpret_cast<ListNode* const*>(plist + 0x88);
+
+    TestTrack duplicate{{}, 4}, laterTrack{{}, 8};
+    ListNode duplicateNode{}, laterNode{}, emptyPool{};
+    duplicateNode.value = &duplicate;
+    laterNode.value = &laterTrack;
+    emptyPool.next = emptyPool.prev = &emptyPool;
+    assert(!appendedQueueTail(&emptyPool, &emptyPool, 4));
+    assert(!appendedQueueTail(first, oldTail, trackGuid(oldTail->value)));
+    insertBefore(first, &duplicateNode);
+    assert(!appendedQueueTail(first, oldTail, 8));
+    assert(appendedQueueTail(first, oldTail, 4) == &duplicateNode);
+    assert(resolveLinearCursor(plist, &duplicate).node == &duplicateNode);
+    assert(resolveLinearCursor(plist, staleCursor->value).node == staleCursor);
+
+    auto* anchor = placeQueueEntryAfter(staleCursor, &duplicateNode);
+    placeQueueEntryAfter(anchor, &laterNode);
+    laterPlaylist = plist;
+    laterPlaylistGuid = 0;
+    laterPlaylistType = 0;
+    laterTracks = {{&duplicate, 4}, {&laterTrack, 8}};
+    QueueTrackIdentities pending;
+    assert(playLaterAnchor(staleCursor, second, laterTracks, &pending) == &laterNode);
+    assert(pending.size() == 2);
+    assert(first->prev == oldTail && duplicateNode.next == &laterNode);
+
+    ListNode shuffled{}, playing{}, shuffledDuplicate{}, shuffledLater{}, unrelated{};
+    shuffled.next = shuffled.prev = &shuffled;
+    playing.value = staleCursor->value;
+    unrelated.value = oldTail->value;
+    shuffledDuplicate.value = &duplicate;
+    shuffledLater.value = &laterTrack;
+    for (auto* node : {&shuffledLater, &playing, &unrelated, &shuffledDuplicate}) {
+        insertBefore(&shuffled, node);
+    }
+    pinPendingShuffleTracks(plist, &shuffled, &playing);
+    assert(shuffled.next == &playing && playing.next == &shuffledDuplicate);
+    assert(shuffledDuplicate.next == &shuffledLater && shuffledLater.next == &unrelated);
+    laterTracks.clear();
+    laterPlaylist = 0;
+}
+
 } // namespace
 
 int main() {
+    testQueueInsertion();
     constexpr size_t count = 10000;
     std::vector<jlong> initial(count);
     std::iota(initial.begin(), initial.end(), 1);

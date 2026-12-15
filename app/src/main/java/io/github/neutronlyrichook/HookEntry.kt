@@ -266,6 +266,20 @@ class HookEntry : IXposedHookLoadPackage {
         external fun nativeIsLyricsWidgetOpen(): Boolean
 
         @JvmStatic
+        private external fun nativeInsertActiveQueueTracks(
+            guids: LongArray, playLater: Boolean, expectedType: Int, expectedGuid: Long, expectedCurrent: Long
+        ): Int
+
+        fun insertActiveQueueTracks(guids: LongArray, playLater: Boolean, queue: LiveActiveQueue): Int {
+            return runCatching {
+                nativeInsertActiveQueueTracks(guids, playLater, queue.pType, queue.pGuid, queue.currentGuid)
+            }.getOrElse {
+                XposedBridge.log("NeutronLyricHook: queue insertion failed: ${it.message}")
+                -1
+            }
+        }
+
+        @JvmStatic
         external fun nativeGetActiveQueueGuids(outMeta: LongArray): LongArray?
 
         @JvmStatic

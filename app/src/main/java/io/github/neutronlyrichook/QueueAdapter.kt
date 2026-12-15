@@ -76,10 +76,13 @@ internal class QueueAdapter(
     }
 
     fun submitQueue(tracks: List<QueueTrackItem>, showDrag: Boolean) {
+        // Host moves address tracks by GUID. A repeated GUID makes a drag anchor ambiguous.
+        val seen = HashSet<Long>()
+        val uniqueTracks = !showDrag || tracks.all { seen.add(it.guid) }
         submit(object : AbstractList<QueueDisplayRow>() {
             override val size: Int get() = tracks.size
             override fun get(index: Int): QueueDisplayRow = QueueDisplayRow.TrackRow(tracks[index])
-        }, showDrag)
+        }, showDrag && uniqueTracks)
     }
 
     fun submitBrowse(browseItems: List<LibraryBrowseItem>, showDrag: Boolean) {

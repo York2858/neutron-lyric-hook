@@ -38,6 +38,7 @@ internal class AllSongsSearchController(
     private val isActive: () -> Boolean,
     private val contentColor: () -> Int,
     private val coverAccent: () -> Int,
+    private val bottomInset: () -> Int,
     private val observeTouch: (MotionEvent) -> Unit,
     private val dismissOtherPopup: () -> Unit
 ) {
@@ -57,7 +58,6 @@ internal class AllSongsSearchController(
     private val searchClearBtn: TextView
     private val emptyView: TextView
     private val adapter: QueueAdapter
-    private var choicePopup: LibraryChoicePopup? = null
 
     private var released = false
     private var libraryRevision = 0L
@@ -71,6 +71,7 @@ internal class AllSongsSearchController(
     private val searchWorker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "NLH-AllSongsSearch").apply { isDaemon = true }
     }
+    private val actionSheet = AppleActionSheet(rootView, assets, bottomInset, searchWorker)
     private var browseIndex: BrowseIndex? = null // Accessed only on searchWorker.
     private var filterFuture: Future<*>? = null
     private var filterRequest = 0L
@@ -251,7 +252,7 @@ internal class AllSongsSearchController(
     fun release() {
         released = true
         cancelFilter()
-        dismissChoicePopup()
+        actionSheet.dismiss(animate = false)
         hideKeyboard()
         searchWorker.shutdownNow()
         adapter.release()
@@ -266,7 +267,7 @@ internal class AllSongsSearchController(
 
     fun onPageHidden() {
         cancelFilter()
-        dismissChoicePopup()
+        actionSheet.dismiss(animate = false)
         hideKeyboard()
     }
 
@@ -420,33 +421,35 @@ internal class AllSongsSearchController(
         }, 600L)
     }
 
+    fun dismissActionSheet(): Boolean = actionSheet.dismiss()
+
     private fun showTrackActions(track: QueueTrackItem) {
-        if (released || !rootView.isAttachedToWindow || choicePopup != null) return
+        if (released || !isActive() || !rootView.isAttachedToWindow || actionSheet.isShowing) return
         hideKeyboard()
         dismissOtherPopup()
         val cloud = isPan115SourcePath(track.filePath) || Pan115Runtime.loaded()?.isPan115Track(track.guid) == true
         val cloudDesc = "115 曲目会先写入本地索引，再由中子刷新曲库"
-        val popup = LibraryChoicePopup(rootView, assets, track.title) { choicePopup = null }
-        popup.addRow("分析 BPM", if (cloud) cloudDesc else "写入中子曲库和歌曲 BPM 标签") {
-            BpmAnalysis.start(activity, track.guid)
-        }
-        popup.addRow("增益计算", "${BpmAnalysis.gainLabel()} · ${if (cloud) cloudDesc else "写入曲库及文件"}") {
-            BpmAnalysis.start(activity, track.guid, gain = true)
-        }
-        if (BpmAnalysis.isRunning) {
-            popup.addRow("停止当前分析", BpmAnalysis.currentStatus.ifBlank { "停止添加新的分析任务" }) {
-                BpmAnalysis.stopAdding()
-                Toast.makeText(activity, "已请求停止分析", Toast.LENGTH_SHORT).show()
+        val bpmDetail = if (cloud) cloudDesc else "写入中子曲库和歌曲 BPM 标签"
+        val gainDetail = if (cloud) cloudDesc else "写入曲库及文件"
+        val actions = buildList {
+            add(AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放") {
+                PlaybackStateStore.addToActiveQueue(activity, playLater = true) { listOf(track.guid) }
+            })
+            add(AppleSheetAction("ic_am_sheet_bpm", "分析 BPM", bpmDetail) {
+                BpmAnalysis.start(activity, track.guid)
+            })
+            add(AppleSheetAction("ic_am_sheet_gain", "增益计算", "${BpmAnalysis.gainLabel()} · $gainDetail") {
+                BpmAnalysis.start(activity, track.guid, gain = true)
+            })
+            if (BpmAnalysis.isRunning) {
+                val detail = BpmAnalysis.currentStatus.ifBlank { "停止添加新的分析任务" }
+                add(AppleSheetAction("ic_am_sheet_stop", "停止当前分析", detail) {
+                    BpmAnalysis.stopAdding()
+                    Toast.makeText(activity, "已请求停止分析", Toast.LENGTH_SHORT).show()
+                })
             }
         }
-        popup.addRow("取消") {}
-        choicePopup = popup
-        popup.show()
-    }
-
-    private fun dismissChoicePopup() {
-        choicePopup?.dismiss()
-        choicePopup = null
+        actionSheet.show(track.title, track.artist, track.album, cover = track, actions = actions)
     }
 
     private fun cancelFilter() {
