@@ -62,6 +62,7 @@ object LyricOffsetBaker {
             lyrics = LyricResolver.resolve(context, snapshot.guid, snapshot.title, snapshot.artist)
         }
         val audioFile = (lyrics.audioPath ?: TrackCatalog.findAudioFilePathByGuid(context, snapshot.guid))
+            ?.takeUnless(::isRemoteTrackPath)
             ?.let { File(it) }
             ?.takeIf { it.isFile }
 

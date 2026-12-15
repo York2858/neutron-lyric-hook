@@ -49,9 +49,7 @@ internal object QueueRepository {
                     if (c.moveToFirst()) {
                         val dir = c.getString(0)
                         val name = c.getString(1)
-                        if (!dir.isNullOrBlank() && !name.isNullOrBlank()) {
-                            File(dir, name).absolutePath
-                        } else null
+                        TrackCatalog.joinNormalizedPath(dir, name)
                     } else null
                 }
             }

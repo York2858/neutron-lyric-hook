@@ -49,12 +49,16 @@ internal class QueuePageController(
     private fun dp(v: Int): Int = (v * density + 0.5f).toInt()
     private fun dpF(v: Float): Float = v * density
     private fun contentColor(): Int = playerPalette().onBackground
+    private val cloudAnalysisDescription = "115 曲目通过流式分析，结果仅保存到中子本地曲库，不修改云端文件"
 
-    fun onPageShown() {
-        focusCurrentTrackOnOpen = activeQueueTab != QueueTab.HISTORY
+    fun onPageShown(autoFocus: Boolean = true) {
+        val locating = autoFocus && activeQueueTab == QueueTab.PLAYLISTS && startPlaylistAutoLocate()
+        if (!locating) {
+            focusCurrentTrackOnOpen = activeQueueTab != QueueTab.HISTORY
+            updateDisplayedQueueList()
+        }
         queueNeedsRefresh = true
         historyNeedsRefresh = true
-        updateDisplayedQueueList()
         onLibraryScanProgressChanged()
         loadQueueIfVisible()
     }
@@ -69,7 +73,7 @@ internal class QueuePageController(
         libraryRevision++
         historyNeedsRefresh = true
         onQueueInvalidated()
-        if (isActive() && isBrowseToolTab(activeQueueTab)) {
+        if (isActive() && isBrowseToolTab(activeQueueTab) && playlistLocateInFlight == 0L) {
             renderCurrentBrowseLevel(restoreScroll = true)
         }
     }
@@ -95,10 +99,16 @@ internal class QueuePageController(
     fun onPlaybackChanged(trackChanged: Boolean, shuffleChanged: Boolean) {
         if (trackChanged) {
             historyNeedsRefresh = true
-            if (isActive() && isBrowseToolTab(activeQueueTab)) {
+            val deferredLocate = playlistLocateDeferred &&
+                activeQueueTab == QueueTab.PLAYLISTS &&
+                PlaybackStateStore.snapshot.guid != 0L &&
+                PlaybackStateStore.isOverlaySessionActive
+            if (deferredLocate) {
+                startPlaylistAutoLocate()
+            } else if (isActive() && isBrowseToolTab(activeQueueTab)) {
                 if (focusCurrentTrackOnOpen && renderedBrowse != null) {
                     renderCurrentBrowseLevel(restoreScroll = true)
-                } else {
+                } else if (playlistLocateInFlight == 0L) {
                     updateVisibleBrowseTrack()
                 }
             }
@@ -114,12 +124,12 @@ internal class QueuePageController(
         updateQueueHeaderTabStyles()
         queueEmptyView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
         queueAdapter.setContentColor(onBg)
-        scanProgressPopup?.applyPalette(palette)
-        choicePopup?.applyPalette(palette)
     }
 
     fun release() {
         released = true
+        cancelPlaylistAutoLocate()
+        clearManualFocus()
         choicePopup?.dismiss()
         scanProgressPopup?.dismiss()
         cancelBrowseRender()
@@ -155,6 +165,10 @@ internal class QueuePageController(
     private val queueAdapter: QueueAdapter
     private var activeQueueTab: QueueTab = QueueTab.UP_NEXT
     private var focusCurrentTrackOnOpen = false
+    private var manualFocusGuid = 0L
+    private var playlistLocateSeq = 0L
+    private var playlistLocateInFlight = 0L
+    private var playlistLocateDeferred = false
     private var libraryRevision = 0L
     private var rawQueueItems: List<QueueTrackItem> = emptyList()
     private var queueNeedsRefresh = true
@@ -164,8 +178,7 @@ internal class QueuePageController(
     private val browseStacks = LinkedHashMap<QueueTab, ArrayDeque<BrowseLevel>>()
     private val browseSortPreferences = BrowseSortPreferences(activity)
     private val chartStore = ChartRankStore(activity)
-    private var chartData: ChartSortData? = null
-    private var pendingChartImport = false
+    private var pendingChartTarget: ChartImportTarget? = null
     private var browseSortPopup: View? = null
     private var choicePopup: LibraryChoicePopup? = null
     private var scanSourceRequest = 0
@@ -203,6 +216,8 @@ internal class QueuePageController(
 
     fun suspendBrowsePage() {
         focusCurrentTrackOnOpen = false
+        cancelPlaylistAutoLocate()
+        clearManualFocus()
         ++scanSourceRequest
         choicePopup?.dismiss()
         scanProgressPopup?.dismiss()
@@ -472,7 +487,11 @@ internal class QueuePageController(
 
         feather = EdgeFeatherFrameLayout(activity, topEdgeDp = 6f, bottomEdgeDp = 16f).apply {
             onTouchObserver = { ev ->
-                if (ev.actionMasked == MotionEvent.ACTION_DOWN) focusCurrentTrackOnOpen = false
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    focusCurrentTrackOnOpen = false
+                    cancelPlaylistAutoLocate()
+                    clearManualFocus()
+                }
                 observeTouch(ev)
             }
         }
@@ -494,13 +513,53 @@ internal class QueuePageController(
             setOnItemLongClickListener { _, view, position, _ ->
                 val row = queueAdapter.boundRow(view) ?: queueAdapter.getRow(position)
                 if (row is QueueDisplayRow.GroupRow) {
-                    val album = row.item
+                    val group = row.item
+                    val key = ChartBindingScope.forGroup(activeQueueTab, group).takeIf {
+                        isBrowseToolTab(activeQueueTab) && activeQueueTab != QueueTab.MOST_PLAYED &&
+                            it != ChartBindingScope.GLOBAL_KEY
+                    }
                     // Neutron's Albums tab is TOP:3 but an album container is TYPE:5.
-                    if (album.containerType != 5 || album.containerGuid == 0L) return@setOnItemLongClickListener false
-                    showLibraryChoices(album.title) {
-                        addRow("专辑增益分析", "写入曲库及曲目、专辑增益和峰值、参考响度") {
-                            BpmAnalysis.start(activity, null, gain = true, album = album.containerGuid)
+                    if (group.containerType == 5 && group.containerGuid != 0L) {
+                        showLibraryChoices(group.title) {
+                            if (key != null) addChartBindingRow(group, key)
+                            addRow("分析专辑 BPM", "本地曲目写入曲库和标签。$cloudAnalysisDescription") {
+                                BpmAnalysis.startForContainer(activity, group, gain = false)
+                            }
+                            addRow("专辑增益分析", "本地文件写入曲目和专辑增益标签。$cloudAnalysisDescription") {
+                                BpmAnalysis.start(activity, null, gain = true, album = group.containerGuid)
+                            }
+                            if (BpmAnalysis.isRunning) {
+                                addRow("停止当前分析", BpmAnalysis.currentStatus.ifBlank { "停止添加新的分析任务" }) {
+                                    BpmAnalysis.stopAdding()
+                                    Toast.makeText(activity, "已请求停止分析", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            addRow("取消") {}
                         }
+                        return@setOnItemLongClickListener true
+                    }
+                    if (BpmAnalysis.isAnalyzablePlaylistGroup(activeQueueTab, group)) {
+                        showLibraryChoices(group.title) {
+                            if (key != null) addChartBindingRow(group, key)
+                            addRow("分析 BPM", "本地曲目写入曲库和标签。$cloudAnalysisDescription") {
+                                BpmAnalysis.startForContainer(activity, group, gain = false)
+                            }
+                            addRow("计算增益", "${BpmAnalysis.gainLabel()} · $cloudAnalysisDescription") {
+                                BpmAnalysis.startForContainer(activity, group, gain = true)
+                            }
+                            if (BpmAnalysis.isRunning) {
+                                addRow("停止当前分析", BpmAnalysis.currentStatus.ifBlank { "停止添加新的分析任务" }) {
+                                    BpmAnalysis.stopAdding()
+                                    Toast.makeText(activity, "已请求停止分析", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            addRow("取消") {}
+                        }
+                        return@setOnItemLongClickListener true
+                    }
+                    if (key == null) return@setOnItemLongClickListener false
+                    showLibraryChoices(group.title) {
+                        addChartBindingRow(group, key)
                         addRow("取消") {}
                     }
                     return@setOnItemLongClickListener true
@@ -508,11 +567,12 @@ internal class QueuePageController(
                 if (row !is QueueDisplayRow.TrackRow) return@setOnItemLongClickListener false
                 val track = row.item
                 if (track.guid == 0L) return@setOnItemLongClickListener false
+                val cloud = isPan115SourcePath(track.filePath) || Pan115Runtime.loaded()?.isPan115Track(track.guid) == true
                 showLibraryChoices(track.title) {
-                    addRow("分析 BPM", "写入中子曲库和歌曲 BPM 标签") {
+                    addRow("分析 BPM", if (cloud) cloudAnalysisDescription else "写入中子曲库和歌曲 BPM 标签") {
                         BpmAnalysis.start(activity, track.guid)
                     }
-                    addRow("增益计算", "${BpmAnalysis.gainLabel()} · 写入曲库及文件") {
+                    addRow("增益计算", "${BpmAnalysis.gainLabel()} · ${if (cloud) cloudAnalysisDescription else "写入曲库及文件"}") {
                         BpmAnalysis.start(activity, track.guid, gain = true)
                     }
                     addRow("取消") {}
@@ -548,38 +608,49 @@ internal class QueuePageController(
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
         browseWorker.execute {
-            val loadedChart = runCatching { chartStore.load() }.getOrNull()
+            runCatching { chartStore.ensureMigratedAndLoad() }
             handler.post {
-                if (!released && chartData == null && loadedChart != null) {
-                    chartData = loadedChart
-                    if (isActive() && browseSortPreferences.selected(activeQueueTab).isChart) {
-                        renderCurrentBrowseLevel(restoreScroll = true)
-                    }
+                if (!released && isBrowseToolTab(activeQueueTab)) {
+                    renderCurrentBrowseLevel(restoreScroll = true)
+                    updateBrowseActionButtons()
                 }
             }
         }
     }
+
+    private fun currentLevelsBottomToTop(tab: QueueTab) = browseStacks[tab]?.toList()?.asReversed().orEmpty()
+
+    private fun currentScopeKey(tab: QueueTab, level: BrowseLevel?) = ChartBindingScope.forLevel(tab, level)
+
+    private fun currentChartBinding(tab: QueueTab) =
+        chartStore.resolveBindingForStack(tab, currentLevelsBottomToTop(tab))
 
     private fun isBrowseToolTab(tab: QueueTab): Boolean =
         tab != QueueTab.UP_NEXT && tab != QueueTab.HISTORY
 
     private fun effectiveSortModeForLevel(tab: QueueTab, level: BrowseLevel?): BrowseSortMode {
         if (tab == QueueTab.BPM && level?.path == null) return BrowseSortMode.NEUTRON_DEFAULT
-        val stored = browseSortPreferences.selected(tab)
-        val chosen = if (stored.isChart && chartDataForTab().isEmpty) fallbackSortModeFor(tab) else stored
-        val hasTracks = level?.hasTracks == true
-        return if (!hasTracks && chosen.trackOnly) BrowseSortMode.NEUTRON_DEFAULT else chosen
+        val scope = currentScopeKey(tab, level)
+        if (level?.path == PlaylistRoot.CHART && browseSortPreferences.selectedForScope(scope) == null) {
+            return BrowseSortMode.NEUTRON_DEFAULT
+        }
+        return browseSortPreferences.effectiveMode(
+            tab, scope, currentChartBinding(tab) != null, level?.hasTracks == true
+        )
     }
-
-    private fun chartDataForTab(): ChartSortData = chartData ?: ChartSortData.EMPTY
 
     /** Tracks absent from the chart keep the last non-chart sort the user picked. */
     private fun fallbackSortModeFor(tab: QueueTab): BrowseSortMode {
         return browseSortPreferences.fallback(tab)
     }
 
-    private fun applyBrowseSortMode(tab: QueueTab, mode: BrowseSortMode) {
-        browseSortPreferences.select(tab, mode)
+    private fun applyBrowseSortMode(tab: QueueTab, level: BrowseLevel?, mode: BrowseSortMode) {
+        val key = currentScopeKey(tab, level)
+        if (key != ChartBindingScope.GLOBAL_KEY) browseSortPreferences.setSelectedForScope(key, mode)
+        if (key == ChartBindingScope.GLOBAL_KEY || !mode.isChart) browseSortPreferences.select(tab, mode)
+        focusCurrentTrackOnOpen = false
+        cancelPlaylistAutoLocate()
+        clearManualFocus()
     }
 
     private fun hideKeyboardFrom(view: View) {
@@ -596,6 +667,8 @@ internal class QueuePageController(
             closeBrowseSearch(clearQuery = true)
         } else {
             focusCurrentTrackOnOpen = false
+            cancelPlaylistAutoLocate()
+            clearManualFocus()
             browseSearchVisible = true
             queueSearchBar.visibility = View.VISIBLE
             updateBrowseActionButtons()
@@ -653,13 +726,15 @@ internal class QueuePageController(
         val popup = LibraryChoicePopup(rootView, assets, title) { choicePopup = null }
         popup.content()
         choicePopup = popup
-        popup.show(playerPalette())
+        popup.show()
     }
 
     private fun showBpmFilter() {
         showLibraryChoices("筛选 BPM") {
             addBpmRange(bpmFilter) { range ->
                 bpmFilter = range
+                cancelPlaylistAutoLocate()
+                clearManualFocus()
                 renderCurrentBrowseLevel(restoreScroll = false)
             }
         }
@@ -673,6 +748,9 @@ internal class QueuePageController(
         val tab = activeQueueTab
         val level = browseStacks[tab]?.peek()
         val hasTracks = level == null || level.items.isEmpty() || level.hasTracks
+        val scopeKey = currentScopeKey(tab, level)
+        val scopeLabel = level?.title?.takeIf { !level.path.isNullOrBlank() } ?: "全局"
+        val resolved = currentChartBinding(tab)
         val activeSort = effectiveSortModeForLevel(tab, level)
         val modes = BrowseSortMode.entries.filter { it.availableIn(tab) && (hasTracks || !it.trackOnly) }
 
@@ -687,41 +765,40 @@ internal class QueuePageController(
             }
             modes.forEachIndexed { idx, mode ->
                 add(BrowseSortPopup.Entry(mode.labelFor(hasTracks), selected = mode == activeSort, onClick = action@{
-                    if (mode.isChart && chartDataForTab().isEmpty) {
+                    if (mode.isChart && resolved == null) {
                         dismissBrowseSortPopup()
-                        Toast.makeText(activity, "请先导入榜单 TXT 文件", Toast.LENGTH_SHORT).show()
-                        launchChartImport()
+                        Toast.makeText(activity, "请先为此歌单绑定榜单 TXT", Toast.LENGTH_SHORT).show()
+                        openChartBindingChooser(scopeKey, scopeLabel, mode)
                         return@action
                     }
                     dismissBrowseSortPopup()
-                    applyBrowseSortMode(tab, mode)
+                    applyBrowseSortMode(tab, level, mode)
                     renderCurrentBrowseLevel(restoreScroll = false)
                 }))
                 if (idx < modes.lastIndex) add(null)
             }
 
-            val chart = chartDataForTab()
             add(null)
-            if (!chart.isEmpty) {
-                val chartName = chart.name.ifBlank { "已导入榜单" }
-                add(BrowseSortPopup.Entry(
-                    "榜单：$chartName（${chart.entries.size} 张专辑）",
-                    dim = true
-                ))
+            if (resolved == null) {
+                add(BrowseSortPopup.Entry("当前歌单未绑定榜单 TXT", dim = true))
+            } else {
+                val r = resolved.record
+                val prefix = if (resolved.isInherited) "继承自「${resolved.inheritedFromTitle ?: "父目录"}」" else "当前歌单榜单"
+                add(BrowseSortPopup.Entry("$prefix：${r.name}（${r.entryCount} 项）", dim = true))
                 val fallbackLabel = fallbackSortModeFor(tab).labelFor(true)
                 add(BrowseSortPopup.Entry("未收录歌曲按「$fallbackLabel」排在末尾", dim = true))
             }
-            add(BrowseSortPopup.Entry(if (chart.isEmpty) "导入榜单 TXT…" else "更换榜单 TXT…", onClick = {
+            val label = if (resolved?.isInherited == true) "为此目录单独绑定榜单 TXT…" else "导入 / 绑定榜单 TXT…"
+            add(BrowseSortPopup.Entry(label, onClick = {
                 dismissBrowseSortPopup()
-                launchChartImport()
+                openChartBindingChooser(scopeKey, scopeLabel, null)
             }))
-            if (!chart.isEmpty) {
-                add(BrowseSortPopup.Entry("清除榜单数据", onClick = {
+            if (resolved != null && !resolved.isInherited) {
+                add(BrowseSortPopup.Entry("解除当前歌单榜单绑定", onClick = {
                     dismissBrowseSortPopup()
-                    clearImportedChart(tab)
+                    unbindChartForScope(scopeKey, scopeLabel)
                 }))
             }
-
         }
         val (insetTop, insetBottom) = verticalInsets()
         browseSortPopup = BrowseSortPopup.show(
@@ -731,52 +808,153 @@ internal class QueuePageController(
 
     // --- Imported chart (TXT) sorting -------------------------------------
 
-    private fun launchChartImport() {
+    private fun LibraryChoicePopup.addChartBindingRow(group: LibraryBrowseItem, key: String) {
+        val snap = chartStore.peekSnapshot()
+        val bound = snap.bindings[key]?.let(snap::chartById)
+        val label = if (bound == null) "绑定榜单 TXT…" else "更换 / 管理榜单 TXT"
+        val detail = if (bound == null) "为此歌单指定专属 TXT 排序榜单"
+            else "当前已绑定：${bound.name}（${bound.entryCount} 项）"
+        addRow(label, detail) {
+            val mode = if (browseSortPreferences.selectedForScope(key)?.isChart == true) null else BrowseSortMode.CHART_ASC
+            handler.post { openChartBindingChooser(key, group.title, mode) }
+        }
+    }
+
+    private fun openChartBindingChooser(scopeKey: String, scopeLabel: String, autoApplyMode: BrowseSortMode?) {
+        if (released) return
+        val target = ChartImportTarget(scopeKey, scopeLabel, autoApplyMode)
+        val snap = chartStore.peekSnapshot()
+        if (snap.charts.isEmpty()) return launchChartImport(target)
+        val direct = snap.bindings[scopeKey]
+        showLibraryChoices("榜单 TXT · $scopeLabel") {
+            addRow("导入新的 TXT 文件…", "从手机存储选择榜单 TXT") { launchChartImport(target) }
+            for (chart in snap.charts) {
+                val suffix = if (chart.id == direct) " · 当前已绑定" else ""
+                addRow(chart.name, "${chart.entryCount} 项$suffix") {
+                    runChartOperation({ checkNotNull(chartStore.bindExisting(scopeKey, chart.id)) }) {
+                        onChartBound(target, it)
+                    }
+                }
+            }
+            if (direct != null) {
+                addRow("解除此歌单的榜单绑定", "恢复常规排序，不删除榜单文件") {
+                    unbindChartForScope(scopeKey, scopeLabel)
+                }
+            }
+            addRow("管理 / 删除已导入榜单…", "共 ${snap.charts.size} 份榜单") {
+                handler.post { openChartLibraryManager() }
+            }
+            addRow("取消") {}
+        }
+    }
+
+    private fun openChartLibraryManager() {
+        val snap = chartStore.peekSnapshot()
+        showLibraryChoices("管理 / 删除已导入榜单") {
+            for (chart in snap.charts) {
+                addRow(chart.name, "${chart.entryCount} 项 · 已绑定 ${snap.bindingCount(chart.id)} 个歌单 · 点击删除") {
+                    runChartOperation({
+                        val scopes = chartStore.peekSnapshot().boundScopeKeysFor(chart.id)
+                        check(chartStore.deleteChart(chart.id))
+                        scopes
+                    }) { scopes ->
+                        browseSortPreferences.clearChartModesForScopes(scopes)
+                        chartToast("已删除榜单：${chart.name}")
+                        if (isBrowseToolTab(activeQueueTab)) refreshChartView()
+                    }
+                }
+            }
+            addRow("取消") {}
+        }
+    }
+
+    private fun <T> runChartOperation(work: () -> T, complete: (T) -> Unit) {
+        browseWorker.execute {
+            val result = runCatching(work)
+            handler.post {
+                if (!released && !activity.isFinishing && !activity.isDestroyed) {
+                    result.fold(complete) { chartToast("读取或保存榜单失败") }
+                }
+            }
+        }
+    }
+
+    private fun chartToast(message: String) = Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+
+    private fun isCurrentViewAffectedByScope(key: String): Boolean {
+        val tab = activeQueueTab
+        if (!isBrowseToolTab(tab)) return false
+        if (key == ChartBindingScope.GLOBAL_KEY) return currentScopeKey(tab, browseStacks[tab]?.peek()) == key
+        return currentLevelsBottomToTop(tab).any { currentScopeKey(tab, it) == key }
+    }
+
+    private fun refreshChartView() {
+        focusCurrentTrackOnOpen = false
+        clearManualFocus()
+        renderCurrentBrowseLevel(restoreScroll = false)
+        updateBrowseActionButtons()
+    }
+
+    private fun onChartBound(target: ChartImportTarget, record: ChartRecord) {
+        target.autoApplyMode?.let { mode ->
+            if (target.scopeKey == ChartBindingScope.GLOBAL_KEY) browseSortPreferences.select(activeQueueTab, mode)
+            else browseSortPreferences.setSelectedForScope(target.scopeKey, mode)
+        }
+        chartToast("已为「${target.scopeLabel}」绑定榜单：${record.name}（${record.entryCount} 项）")
+        if (isCurrentViewAffectedByScope(target.scopeKey)) refreshChartView()
+    }
+
+    private fun unbindChartForScope(scopeKey: String, scopeLabel: String) {
+        runChartOperation({ check(chartStore.unbind(scopeKey)) }) {
+            browseSortPreferences.clearChartModesForScopes(setOf(scopeKey))
+            chartToast("已解除「$scopeLabel」的榜单绑定")
+            if (isCurrentViewAffectedByScope(scopeKey)) refreshChartView()
+        }
+    }
+
+    private fun launchChartImport(target: ChartImportTarget) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "text/*"
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        pendingChartImport = true
+        pendingChartTarget = target
         runCatching {
             activity.startActivityForResult(
                 Intent.createChooser(intent, "选择榜单 TXT 文件"),
                 REQ_CHART_IMPORT
             )
         }.onFailure {
-            pendingChartImport = false
+            pendingChartTarget = null
             Toast.makeText(activity, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun clearImportedChart(tab: QueueTab) {
-        browseWorker.execute { runCatching { chartStore.clear() } }
-        chartData = ChartSortData.EMPTY
-        browseSortPreferences.select(tab, fallbackSortModeFor(tab))
-        Toast.makeText(activity, "已清除榜单数据", Toast.LENGTH_SHORT).show()
-        renderCurrentBrowseLevel(restoreScroll = false)
-        updateBrowseActionButtons()
-    }
-
-    /** Dispatched from the Activity.onActivityResult hook installed by [HookEntry]. */
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode != REQ_CHART_IMPORT || !pendingChartImport) return
-        pendingChartImport = false
-        if (resultCode != Activity.RESULT_OK) return
+        if (requestCode != REQ_CHART_IMPORT) return
+        val target = pendingChartTarget
+        pendingChartTarget = null
+        if (target == null || resultCode != Activity.RESULT_OK) return
         val uri = data?.data ?: return
-        browseWorker.execute {
-            val displayName = queryChartDisplayName(uri)
-            val bytes = runCatching {
-                activity.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            }.getOrNull()
-            val text = bytes?.takeIf { it.isNotEmpty() }?.let(ChartRankStore::decodeText)
-            val parsed = text?.let { ChartSortData.parse(displayName, it) }
-            if (text != null && parsed != null && !parsed.isEmpty) {
-                runCatching { chartStore.save(displayName, text) }
+        runChartOperation({
+            val limit = ChartRepository.MAX_CHART_FILE_BYTES
+            val bytes = requireNotNull(activity.contentResolver.openInputStream(uri)).use { input ->
+                val output = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                while (output.size() <= limit) {
+                    val n = input.read(buffer, 0, minOf(buffer.size, limit + 1 - output.size()))
+                    if (n < 0) break
+                    output.write(buffer, 0, n)
+                }
+                output.toByteArray()
             }
-            handler.post {
-                if (!released && !activity.isFinishing && !activity.isDestroyed) handleImportedChart(parsed)
-            }
+            if (bytes.size > limit) return@runChartOperation "榜单文件过大（上限 4 MB）" to null
+            val record = chartStore.importAndBind(
+                target.scopeKey, queryChartDisplayName(uri), ChartRankStore.decodeText(bytes)
+            )?.first
+            "未识别到有效榜单条目" to record
+        }) { (error, record) ->
+            if (record == null) chartToast(error) else onChartBound(target, record)
         }
     }
 
@@ -786,27 +964,6 @@ internal class QueuePageController(
                 .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: "榜单.txt"
-    }
-
-    private fun handleImportedChart(parsed: ChartSortData?) {
-        if (parsed == null) {
-            Toast.makeText(activity, "读取文件失败", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (parsed.isEmpty) {
-            Toast.makeText(
-                activity,
-                "未识别到榜单条目，请使用「1. 歌手 – 专辑 (年份)」格式",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-        chartData = parsed
-        Toast.makeText(activity, "已导入 ${parsed.entries.size} 张专辑", Toast.LENGTH_SHORT).show()
-        if (isActive() && isBrowseToolTab(activeQueueTab)) {
-            renderCurrentBrowseLevel(restoreScroll = false)
-            updateBrowseActionButtons()
-        }
     }
 
     private fun updateBrowseActionButtons() {
@@ -864,7 +1021,7 @@ internal class QueuePageController(
             val action = if (incremental) "增强型增量刷新" else "全量重扫"
             val matched = scope.matched.isNotEmpty() &&
                 (tracks.isEmpty() || level?.libraryRevision == libraryRevision)
-            if (matched && incremental) {
+            if (matched && (incremental || scope.matched.singleOrNull()?.isPan115 == true)) {
                 requestLibraryUpdate(scope.matched, incremental)
                 return@loadLibraryScanScope
             }
@@ -877,7 +1034,21 @@ internal class QueuePageController(
     }
 
     private fun requestLibraryUpdate(sources: List<LibraryScanSource>, incremental: Boolean) {
-        PlaybackStateStore.requestLibraryUpdate(sources, incremental) {
+        val (cloud, local) = sources.partition { it.isPan115 }
+        if (cloud.isNotEmpty()) {
+            val state = Pan115Runtime.loaded()
+            if (state == null) {
+                Toast.makeText(activity, "115 网盘服务尚未就绪", Toast.LENGTH_SHORT).show()
+            } else {
+                val ids = cloud.map { it.guid.toInt() }
+                if (state.sync.requestMany(ids, full = !incremental) { message ->
+                        if (!released && isActive()) Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+                    }) {
+                    Pan115SettingsViews.showScanProgress(activity, state.sync)
+                }
+            }
+        }
+        PlaybackStateStore.requestLibraryUpdate(local, incremental) {
             if (!released && isActive()) {
                 val action = if (incremental) "增量刷新" else "全量重扫"
                 Toast.makeText(activity, "当前中子版本或状态暂不支持$action", Toast.LENGTH_SHORT).show()
@@ -890,7 +1061,7 @@ internal class QueuePageController(
         if (scanProgressPopup != null || !isActive() || !rootView.isAttachedToWindow) return
         dismissBrowseSortPopup()
         dismissOtherPopup()
-        val popup = LibraryScanProgressPopup(rootView, assets, progress, playerPalette()) {
+        val popup = LibraryScanProgressPopup(rootView, assets, progress) {
             scanProgressPopup = null
             onLibraryScanProgressChanged()
         }
@@ -901,6 +1072,8 @@ internal class QueuePageController(
     private fun selectQueueTab(tab: QueueTab) {
         val tabChanged = activeQueueTab != tab
         if (tabChanged) {
+            cancelPlaylistAutoLocate()
+            clearManualFocus()
             bpmFilter = null
             dismissBrowseSortPopup()
             cancelBrowseRender()
@@ -918,16 +1091,27 @@ internal class QueuePageController(
                 updateDisplayedQueueList()
                 loadQueueIfVisible()
             }
-            QueueTab.PLAYLISTS, QueueTab.RATINGS, QueueTab.ARTISTS, QueueTab.GENRES, QueueTab.BPM, QueueTab.ALBUMS -> {
-                val stack = browseStacks.getOrPut(tab) { ArrayDeque() }
-                if (stack.isEmpty()) {
-                    val rootLevel = BrowseLevel(tab.label, null, isLoading = true)
-                    stack.push(rootLevel)
-                    loadBrowseLevel(tab, rootLevel)
+            QueueTab.PLAYLISTS -> {
+                if (tabChanged && startPlaylistAutoLocate()) {
+                    updateQueueBreadcrumbBar()
                 } else {
-                    renderCurrentBrowseLevel(restoreScroll = true)
+                    openBrowseTab(tab)
                 }
             }
+            QueueTab.RATINGS, QueueTab.ARTISTS, QueueTab.GENRES, QueueTab.BPM, QueueTab.ALBUMS -> {
+                openBrowseTab(tab)
+            }
+        }
+    }
+
+    private fun openBrowseTab(tab: QueueTab) {
+        val stack = browseStacks.getOrPut(tab) { ArrayDeque() }
+        if (stack.isEmpty()) {
+            val rootLevel = BrowseLevel(tab.label, null, isLoading = true)
+            stack.push(rootLevel)
+            loadBrowseLevel(tab, rootLevel)
+        } else {
+            renderCurrentBrowseLevel(restoreScroll = true)
         }
     }
 
@@ -941,6 +1125,8 @@ internal class QueuePageController(
         cancelBrowseRender()
         closeBrowseSearch(clearQuery = true, render = false)
         focusCurrentTrackOnOpen = false
+        cancelPlaylistAutoLocate()
+        clearManualFocus()
         stack.pop()
         renderCurrentBrowseLevel(restoreScroll = true)
         return true
@@ -948,6 +1134,8 @@ internal class QueuePageController(
 
     private fun loadMostPlayed() {
         focusCurrentTrackOnOpen = false
+        cancelPlaylistAutoLocate()
+        clearManualFocus()
         val tab = QueueTab.MOST_PLAYED
         val root = BrowseLevel(tab.label, null, isLoading = true)
         browseStacks[tab] = ArrayDeque<BrowseLevel>().apply { push(root) }
@@ -958,7 +1146,8 @@ internal class QueuePageController(
         tab: QueueTab,
         level: BrowseLevel,
         restoreScroll: Boolean = false,
-        allowRecheck: Boolean = true
+        allowRecheck: Boolean = true,
+        focusGroup: LibraryBrowseItem? = null
     ) {
         cancelBrowseRender()
         showLoadingLevel()
@@ -966,6 +1155,9 @@ internal class QueuePageController(
 
         val requestedRevision = libraryRevision
         PlaybackStateStore.browseLibraryAsync(tab, level.path) { loaded ->
+            val manualGuid = if (focusGroup != null && tab != QueueTab.BPM) {
+                resolveManualFocusGuid(focusGroup, loaded)
+            } else 0L
             val finished = level.copy(
                 items = loaded,
                 hasTracks = loaded.any { !it.isGroup },
@@ -979,6 +1171,9 @@ internal class QueuePageController(
                 if (stack.peek() !== level) return@post
                 stack.pop()
                 stack.push(finished)
+                if (focusGroup != null && focusCurrentTrackOnOpen) {
+                    manualFocusGuid = manualGuid
+                }
                 val update = PlaybackStateStore.libraryScanProgress
                 if (allowRecheck && tab == QueueTab.PLAYLISTS && level.path != null &&
                     update?.finished == true && update.incremental && update.changedSources > 0 &&
@@ -1016,6 +1211,14 @@ internal class QueuePageController(
         listView.visibility = View.INVISIBLE
     }
 
+    fun refreshFavoriteArtists() {
+        if (released) return
+        val level = browseStacks[QueueTab.ARTISTS]?.peek() ?: return
+        if (activeQueueTab == QueueTab.ARTISTS && level.path == null && !level.isLoading) {
+            renderCurrentBrowseLevel(restoreScroll = true)
+        }
+    }
+
     private fun renderCurrentBrowseLevel(restoreScroll: Boolean) {
         cancelBrowseRender()
         if (released) return
@@ -1050,13 +1253,30 @@ internal class QueuePageController(
         val query = browseSearchQuery
         val range = bpmFilter
         val mode = effectiveSortModeForLevel(tab, level)
-        val sort = BrowseIndex.Sort(mode, chartData.takeIf { mode.isChart }, fallbackSortModeFor(tab))
+        val resolvedBinding = currentChartBinding(tab)
+        val fallback = fallbackSortModeFor(tab)
         val locateTrack = focusCurrentTrackOnOpen && !browseSearchVisible
+        val manualGuid = if (locateTrack) manualFocusGuid else 0L
         browseFuture = browseWorker.submit {
             val startTime = SystemClock.elapsedRealtime()
+            val chartForSort = if (mode.isChart && resolvedBinding != null) {
+                chartStore.loadChartData(resolvedBinding.record.id)
+            } else null
+            val sort = BrowseIndex.Sort(mode, chartForSort, fallback)
+            val pinned = if (tab == QueueTab.PLAYLISTS && level.path == null) PlaylistRoot.PINNED else 0
             val index = browseIndex?.takeIf { it.items === level.items }
-                ?: BrowseIndex(level.items).also { browseIndex = it }
-            val ordered = index.ordered(sort)
+                ?: BrowseIndex(level.items, pinned).also { browseIndex = it }
+            val favArtists = if (tab == QueueTab.ARTISTS && level.path == null) {
+                FavoriteArtistStore.getFavoriteKeys(activity)
+            } else {
+                emptySet()
+            }
+            val baseOrdered = index.ordered(sort)
+            val ordered = if (favArtists.isNotEmpty()) {
+                FavoriteArtistStore.pinFavoritesToTop(baseOrdered, favArtists)
+            } else {
+                baseOrdered
+            }
             val matches = index.filter(ordered, query)
             val shown = if (range == null) matches else matches.filter(range::matches)
             val filtered = query.isNotBlank() || range != null
@@ -1073,29 +1293,157 @@ internal class QueuePageController(
                 )
             }
             val result = BrowsePresentation(level.items, ordered, shown, mode, filtered, canDrag)
-            val currentGuid = if (locateTrack) PlaybackStateStore.snapshot.guid else 0L
-            val currentPosition = if (currentGuid != 0L) {
-                shown.indexOfFirst { !it.isGroup && it.guid == currentGuid }
-            } else -1
+            val playingGuid = PlaybackStateStore.snapshot.guid
+            val focus = if (locateTrack) PlaylistRoot.focus(level.path, shown, manualGuid, playingGuid) else null
             handler.post {
                 if (released || request != browseRenderRequest || activeQueueTab != tab) return@post
+                queueAdapter.setFavoriteArtistKeys(favArtists)
                 applyBrowsePresentation(result, level, restoreScroll)
-                if (locateTrack && focusCurrentTrackOnOpen && currentGuid != PlaybackStateStore.snapshot.guid) {
+                if (focus == null || !focusCurrentTrackOnOpen) return@post
+                if ((!focus.saved || level.path == PlaylistRoot.ALL) && playingGuid != PlaybackStateStore.snapshot.guid) {
                     renderCurrentBrowseLevel(restoreScroll = true)
                 } else {
-                    focusCurrentTrack(currentGuid, currentPosition)
+                    focusCurrentTrack(focus.guid, focus.position)
                 }
             }
         }
     }
 
     private fun focusCurrentTrack(guid: Long, position: Int) {
-        if (!focusCurrentTrackOnOpen || guid == 0L || guid != PlaybackStateStore.snapshot.guid) return
+        if (!focusCurrentTrackOnOpen || guid == 0L) return
+        if (guid != PlaybackStateStore.snapshot.guid && guid != manualFocusGuid) return
         focusCurrentTrackOnOpen = false
-        if (position >= 0) listView.setSelectionFromTop(position, 0)
+        val manual = guid != PlaybackStateStore.snapshot.guid
+        manualFocusGuid = 0L
+        if (position < 0) return
+        queueAdapter.setFocusedTrack(if (manual) guid else 0L)
+        listView.setSelectionFromTop(position, 0)
+        if (!listView.isLaidOut) {
+            // 队列页刚从 GONE 切到 VISIBLE 时，首次布局可能覆盖掉上面的定位。
+            listView.post {
+                if (!released && position < queueAdapter.count) {
+                    listView.setSelectionFromTop(position, 0)
+                }
+            }
+        }
+    }
+
+    private fun clearManualFocus() {
+        manualFocusGuid = 0L
+        queueAdapter.setFocusedTrack(0L)
+    }
+
+    /**
+     * 手动点进歌单/文件夹时决定滚动目标。
+     * “所有歌曲”和当前播放来源优先跟随实时正在播放的歌曲；
+     * 否则使用中子为该容器保存的上次播放曲目。
+     */
+    private fun resolveManualFocusGuid(
+        group: LibraryBrowseItem,
+        loaded: List<LibraryBrowseItem>
+    ): Long {
+        val playingGuid = PlaybackStateStore.snapshot.guid
+        if (playingGuid != 0L && loaded.any { !it.isGroup && it.guid == playingGuid }) {
+            // 0 表示由渲染阶段按最新播放 GUID 在排序后的列表中定位。
+            if (group.browsePath == PlaylistRoot.ALL) return 0L
+            val live = HookEntry.getLiveActiveContainer()
+            val liveType = live?.second?.takeIf { it > 0 } ?: 0
+            val liveGuid = live?.first ?: 0L
+            if (liveType > 0) {
+                val leaf = loaded.firstOrNull { !it.isGroup && it.guid != 0L }
+                val matchesGroup = BrowseQueueOrderPlanner.containersMatch(
+                    liveType, liveGuid, group.containerType, group.containerGuid
+                )
+                val matchesLeaf = leaf != null && BrowseQueueOrderPlanner.containersMatch(
+                    liveType, liveGuid, leaf.containerType, leaf.containerGuid
+                )
+                if (matchesGroup || matchesLeaf) return 0L
+            }
+        }
+        return NeutronLibraryBrowser.readContainerLastPlayedGuid(
+            activity, group.containerType, group.containerGuid, loaded
+        )
+    }
+
+    /**
+     * 打开“歌单”标签时自动进入正在播放歌曲所在的文件夹/歌单，并在该层滚动到歌曲行。
+     * 找不到时安静回退到根层。
+     */
+    private fun startPlaylistAutoLocate(): Boolean {
+        if (released || !isActive() || activeQueueTab != QueueTab.PLAYLISTS || browseSearchVisible) {
+            return false
+        }
+        clearManualFocus()
+        val targetGuid = PlaybackStateStore.snapshot.guid
+        if (targetGuid == 0L) {
+            playlistLocateDeferred = true
+            return false
+        }
+        playlistLocateDeferred = false
+        val requestId = ++playlistLocateSeq
+        playlistLocateInFlight = requestId
+        focusCurrentTrackOnOpen = false
+        cancelBrowseRender()
+        showLoadingLevel()
+        updateQueueBreadcrumbBar()
+        val cachedRoot = browseStacks[QueueTab.PLAYLISTS]?.peekLast()
+            ?.takeIf { !it.isLoading && it.path == null && it.libraryRevision == libraryRevision }
+        PlaybackStateStore.locatePlaylistTrackAsync(
+            targetGuid = targetGuid,
+            cachedRootItems = cachedRoot?.items,
+            isCancelled = {
+                released || requestId != playlistLocateSeq ||
+                    activeQueueTab != QueueTab.PLAYLISTS || browseSearchVisible
+            }
+        ) { result ->
+            handler.post {
+                if (released || requestId != playlistLocateSeq ||
+                    activeQueueTab != QueueTab.PLAYLISTS || !isActive() || browseSearchVisible
+                ) return@post
+                playlistLocateInFlight = 0L
+                if (PlaybackStateStore.snapshot.guid != targetGuid) {
+                    // 定位期间切歌：按新歌曲重新定位。
+                    startPlaylistAutoLocate()
+                    return@post
+                }
+                applyPlaylistLocateResult(result)
+            }
+        }
+        return true
+    }
+
+    private fun cancelPlaylistAutoLocate() {
+        playlistLocateSeq++
+        playlistLocateInFlight = 0L
+        playlistLocateDeferred = false
+    }
+
+    private fun applyPlaylistLocateResult(result: PlaylistLocateResult) {
+        val stack = browseStacks.getOrPut(QueueTab.PLAYLISTS) { ArrayDeque() }
+        renderedBrowse = null
+        if (result.found && result.levels.isNotEmpty()) {
+            stack.clear()
+            for (level in result.levels) {
+                val parsed = if (level.containerType > 0) null else ChartBindingScope.parseTypeGuidFromPath(level.path)
+                stack.push(level.copy(
+                    libraryRevision = libraryRevision,
+                    containerType = parsed?.first ?: level.containerType,
+                    containerGuid = parsed?.second ?: level.containerGuid
+                ))
+            }
+            focusCurrentTrackOnOpen = true
+            renderCurrentBrowseLevel(restoreScroll = false)
+        } else {
+            stack.clear()
+            val root = result.rootLevel ?: BrowseLevel(QueueTab.PLAYLISTS.label, null)
+            stack.push(root.copy(libraryRevision = libraryRevision))
+            focusCurrentTrackOnOpen = false
+            renderCurrentBrowseLevel(restoreScroll = true)
+        }
     }
 
     private fun applyBrowsePresentation(result: BrowsePresentation, level: BrowseLevel, restoreScroll: Boolean) {
+        queueAdapter.setFocusedTrack(0L)
         renderedBrowse = result
         updateQueueBreadcrumbBar(displayedCount = result.shown.size)
         listView.dragEnabled = result.canDrag
@@ -1111,7 +1459,7 @@ internal class QueuePageController(
         listView.visibility = if (result.shown.isEmpty()) View.INVISIBLE else View.VISIBLE
         if (result.shown.isEmpty()) return
         if (!restoreScroll) {
-            listView.setSelection(0)
+            listView.setSelectionFromTop(0, 0)
         } else if (level.scrollIndex > 0 || level.scrollTop != 0) {
             listView.setSelectionFromTop(level.scrollIndex.coerceIn(result.shown.indices), level.scrollTop)
         }
@@ -1193,29 +1541,44 @@ internal class QueuePageController(
     }
 
     private fun handleQueueRowClick(row: QueueDisplayRow) {
+        cancelPlaylistAutoLocate()
+        clearManualFocus()
         when (row) {
             is QueueDisplayRow.GroupRow -> {
                 bpmFilter = null
                 dismissBrowseSortPopup()
                 closeBrowseSearch(clearQuery = true, render = false)
-                val stack = browseStacks.getOrPut(activeQueueTab) { ArrayDeque() }
+                val tab = activeQueueTab
+                val stack = browseStacks.getOrPut(tab) { ArrayDeque() }
                 if (!stack.isEmpty()) {
                     val top = stack.pop()
                     val firstIdx = listView.firstVisiblePosition
                     val firstTop = listView.getChildAt(0)?.top ?: 0
                     stack.push(top.copy(scrollIndex = firstIdx, scrollTop = firstTop))
                 }
-                val nextLevel = BrowseLevel(row.item.title, row.item.browsePath, isLoading = true)
-                stack.push(nextLevel)
                 focusCurrentTrackOnOpen = true
-                loadBrowseLevel(activeQueueTab, nextLevel)
+                manualFocusGuid = 0L
+                val group = row.item
+                val nextLevel = BrowseLevel(
+                    group.title, group.browsePath, isLoading = true,
+                    containerType = group.containerType, containerGuid = group.containerGuid
+                )
+                stack.push(nextLevel)
+                loadBrowseLevel(tab, nextLevel, focusGroup = group)
             }
             is QueueDisplayRow.TrackRow -> {
                 val bItem = row.browseItem
                 val request = ++playRequest
                 if (bItem == null) {
                     val pool = if (activeQueueTab == QueueTab.HISTORY) rawHistoryItems else rawQueueItems
+                    val previousGuid = PlaybackStateStore.snapshot.guid
                     PlaybackStateStore.playQueueTrack(row.item, pool)
+                    val track = row.item
+                    track.mediaId?.takeIf { it.isNotBlank() }?.let { mediaId ->
+                        val item = LibraryBrowseItem(false, track.title, playMediaId = mediaId, guid = track.guid,
+                            filePath = track.filePath)
+                        retryPan115PlayAfterReload(item, null, request, previousGuid)
+                    }
                     return
                 }
                 val visibleOrder = renderedBrowse ?: return
@@ -1231,14 +1594,37 @@ internal class QueuePageController(
                         ) {
                             Toast.makeText(activity, "随机播放已开启，关闭随机后将按当前排序播放", Toast.LENGTH_SHORT).show()
                         }
+                        val previousGuid = PlaybackStateStore.snapshot.guid
                         PlaybackStateStore.playLibraryTrack(bItem, plan)
+                        retryPan115PlayAfterReload(bItem, plan, request, previousGuid)
                     }
                 }
             }
         }
     }
 
+    private fun retryPan115PlayAfterReload(
+        item: LibraryBrowseItem, plan: BrowsePlayOrderPlan?, request: Long, previousGuid: Long
+    ) {
+        if (item.guid == 0L || item.guid == previousGuid || (!isPan115SourcePath(item.filePath) &&
+                Pan115Runtime.loaded()?.isPan115Track(item.guid) != true)) return
+        val reloadAt = PlaybackStateStore.lastHostReloadRequestedAtMs
+        if (reloadAt <= 0L || SystemClock.elapsedRealtime() - reloadAt >= 2500L) return
+        val playId = PlaybackStateStore.libraryPlayRequestId()
+        fun isPending() = !released && request == playRequest && playId == PlaybackStateStore.libraryPlayRequestId() &&
+            PlaybackStateStore.snapshot.guid == previousGuid
+        handler.postDelayed({
+            if (isPending()) {
+                val elapsed = SystemClock.elapsedRealtime() - PlaybackStateStore.lastHostReloadRequestedAtMs
+                handler.postDelayed({ if (isPending()) PlaybackStateStore.playLibraryTrack(item, plan) },
+                    maxOf(300L, 2250L - elapsed))
+            }
+        }, 600L)
+    }
+
     private fun handleQueueDragFinished(finalPos: Int) {
+        cancelPlaylistAutoLocate()
+        clearManualFocus()
         val currentRows = queueAdapter.currentRows()
         val movedRow = currentRows.getOrNull(finalPos) as? QueueDisplayRow.TrackRow ?: return
         val trackRows = currentRows.mapNotNull { (it as? QueueDisplayRow.TrackRow)?.item }
@@ -1362,6 +1748,7 @@ internal class QueuePageController(
     }
 
     private fun updateDisplayedQueueList() {
+        if (activeQueueTab == QueueTab.PLAYLISTS && playlistLocateInFlight != 0L) return
         when (activeQueueTab) {
             QueueTab.MOST_PLAYED -> loadMostPlayed()
             QueueTab.HISTORY -> {

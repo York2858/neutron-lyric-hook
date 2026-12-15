@@ -21,6 +21,44 @@ object LyricResolver {
         RegexOption.IGNORE_CASE
     )
     private val NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}]""")
+    private val TRACK_PREFIX_REGEX = Regex("""^\s*\d+[._\-\s]+""")
+    private val BRACKET_SUFFIX_REGEX = Regex("""\s*[\(\[（【].*?[\)\]）】]\s*""")
+    private val LYRIC_EXTS = setOf("ttml", "lrc", "elrc", "yrc", "qrc", "krc", "lys")
+
+    private class CachedDirLyrics(val lastModified: Long, val lyricFiles: List<File>, val subDirs: List<File>)
+    private val dirListingCache = object : LinkedHashMap<String, CachedDirLyrics>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedDirLyrics>?): Boolean = size > 128
+    }
+
+    private fun listDirCached(dir: File): CachedDirLyrics? {
+        val mtime = dir.lastModified()
+        val key = dir.absolutePath
+        synchronized(dirListingCache) {
+            val cached = dirListingCache[key]
+            if (cached != null && cached.lastModified == mtime && mtime != 0L) return cached
+        }
+        val entries = dir.listFiles() ?: return null
+        val lyrics = ArrayList<File>(4)
+        val subs = ArrayList<File>(4)
+        for (f in entries) {
+            val name = f.name
+            if (name.startsWith(".")) continue
+            val dot = name.lastIndexOf('.')
+            if (dot > 0 && dot + 1 < name.length) {
+                val ext = name.substring(dot + 1).lowercase()
+                if (ext in LYRIC_EXTS && f.isFile) {
+                    lyrics.add(f)
+                    continue
+                }
+            }
+            if (f.isDirectory && !name.equals(".thumbnails", ignoreCase = true)) {
+                subs.add(f)
+            }
+        }
+        val entry = CachedDirLyrics(mtime, lyrics, subs)
+        synchronized(dirListingCache) { dirListingCache[key] = entry }
+        return entry
+    }
 
     private const val TAG = "NeutronLyricHook"
     private val LOCAL_PROVIDER_URIS = listOf(
@@ -32,9 +70,17 @@ object LyricResolver {
         resolve(null, guid, title, artist)
 
     fun resolve(context: Context?, guid: Long, title: String, artist: String): ParsedLyrics {
-        val trackPath = TrackCatalog.findAudioFilePathByGuid(context, guid)
-        val (qualityLabel, isLossless) = detectAudioQuality(trackPath)
-        val audioFile = trackPath?.let { File(it) }?.takeIf { it.exists() }
+        val dbAudio = TrackCatalog.findTrackAudioInfoByGuid(context, guid)
+        val trackPath = dbAudio?.filePath ?: TrackCatalog.findAudioFilePathByGuid(context, guid)
+        val remote = isRemoteTrackPath(trackPath)
+        val remoteName = trackPath?.takeIf { remote }?.let(::pan115DisplayName)
+        val quality = detectAudioQuality(
+            trackPath = trackPath,
+            dbFormatUid = dbAudio?.formatUid,
+            dbFormat = dbAudio?.format,
+            remoteMeta = if (remote) Pan115Runtime.getAudioMeta(guid) else null
+        )
+        val audioFile = trackPath?.takeUnless { remote }?.let { File(it) }?.takeIf { it.exists() }
 
         // 1. Collect matching files from same-folder sidecars and Neutron's preferred music directories.
         // Prefer TTML / word-by-word LRC over plain line-by-line LRC when multiple files match the track.
@@ -50,7 +96,7 @@ object LyricResolver {
             }
         }
 
-        val matchingFiles = collectCandidateLyricFiles(context, audioFile, title, artist)
+        val matchingFiles = collectCandidateLyricFiles(context, audioFile, title, artist, remoteName?.substringBeforeLast('.'))
         for ((file, tierBonus) in matchingFiles) {
             val parsed = parseLyricFile(file)
             considerCandidate(parsed, tierBonus)
@@ -62,6 +108,19 @@ object LyricResolver {
                 considerCandidate(parseLyricText(embedded, source = "内嵌歌词"), basePriority = 40)
             }
         }
+        var hasPan115ExternalLyric = false
+        if (remote) {
+            Pan115Runtime.getExternalLyrics(guid)?.let { (extLyrics, sourceLabel) ->
+                val parsed = parseLyricText(extLyrics, source = sourceLabel)
+                if (parsed.lines.isNotEmpty()) {
+                    hasPan115ExternalLyric = true
+                    considerCandidate(parsed, basePriority = 75)
+                }
+            }
+            Pan115Runtime.getCachedEmbeddedLyrics(guid)?.let { embedded ->
+                considerCandidate(parseLyricText(embedded, source = "内嵌歌词"), basePriority = 40)
+            }
+        }
         findDbLyrics(context, guid)?.let { dbRaw ->
             considerCandidate(parseLyricText(dbRaw, source = "DB 歌词"), basePriority = 30)
         }
@@ -69,8 +128,8 @@ object LyricResolver {
         // 3. Fallback (or upgrade to word-by-word/duet if no local word-timed/TTML exists): 本地歌词支持
         val currentBest = bestLocal
         val currentPlaceholder = currentBest != null && isPlaceholderLyrics(currentBest)
-        if (context != null && (currentBest == null || currentPlaceholder || !currentBest.hasWordTiming || !currentBest.hasDuet)) {
-            queryLocalProvider(context, title, artist, trackPath)?.let { lp ->
+        if (!hasPan115ExternalLyric && context != null && (currentBest == null || currentPlaceholder || !currentBest.hasWordTiming || !currentBest.hasDuet)) {
+            queryLocalProvider(context, title, artist, if (remote) remoteName else trackPath)?.let { lp ->
                 val lpPlaceholder = isPlaceholderLyrics(lp)
                 val lpScore = scoreLyricsRichness(lp) + if (currentBest == null) 200 else 15
                 val canReplace = currentBest == null ||
@@ -86,13 +145,15 @@ object LyricResolver {
         }
 
         return bestLocal?.copy(
-            qualityLabel = qualityLabel,
-            isLossless = isLossless,
+            qualityLabel = quality.label,
+            qualityDetail = quality.detail,
+            isLossless = quality.isLossless,
             audioPath = audioFile?.absolutePath
         )
             ?: ParsedLyrics.EMPTY.copy(
-                qualityLabel = qualityLabel,
-                isLossless = isLossless,
+                qualityLabel = quality.label,
+                qualityDetail = quality.detail,
+                isLossless = quality.isLossless,
                 audioPath = audioFile?.absolutePath
             )
     }
@@ -136,52 +197,87 @@ object LyricResolver {
         }.getOrNull()
     }
 
-    private fun detectAudioQuality(trackPath: String?): Pair<String, Boolean> {
-        if (trackPath.isNullOrBlank()) return "" to false
-        val file = File(trackPath)
-        val ext = file.extension.lowercase()
-        return when {
-            ext in setOf("flac", "wav", "ape", "wv", "dsf", "dff", "aiff", "aif", "alac") -> "无损" to true
-            ext == "m4a" || ext == "mp4" -> {
-                val isAlac = runCatching {
-                    val buf = ByteArray(16 * 1024)
-                    file.inputStream().use { ins ->
-                        val n = ins.read(buf)
-                        if (n > 0) String(buf, 0, n, StandardCharsets.ISO_8859_1).contains("alac") else false
-                    }
-                }.getOrDefault(false)
-                if (isAlac) "无损" to true else "AAC" to false
-            }
-            ext.isNotBlank() -> ext.uppercase() to false
-            else -> "" to false
+    private fun detectAudioQuality(
+        trackPath: String?,
+        dbFormatUid: String?,
+        dbFormat: String?,
+        remoteMeta: Pan115Metadata?
+    ): AudioQualityInfo {
+        if (trackPath.isNullOrBlank()) return AudioQualityInfo("", "", false)
+        val remote = isRemoteTrackPath(trackPath)
+        val displayName = if (remote) pan115DisplayName(trackPath) else File(trackPath).name
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+
+        val parsedDb = AudioQualityClassifier.parseNeutronFormat(dbFormatUid, dbFormat)
+        var codec = parsedDb.codec
+        var bits = parsedDb.bits
+        var sampleRate = parsedDb.sampleRate
+
+        if (remote && remoteMeta != null) {
+            val remoteCodec = AudioQualityClassifier.normalizeCodec(remoteMeta.codec, null)
+            if (codec.isBlank() || (codec == "aac" && remoteCodec == "alac")) codec = remoteCodec
+            if (bits <= 0 && remoteMeta.bits in 1..64) bits = remoteMeta.bits
+            if (sampleRate < 8_000 && remoteMeta.sampleRate >= 8_000) sampleRate = remoteMeta.sampleRate
         }
+
+        if (!remote && (codec.isBlank() || sampleRate < 8_000 || (ext in setOf("m4a", "m4b", "mp4") && codec == "aac" && bits <= 0))) {
+            probeLocalAudioHeader(File(trackPath))?.let { probed ->
+                val probedCodec = AudioQualityClassifier.normalizeCodec(probed.codec, null)
+                if (probedCodec.isNotBlank() && (codec.isBlank() || (codec == "aac" && probedCodec == "alac"))) {
+                    codec = probedCodec
+                }
+                if (bits <= 0 && probed.bits in 1..64) bits = probed.bits
+                if (sampleRate < 8_000 && probed.sampleRate >= 8_000) sampleRate = probed.sampleRate
+            }
+        }
+
+        val finalCodec = AudioQualityClassifier.normalizeCodec(codec, ext)
+        return AudioQualityClassifier.classify(finalCodec, bits, sampleRate)
     }
 
-    private fun collectPreferredDirs(context: Context?, audioFile: File?): List<Pair<File, Int>> {
+    private fun probeLocalAudioHeader(file: File): Pan115Metadata? {
+        if (!file.isFile || !file.canRead()) return null
+        return runCatching {
+            val size = file.length()
+            if (size <= 0L) return@runCatching null
+            val chunkSize = 64 * 1024
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val headLen = minOf(size, chunkSize.toLong()).toInt()
+                val head = ByteArray(headLen)
+                raf.readFully(head)
+                val tail = if (size > headLen) {
+                    val tailLen = minOf(size - headLen, chunkSize.toLong()).toInt()
+                    val buf = ByteArray(tailLen)
+                    raf.seek(size - tailLen)
+                    raf.readFully(buf)
+                    buf
+                } else null
+                Pan115MetadataParser.parse(head, file.name, size, tail).tags
+            }
+        }.getOrNull()
+    }
+
+    private fun collectFallbackDirs(context: Context?, excludePath: String?): List<Pair<File, Int>> {
         val seen = LinkedHashMap<String, Pair<File, Int>>()
         fun addDir(path: String?, priority: Int) {
             if (path.isNullOrBlank()) return
             val f = File(path)
             if (!f.isDirectory || f.name.equals(".thumbnails", ignoreCase = true)) return
             val key = f.absolutePath
+            if (key == excludePath) return
             val prev = seen[key]
             if (prev == null || priority > prev.second) {
                 seen[key] = f to priority
             }
         }
 
-        // Highest priority: same folder as audio file
-        audioFile?.parentFile?.let { addDir(it.absolutePath, 80) }
-
-        // Neutron configured top-level and indexed music directories
+        // Top-level configured music roots only (never every album directory in plist_directory,
+        // which would trigger thousands of FUSE readdir/stat calls on 10k+ song libraries).
         resolveDbFile(context)?.let { dbFile ->
             runCatching {
                 LibrarySnapshot.open(dbFile).use { db ->
                     db.rawQuery("SELECT path FROM plist_directory_top_level", null).use { c ->
-                        while (c.moveToNext()) addDir(c.getString(0), 65)
-                    }
-                    db.rawQuery("SELECT path FROM plist_directory", null).use { c ->
-                        while (c.moveToNext()) addDir(c.getString(0), 55)
+                        while (c.moveToNext()) addDir(c.getString(0)?.takeIf { it.startsWith('/') }, 65)
                     }
                 }
             }
@@ -221,24 +317,24 @@ object LyricResolver {
         context: Context?,
         audioFile: File?,
         title: String,
-        artist: String
+        artist: String,
+        remoteBaseName: String? = null
     ): List<Pair<File, Int>> {
-        val baseName = audioFile?.nameWithoutExtension.orEmpty()
+        val baseName = remoteBaseName ?: audioFile?.nameWithoutExtension.orEmpty()
         val normBase = comparable(baseName)
         val normTitle = comparable(title)
         val normArtist = comparable(artist)
-        val cleanedTitle = title.replace(Regex("""^\s*\d+[._\-\s]+"""), "").trim()
+        val cleanedTitle = title.replace(TRACK_PREFIX_REGEX, "").trim()
         val normCleanTitle = comparable(cleanedTitle)
-        val shortTitle = cleanedTitle.replace(Regex("""\s*[\(\[（【].*?[\)\]）】]\s*"""), " ").trim()
+        val shortTitle = cleanedTitle.replace(BRACKET_SUFFIX_REGEX, " ").trim()
         val normShortTitle = comparable(shortTitle)
 
         val seenPaths = HashSet<String>()
         val results = ArrayList<Pair<File, Int>>()
 
         fun matchScore(file: File, dirPriority: Int): Int? {
-            if (!file.isFile) return null
             val ext = file.extension.lowercase()
-            if (ext !in setOf("ttml", "lrc", "elrc", "yrc", "qrc", "krc", "lys")) return null
+            if (ext !in LYRIC_EXTS) return null
             val stem = file.nameWithoutExtension
             val normStem = comparable(stem)
             val extBonus = when (ext) {
@@ -301,22 +397,38 @@ object LyricResolver {
             return null
         }
 
-        fun scanDir(dir: File, dirPriority: Int, depth: Int) {
-            val files = dir.listFiles() ?: return
-            for (f in files) {
-                if (f.isFile) {
-                    val s = matchScore(f, dirPriority)
-                    if (s != null && seenPaths.add(f.absolutePath)) {
-                        results.add(f to s)
-                    }
-                } else if (depth < 1 && f.isDirectory && !f.name.startsWith(".")) {
-                    scanDir(f, dirPriority - 5, depth + 1)
+        fun scanDir(dir: File, dirPriority: Int, depth: Int, maxDepth: Int) {
+            val listing = listDirCached(dir) ?: return
+            for (f in listing.lyricFiles) {
+                val s = matchScore(f, dirPriority)
+                if (s != null && seenPaths.add(f.absolutePath)) {
+                    results.add(f to s)
+                }
+            }
+            if (depth < maxDepth) {
+                // Cap subdirectory traversal so huge flat album roots never trigger hundreds of FUSE calls.
+                val subLimit = if (dirPriority >= 80) 8 else 24
+                var scanned = 0
+                for (sub in listing.subDirs) {
+                    if (++scanned > subLimit) break
+                    scanDir(sub, dirPriority - 5, depth + 1, maxDepth)
                 }
             }
         }
 
-        for ((dir, priority) in collectPreferredDirs(context, audioFile)) {
-            scanDir(dir, priority, 0)
+        // Highest priority: same folder as audio file (always checked first).
+        val sameFolder = audioFile?.parentFile?.takeIf { it.isDirectory }
+        if (sameFolder != null) {
+            scanDir(sameFolder, 80, 0, maxDepth = 1)
+            // Fast exit when same-folder already contains an exact TTML / word-timed match.
+            if (results.any { it.second >= 145 }) {
+                return results
+            }
+        }
+
+        val sameFolderKey = sameFolder?.absolutePath
+        for ((dir, priority) in collectFallbackDirs(context, sameFolderKey)) {
+            scanDir(dir, priority, 0, maxDepth = if (priority <= 50) 1 else 0)
         }
         return results
     }
@@ -474,9 +586,19 @@ object LyricResolver {
                 val words = parseWordsArr(item.optJSONArray("words"), begin, end)
                 val secondaryText = item.optString("secondary", "").trim().takeIf { it.isNotEmpty() }
                 val secondaryWords = parseWordsArr(item.optJSONArray("secondaryWords"), begin, end)
+                val explicitRomaWords = parseWordsArr(
+                    item.optJSONArray("romaWords")
+                        ?: item.optJSONArray("pronunciationWords")
+                        ?: item.optJSONArray("transliterationWords"),
+                    begin,
+                    end
+                )
                 val secondaryIsReading = !roma.isNullOrBlank() && secondaryText == roma
                 val bgText = if (secondaryIsReading) null else secondaryText
                 val bgWords = if (secondaryIsReading) emptyList() else secondaryWords
+                val pronWords = explicitRomaWords.ifEmpty {
+                    if (secondaryIsReading) secondaryWords else emptyList()
+                }.takeIf { it.size > 1 || (it.size == 1 && it[0].endMs > it[0].beginMs) }.orEmpty()
 
                 val displayText = if (lineText.isNotEmpty()) lineText else words.joinToString("") { it.text }.trim()
                 if ((displayText.isNotEmpty() || !bgText.isNullOrBlank()) && begin >= 0L) {
@@ -488,6 +610,7 @@ object LyricResolver {
                             endTimeMs = end,
                             words = words,
                             pronunciation = roma,
+                            pronunciationWords = pronWords,
                             backgroundText = bgText,
                             backgroundWords = bgWords,
                             backgroundStartMs = bgWords.minOfOrNull { it.beginMs } ?: -1L,

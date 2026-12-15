@@ -7,6 +7,7 @@ import android.system.Os
 import de.robv.android.xposed.XposedBridge
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 internal object TrackCatalog {
     private const val TAG = "NeutronLyricHook"
@@ -28,12 +29,15 @@ internal object TrackCatalog {
     @Volatile
     private var cachedLookupTables: DbLookupTables? = null
     val trackDetailCache = ConcurrentHashMap<Long, QueueTrackItem>()
+    private val trackDetailCount = AtomicInteger(0)
 
     fun invalidate() {
         synchronized(dbLookupLock) {
             cachedLookupTables = null
             trackDetailCache.clear()
+            trackDetailCount.set(0)
         }
+        ArtistCoverIndex.invalidate()
     }
 
     @Volatile private var openDatabaseHandle: Pair<String, File>? = null
@@ -117,8 +121,21 @@ internal object TrackCatalog {
     ): Map<Long, Set<Long>> {
         val sourceIds = sources.mapTo(HashSet()) { it.guid }
         val membership = HashMap<Long, MutableSet<Long>>()
-        // Use the (guid, plist) index and keep each statement below Android's bind limit.
+        // Use a single table scan when matching thousands of tracks, otherwise chunked IN queries.
         val guids = tracks.mapNotNull { it.guid.takeIf { guid -> guid != 0L } }.distinct()
+        if (guids.size > 2_000) {
+            val wanted = HashSet<Long>(guids.size * 2).apply { addAll(guids) }
+            val sourcePlaceholders = sourceIds.joinToString(",")
+            db.rawQuery("SELECT guid, plist FROM plist_music WHERE plist IN ($sourcePlaceholders)", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val g = cursor.getLong(0)
+                    if (wanted.contains(g)) {
+                        membership.getOrPut(g) { mutableSetOf() }.add(cursor.getLong(1))
+                    }
+                }
+            }
+            return membership
+        }
         for (batch in guids.chunked(500)) {
             val placeholders = batch.joinToString(",") { "?" }
             val args = batch.map(Long::toString).toTypedArray()
@@ -132,16 +149,27 @@ internal object TrackCatalog {
         return membership
     }
 
-    fun findAudioFilePathByGuid(context: Context?, guid: Long): String? = findTrackPathInDb(context, guid)
+    internal data class TrackAudioInfo(
+        val filePath: String?,
+        val formatUid: String? = null,
+        val format: String? = null
+    )
 
-    private fun findTrackPathInDb(context: Context?, guid: Long): String? {
+    fun findAudioFilePathByGuid(context: Context?, guid: Long): String? {
+        if (guid != 0L) {
+            trackDetailCache[guid]?.filePath?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return findTrackAudioInfoByGuid(context, guid)?.filePath
+    }
+
+    internal fun findTrackAudioInfoByGuid(context: Context?, guid: Long): TrackAudioInfo? {
         if (guid == 0L) return null
         val dbFile = resolveDbFile(context) ?: return null
         return try {
             LibrarySnapshot.open(dbFile).use { db ->
                 db.rawQuery(
                     """
-                    SELECT d.path, m.filename
+                    SELECT d.path, m.filename, m.format_uid, m.format
                     FROM plist_music_details m
                     JOIN plist_directory d ON m.loc = d.guid
                     WHERE m.guid = ?
@@ -150,9 +178,12 @@ internal object TrackCatalog {
                     arrayOf(guid.toString())
                 ).use { cursor ->
                     if (cursor.moveToFirst()) {
-                        val dir = cursor.getString(0) ?: return null
-                        val name = cursor.getString(1) ?: return null
-                        File(dir, name).absolutePath
+                        val dir = cursor.getString(0)
+                        val name = cursor.getString(1)
+                        val path = if (dir != null && name != null) joinNormalizedPath(dir, name) else null
+                        val formatUid = cursor.getString(2)
+                        val format = cursor.getString(3)
+                        TrackAudioInfo(path, formatUid, format)
                     } else null
                 }
             }
@@ -254,13 +285,19 @@ internal object TrackCatalog {
 
     private fun cacheTrackDetail(item: QueueTrackItem) {
         if (item.guid == 0L) return
-        if (trackDetailCache.size > MAX_TRACK_DETAIL_CACHE) {
-            trackDetailCache.clear()
-        }
-        trackDetailCache[item.guid] = if (!item.isCurrent && !item.isHistory) {
+        val normalized = if (!item.isCurrent && !item.isHistory) {
             item
         } else {
             item.copy(isCurrent = false, isHistory = false)
+        }
+        if (trackDetailCache.put(item.guid, normalized) == null) {
+            if (trackDetailCount.incrementAndGet() > MAX_TRACK_DETAIL_CACHE) {
+                trackDetailCache.clear()
+                trackDetailCount.set(0)
+                if (trackDetailCache.put(item.guid, normalized) == null) {
+                    trackDetailCount.incrementAndGet()
+                }
+            }
         }
     }
 
@@ -279,9 +316,9 @@ internal object TrackCatalog {
         }
         if (missing.isEmpty()) return map
 
-        if (missing.size > 20_000) {
+        if (missing.size > 2_500) {
             val lookup = getOrLoadLookupTables(db)
-            val missingSet = missing.toHashSet()
+            val missingSet = HashSet<Long>(missing.size * 2).apply { addAll(missing) }
             db.rawQuery(
                 "SELECT guid, title, artist, album, loc, filename, COALESCE(duration, 0), COALESCE(track_nr, 0), COALESCE(disc_nr, 0), COALESCE(filetime, 0) FROM plist_music_details",
                 null
@@ -336,14 +373,110 @@ internal object TrackCatalog {
         return map
     }
 
+    internal data class AlbumCoverSource(
+        val trackGuid: Long,
+        val filePath: String?,
+        val coverPath: String?
+    )
+
+    fun findAlbumCoverSources(db: SQLiteDatabase, albumGuids: List<Long>): Map<Long, AlbumCoverSource> {
+        val clean = albumGuids.filter { it != 0L }.distinct()
+        if (clean.isEmpty()) return emptyMap()
+        val lookup = getOrLoadLookupTables(db)
+        val wanted = HashSet<Long>(clean.size * 2).apply { addAll(clean) }
+        val result = HashMap<Long, AlbumCoverSource>(clean.size)
+        val bestScore = HashMap<Long, Int>(clean.size)
+
+        fun considerRow(albumId: Long, trackGuid: Long, locId: Long, filename: String?) {
+            if (albumId == 0L || albumId !in wanted) return
+            val prevScore = bestScore[albumId] ?: 0
+            if (prevScore >= 3) return
+            val dir = lookup.dirs[locId]
+            val artFile = lookup.arts[locId]
+            val filePath = joinNormalizedPath(dir, filename)
+            val coverPath = joinNormalizedPath(dir, artFile)
+            val remote = isRemoteTrackPath(filePath)
+            val score = when {
+                !remote && (!filePath.isNullOrBlank() || !coverPath.isNullOrBlank()) -> 3
+                remote && trackGuid != 0L && Pan115Runtime.getCachedCoverFile(trackGuid) != null -> 2
+                !filePath.isNullOrBlank() || !coverPath.isNullOrBlank() -> 1
+                else -> 0
+            }
+            if (score > prevScore) {
+                bestScore[albumId] = score
+                result[albumId] = AlbumCoverSource(trackGuid, filePath, coverPath)
+            }
+        }
+
+        if (clean.size > 1_500) {
+            db.rawQuery("SELECT album, guid, loc, filename FROM plist_music_details WHERE album <> 0", null).use { c ->
+                while (c.moveToNext()) {
+                    considerRow(c.getLong(0), c.getLong(1), c.getLong(2), c.getString(3))
+                }
+            }
+            return result
+        }
+
+        for (chunk in clean.chunked(900)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val args = Array(chunk.size) { i -> chunk[i].toString() }
+            db.rawQuery(
+                "SELECT album, guid, loc, filename FROM plist_music_details WHERE album IN ($placeholders)",
+                args
+            ).use { c ->
+                while (c.moveToNext()) {
+                    considerRow(c.getLong(0), c.getLong(1), c.getLong(2), c.getString(3))
+                }
+            }
+        }
+        return result
+    }
+
+    data class ArtistStats(
+        val albumCount: Int,
+        val trackCount: Int
+    )
+
+    fun findArtistStats(db: SQLiteDatabase, artistGuids: List<Long>): Map<Long, ArtistStats> {
+        val clean = artistGuids.filter { it != 0L }.distinct()
+        if (clean.isEmpty()) return emptyMap()
+        val wanted = HashSet<Long>(clean.size * 2).apply { addAll(clean) }
+        val result = HashMap<Long, ArtistStats>(clean.size)
+        runCatching {
+            db.rawQuery(
+                """
+                SELECT artist,
+                       COUNT(DISTINCT CASE WHEN album IS NOT NULL AND album <> 0 THEN album END),
+                       COUNT(*)
+                FROM plist_music_details
+                WHERE artist <> 0
+                GROUP BY artist
+                """.trimIndent(),
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val artistId = c.getLong(0)
+                    if (artistId in wanted) {
+                        result[artistId] = ArtistStats(
+                            albumCount = c.getInt(1).coerceAtLeast(0),
+                            trackCount = c.getInt(2).coerceAtLeast(0)
+                        )
+                    }
+                }
+            }
+        }
+        return result
+    }
+
     fun buildTrackMediaId(
         containerGuid: Long?,
         containerType: Int,
         guid: Long,
         rowLoc: Long
     ): String? {
+        val allowsZeroContainer = containerType == 6 || containerType == 19 || containerType == 20 || containerType == 27
         return when {
-            containerGuid != null && containerType > 0 && guid != 0L && (containerGuid != 0L || containerType in setOf(6, 19, 20, 27)) -> {
+            containerGuid != null && containerType > 0 && guid != 0L && (containerGuid != 0L || allowsZeroContainer) -> {
                 if (containerType == 2 || containerType == 10) {
                     "PGUID:$containerGuid;PTYPE:$containerType;EGUID:$guid;EPRGR:0!TOP:0,ITR:0,POS:0|TYPE:$containerType,GUID:$containerGuid"
                 } else {
@@ -376,33 +509,46 @@ internal object TrackCatalog {
         hasSortMeta: Boolean = false
     ): QueueTrackItem {
         val title = rawTitle.orEmpty()
-        val artist = lookup.artists[artistId].orEmpty()
-        val album = lookup.albums[albumId].orEmpty()
+        val artist = lookup.artists[artistId].orEmpty().takeUnless(::isRemoteTrackPath).orEmpty()
+        val album = lookup.albums[albumId].orEmpty().takeUnless(::isRemoteTrackPath).orEmpty()
         val dir = lookup.dirs[locId]
         val artFile = lookup.arts[locId]
-        val filePath = if (!dir.isNullOrBlank() && !filename.isNullOrBlank()) {
-            File(dir, filename).absolutePath
-        } else null
-        val coverPath = if (!dir.isNullOrBlank() && !artFile.isNullOrBlank()) {
-            File(dir, artFile).absolutePath
-        } else null
+        val filePath = joinNormalizedPath(dir, filename)
+        val coverPath = joinNormalizedPath(dir, artFile)
         val mediaId = buildTrackMediaId(containerGuid, containerType, guid, locId)
+        val displayFilename = filename?.let { if (isRemoteTrackPath(dir)) pan115DisplayName(it) else it }
+        val cloud = isPan115SourcePath(dir)
+        val cached = if (cloud) Pan115Runtime.loaded()?.cachedMetadata(guid, loadIfMissing = false) else null
+        val displayTitle = if (cloud) pan115PlaybackField(title, cached?.title, cached?.enrichState, isTitle = true)
+            else title
+        val fallbackTitle = if (cloud) pan115PlaybackField(filename.orEmpty(), null, null, isTitle = true)
+            else displayFilename.orEmpty()
         return QueueTrackItem(
             guid = guid,
-            title = title.ifBlank { filename ?: "Unknown Track" },
-            artist = artist.ifBlank { album.ifBlank { "Unknown Artist" } },
-            album = album,
+            title = displayTitle.ifBlank { fallbackTitle.ifBlank { "Unknown Track" } },
+            artist = if (cloud) pan115PlaybackField(artist, cached?.artist, cached?.enrichState)
+                else artist.ifBlank { album.ifBlank { "Unknown Artist" } },
+            album = if (cloud) pan115PlaybackField(album, cached?.album, cached?.enrichState) else album,
             filePath = filePath,
             coverPath = coverPath,
             mediaId = mediaId,
             isCurrent = (guid != 0L && guid == currentGuid),
             isHistory = isHistory,
-            durationSec = durationSec,
+            durationSec = cached?.durationMs?.takeIf { it > 0 }?.div(1000) ?: durationSec,
             trackNr = trackNr,
             discNr = discNr,
             fileTime = fileTime,
             hasSortMeta = hasSortMeta
         )
+    }
+
+    internal fun joinNormalizedPath(dir: String?, name: String?): String? {
+        if (dir.isNullOrBlank() || name.isNullOrBlank()) return null
+        if (isRemoteTrackPath(dir)) return joinTrackPath(dir, name)
+        if (dir.startsWith('/')) {
+            return if (dir.endsWith('/')) "$dir$name" else "$dir/$name"
+        }
+        return File(dir, name).absolutePath
     }
 
     fun queryTrackRowsFast(

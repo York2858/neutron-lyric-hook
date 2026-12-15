@@ -15,6 +15,7 @@ data class LyricLine(
     val endTimeMs: Long = -1L,
     val words: List<LyricWordSpan> = emptyList(),
     val pronunciation: String? = null,
+    val pronunciationWords: List<LyricWordSpan> = emptyList(),
     val backgroundText: String? = null,
     val backgroundWords: List<LyricWordSpan> = emptyList(),
     val backgroundTranslation: String? = null,
@@ -33,6 +34,7 @@ data class ParsedLyrics(
     val synced: Boolean,
     val source: String,
     val qualityLabel: String = "",
+    val qualityDetail: String = "",
     val isLossless: Boolean = false,
     val hasAiTranslation: Boolean = false,
     /** Sidecar lyric file that produced these lines (null for embedded / DB / provider lyrics). */
@@ -41,7 +43,13 @@ data class ParsedLyrics(
     val audioPath: String? = null
 ) {
     val hasWordTiming: Boolean
-        get() = lines.any { it.hasExplicitWordTiming || it.words.size > 1 || (it.words.size == 1 && it.words[0].endMs > it.words[0].beginMs) }
+        get() = lines.any {
+            it.hasExplicitWordTiming ||
+                it.words.size > 1 ||
+                it.pronunciationWords.size > 1 ||
+                (it.words.size == 1 && it.words[0].endMs > it.words[0].beginMs) ||
+                (it.pronunciationWords.size == 1 && it.pronunciationWords[0].endMs > it.pronunciationWords[0].beginMs)
+        }
 
     val hasDuet: Boolean
         get() = lines.any { it.agent.equals("v2", ignoreCase = true) }
@@ -68,7 +76,7 @@ enum class QueueTab(val label: String) {
     HISTORY("历史记录"),
     PLAYLISTS("歌单"),
     RATINGS("评分"),
-    MOST_PLAYED("播放次数"),
+    MOST_PLAYED("榜单"),
     ARTISTS("艺术家"),
     GENRES("流派"),
     BPM("BPM"),
@@ -135,6 +143,7 @@ data class LibraryBrowseItem(
     val iconPath: String? = null,
     val filePath: String? = null,
     val coverPath: String? = null,
+    val coverTrackGuid: Long = 0L,
     val isCurrent: Boolean = false,
     val album: String = "",
     val durationSec: Long = 0L,
@@ -163,7 +172,9 @@ data class BrowseLevel(
     val hasTracks: Boolean = false,
     val allTracks: Boolean = false,
     val isLoading: Boolean = false,
-    val libraryRevision: Long = 0L
+    val libraryRevision: Long = 0L,
+    val containerType: Int = 0,
+    val containerGuid: Long = 0L
 )
 
 data class PlaybackSnapshot(

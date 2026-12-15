@@ -223,6 +223,9 @@ internal class LyricAdapter(
                 setPadding(0, 0, 0, dp(3))
                 setLineSpacing(0f, 1.0f)
             }
+            val romaTopWordView = LyricWordLineView(activity).apply {
+                setPadding(0, 0, 0, dp(3))
+            }
             val mainTv = TextView(activity).apply {
                 includeFontPadding = true
                 letterSpacing = 0f
@@ -234,6 +237,9 @@ internal class LyricAdapter(
                 letterSpacing = 0f
                 setPadding(0, dp(3), 0, 0)
                 setLineSpacing(0f, 1.0f)
+            }
+            val romaBottomWordView = LyricWordLineView(activity).apply {
+                setPadding(0, dp(3), 0, 0)
             }
             val transTv = TextView(activity).apply {
                 includeFontPadding = true
@@ -259,9 +265,11 @@ internal class LyricAdapter(
 
             val matchWrap = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             root.addView(romaTopTv, LinearLayout.LayoutParams(matchWrap))
+            root.addView(romaTopWordView, LinearLayout.LayoutParams(matchWrap))
             root.addView(mainTv, LinearLayout.LayoutParams(matchWrap))
             root.addView(wordView, LinearLayout.LayoutParams(matchWrap))
             root.addView(romaBottomTv, LinearLayout.LayoutParams(matchWrap))
+            root.addView(romaBottomWordView, LinearLayout.LayoutParams(matchWrap))
             root.addView(transTv, LinearLayout.LayoutParams(matchWrap))
             root.addView(bgWordView, LinearLayout.LayoutParams(matchWrap))
             root.addView(bgStaticTv, LinearLayout.LayoutParams(matchWrap))
@@ -269,9 +277,11 @@ internal class LyricAdapter(
 
             holder = LyricRowHolder(
                 romaTop = romaTopTv,
+                romaTopWordView = romaTopWordView,
                 main = mainTv,
                 wordView = wordView,
                 romaBottom = romaBottomTv,
+                romaBottomWordView = romaBottomWordView,
                 trans = transTv,
                 bgWordView = bgWordView,
                 bgStatic = bgStaticTv,
@@ -378,26 +388,78 @@ internal class LyricAdapter(
             holder.main.setTextColor(contentColor)
         }
 
-        // Roma / Pronunciation (above or below primary)
+        // Roma / Pronunciation (above or below primary; word-by-word karaoke whenever word-timed)
         val romaText = line.pronunciation?.takeIf { settings.showRoma && it.isNotBlank() }
+        val romaSizeSp = (secondarySp * 0.90f).coerceIn(8f, 44f)
+        val hasTimedRoma = romaText != null && isSyncedLyrics && line.pronunciationWords.isNotEmpty()
         val romaColor = HalcyonPalette.withAlpha(contentColor, if (isActive) 0.78f else 0.62f)
+
+        fun bindRomaWordView(view: LyricWordLineView) {
+            val romaWords = line.pronunciationWords
+            val romaStart = romaWords.first().beginMs
+            val romaEnd = romaWords.maxOfOrNull { it.endMs } ?: endMs
+            view.visibility = View.VISIBLE
+            view.onWordClick = { wordBeginMs ->
+                if (settings.clickSeek && settings.wordSeek) {
+                    clearManualScrollLock()
+                    PlaybackStateStore.seekAndPlay((wordBeginMs + lyricOffsetMs()).coerceAtLeast(0L))
+                }
+            }
+            view.bind(
+                text = romaText!!,
+                words = romaWords,
+                startMs = romaStart,
+                endMs = romaEnd,
+                active = isActive,
+                synced = true,
+                timeMs = currentPosMs,
+                sizeSp = romaSizeSp,
+                color = HalcyonPalette.withAlpha(contentColor, 0.85f),
+                typeface = secondaryTf,
+                align = effectiveAlign,
+                wordLift = settings.wordLift,
+                sustainMotionEnabled = settings.sustainMotion,
+                sustainThreshold = settings.sustainThresholdMs,
+                rainbow = settings.rainbow,
+                hdrHighlight = settings.hdr,
+                windowHdrGain = hdrWindowGain,
+                windowHdrRatio = settings.hdrBrightnessPercent / 100f,
+                wordSeek = settings.clickSeek && settings.wordSeek
+            )
+        }
+
         if (romaText != null && !settings.pronunciationBelow) {
-            holder.romaTop.visibility = View.VISIBLE
-            holder.romaTop.text = romaText
-            holder.romaTop.typeface = secondaryTf
-            holder.romaTop.setTextSize(TypedValue.COMPLEX_UNIT_SP, (secondarySp * 0.90f).coerceIn(8f, 44f))
-            holder.romaTop.setTextColor(romaColor)
+            if (hasTimedRoma) {
+                holder.romaTop.visibility = View.GONE
+                bindRomaWordView(holder.romaTopWordView)
+            } else {
+                holder.romaTopWordView.visibility = View.GONE
+                holder.romaTop.visibility = View.VISIBLE
+                holder.romaTop.text = romaText
+                holder.romaTop.typeface = secondaryTf
+                holder.romaTop.setTextSize(TypedValue.COMPLEX_UNIT_SP, romaSizeSp)
+                holder.romaTop.setTextColor(romaColor)
+            }
         } else {
             holder.romaTop.visibility = View.GONE
+            holder.romaTopWordView.visibility = View.GONE
         }
+
         if (romaText != null && settings.pronunciationBelow) {
-            holder.romaBottom.visibility = View.VISIBLE
-            holder.romaBottom.text = romaText
-            holder.romaBottom.typeface = secondaryTf
-            holder.romaBottom.setTextSize(TypedValue.COMPLEX_UNIT_SP, (secondarySp * 0.90f).coerceIn(8f, 44f))
-            holder.romaBottom.setTextColor(romaColor)
+            if (hasTimedRoma) {
+                holder.romaBottom.visibility = View.GONE
+                bindRomaWordView(holder.romaBottomWordView)
+            } else {
+                holder.romaBottomWordView.visibility = View.GONE
+                holder.romaBottom.visibility = View.VISIBLE
+                holder.romaBottom.text = romaText
+                holder.romaBottom.typeface = secondaryTf
+                holder.romaBottom.setTextSize(TypedValue.COMPLEX_UNIT_SP, romaSizeSp)
+                holder.romaBottom.setTextColor(romaColor)
+            }
         } else {
             holder.romaBottom.visibility = View.GONE
+            holder.romaBottomWordView.visibility = View.GONE
         }
 
         // Translation
@@ -542,9 +604,11 @@ internal class LyricAdapter(
 
 internal class LyricRowHolder(
     val romaTop: TextView,
+    val romaTopWordView: LyricWordLineView,
     val main: TextView,
     val wordView: LyricWordLineView,
     val romaBottom: TextView,
+    val romaBottomWordView: LyricWordLineView,
     val trans: TextView,
     val bgWordView: LyricWordLineView,
     val bgStatic: TextView,

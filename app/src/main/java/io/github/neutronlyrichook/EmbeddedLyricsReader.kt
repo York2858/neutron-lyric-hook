@@ -11,6 +11,22 @@ internal object EmbeddedLyricsReader {
 
     internal fun readEmbeddedLyrics(file: File): String? = extractEmbeddedLyrics(file)
 
+    internal fun readEmbeddedComment(file: File): String? {
+        if (!file.isFile) return null
+        return try {
+            when (file.extension.lowercase()) {
+                "m4a", "mp4", "alac", "aac", "m4b" -> readMp4Comment(file)
+                "flac" -> readFlacComment(file)
+                "mp3" -> readId3v2Comment(file)
+                "ogg", "oga", "opus", "wav", "dsf" -> readHeaderViaParser(file)
+                else -> readHeaderViaParser(file)
+            }?.trim('\u0000', ' ', '\r', '\n', '\t', '\ufeff')
+                ?.takeIf(Pan115MetadataParser::isMeaningfulComment)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun extractEmbeddedLyrics(file: File): String? {
         return try {
             when (file.extension.lowercase()) {
@@ -208,5 +224,234 @@ internal object EmbeddedLyricsReader {
         }
         if (p >= end) return null
         return String(data, p, end - p, charset)
+    }
+
+    private fun readMp4Comment(file: File): String? {
+        RandomAccessFile(file, "r").use { raf ->
+            val len = raf.length()
+            val moov = findMp4Atom(raf, 0L, len, "moov") ?: return null
+            val udta = findMp4Atom(raf, moov.contentStart, moov.end, "udta") ?: return null
+            val meta = findMp4Atom(raf, udta.contentStart, udta.end, "meta") ?: return null
+            val ilst = findMp4Atom(raf, meta.contentStart + 4, meta.end, "ilst")
+                ?: findMp4Atom(raf, meta.contentStart, meta.end, "ilst")
+                ?: return null
+            for (tag in arrayOf("\u00A9cmt", "desc", "ldes")) {
+                val atom = findMp4Atom(raf, ilst.contentStart, ilst.end, tag) ?: continue
+                val data = findMp4Atom(raf, atom.contentStart, atom.end, "data") ?: continue
+                val payloadStart = data.contentStart + 8
+                val payloadLen = (data.end - payloadStart).toInt()
+                if (payloadLen <= 0 || payloadLen > 512 * 1024) continue
+                raf.seek(data.contentStart)
+                val typeBuf = ByteArray(4)
+                if (raf.read(typeBuf) != 4) continue
+                val dataType = ((typeBuf[1].toInt() and 0xFF) shl 16) or
+                    ((typeBuf[2].toInt() and 0xFF) shl 8) or
+                    (typeBuf[3].toInt() and 0xFF)
+                val charset = when (dataType) {
+                    0, 1 -> StandardCharsets.UTF_8
+                    2 -> StandardCharsets.UTF_16BE
+                    else -> continue
+                }
+                val buf = ByteArray(payloadLen)
+                raf.seek(payloadStart)
+                raf.readFully(buf)
+                val text = String(buf, charset).trim('\u0000', ' ', '\r', '\n', '\t', '\ufeff')
+                if (Pan115MetadataParser.isMeaningfulComment(text)) return text
+            }
+        }
+        return null
+    }
+
+    private fun readFlacComment(file: File): String? {
+        RandomAccessFile(file, "r").use { raf ->
+            val magic = ByteArray(4)
+            if (raf.read(magic) != 4 || String(magic, StandardCharsets.US_ASCII) != "fLaC") return null
+            var isLast = false
+            val hdr = ByteArray(4)
+            while (!isLast) {
+                if (raf.read(hdr) != 4) break
+                val first = hdr[0].toInt() and 0xFF
+                isLast = (first and 0x80) != 0
+                val blockType = first and 0x7F
+                val blockSize = ((hdr[1].toInt() and 0xFF) shl 16) or
+                    ((hdr[2].toInt() and 0xFF) shl 8) or
+                    (hdr[3].toInt() and 0xFF)
+                if (blockType == 4 && blockSize in 8..(2 * 1024 * 1024)) {
+                    val data = ByteArray(blockSize)
+                    raf.readFully(data)
+                    return parseVorbisCommentField(data)
+                } else {
+                    raf.seek(raf.filePointer + blockSize)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseVorbisCommentField(data: ByteArray): String? {
+        var idx = 0
+        fun readLEInt(): Int {
+            if (idx + 4 > data.size) return -1
+            val v = (data[idx].toInt() and 0xFF) or
+                ((data[idx + 1].toInt() and 0xFF) shl 8) or
+                ((data[idx + 2].toInt() and 0xFF) shl 16) or
+                ((data[idx + 3].toInt() and 0xFF) shl 24)
+            idx += 4
+            return v
+        }
+        val vendorLen = readLEInt()
+        if (vendorLen < 0 || idx + vendorLen > data.size) return null
+        idx += vendorLen
+        val count = readLEInt()
+        if (count < 0) return null
+        var fallbackDesc: String? = null
+        for (i in 0 until count) {
+            val len = readLEInt()
+            if (len < 0 || idx + len > data.size) break
+            val entry = String(data, idx, len, StandardCharsets.UTF_8)
+            idx += len
+            val eq = entry.indexOf('=')
+            if (eq > 0) {
+                val key = entry.substring(0, eq).uppercase()
+                val value = entry.substring(eq + 1).trim('\u0000', ' ', '\r', '\n', '\t', '\ufeff')
+                if (!Pan115MetadataParser.isMeaningfulComment(value)) continue
+                if (key == "COMMENT") return value
+                if (key == "DESCRIPTION" && fallbackDesc == null) fallbackDesc = value
+            }
+        }
+        return fallbackDesc
+    }
+
+    private fun readId3v2Comment(file: File): String? {
+        RandomAccessFile(file, "r").use { raf ->
+            val hdr = ByteArray(10)
+            if (raf.read(hdr) != 10) return null
+            if (hdr[0] != 'I'.code.toByte() || hdr[1] != 'D'.code.toByte() || hdr[2] != '3'.code.toByte()) {
+                return null
+            }
+            val majorVersion = hdr[3].toInt() and 0xFF
+            val flags = hdr[5].toInt() and 0xFF
+            val tagSize = ((hdr[6].toInt() and 0x7F) shl 21) or
+                ((hdr[7].toInt() and 0x7F) shl 14) or
+                ((hdr[8].toInt() and 0x7F) shl 7) or
+                (hdr[9].toInt() and 0x7F)
+            if (tagSize <= 0 || tagSize > 16 * 1024 * 1024) return null
+            val tagBytes = ByteArray(tagSize)
+            raf.readFully(tagBytes)
+
+            var pos = 0
+            if ((flags and 0x40) != 0 && tagBytes.size >= 4) {
+                val extSize = if (majorVersion >= 4) {
+                    ((tagBytes[0].toInt() and 0x7F) shl 21) or
+                        ((tagBytes[1].toInt() and 0x7F) shl 14) or
+                        ((tagBytes[2].toInt() and 0x7F) shl 7) or
+                        (tagBytes[3].toInt() and 0x7F)
+                } else {
+                    4 + (((tagBytes[0].toInt() and 0xFF) shl 24) or
+                        ((tagBytes[1].toInt() and 0xFF) shl 16) or
+                        ((tagBytes[2].toInt() and 0xFF) shl 8) or
+                        (tagBytes[3].toInt() and 0xFF))
+                }
+                if (extSize in 4..tagBytes.size) pos = extSize
+            }
+
+            var bestComment: String? = null
+            var bestIsDefaultDesc = false
+            while (pos + 10 <= tagBytes.size) {
+                val frameId = String(tagBytes, pos, 4, StandardCharsets.ISO_8859_1)
+                if (frameId[0] == '\u0000') break
+                val frameSize = if (majorVersion >= 4) {
+                    ((tagBytes[pos + 4].toInt() and 0x7F) shl 21) or
+                        ((tagBytes[pos + 5].toInt() and 0x7F) shl 14) or
+                        ((tagBytes[pos + 6].toInt() and 0x7F) shl 7) or
+                        (tagBytes[pos + 7].toInt() and 0x7F)
+                } else {
+                    ((tagBytes[pos + 4].toInt() and 0xFF) shl 24) or
+                        ((tagBytes[pos + 5].toInt() and 0xFF) shl 16) or
+                        ((tagBytes[pos + 6].toInt() and 0xFF) shl 8) or
+                        (tagBytes[pos + 7].toInt() and 0xFF)
+                }
+                pos += 10
+                if (frameSize <= 0 || pos + frameSize > tagBytes.size) break
+                if (frameId == "COMM") {
+                    val decoded = decodeId3Comm(tagBytes, pos, frameSize)
+                    if (decoded != null) {
+                        val (desc, body) = decoded
+                        if (!desc.startsWith("iTun", ignoreCase = true) &&
+                            Pan115MetadataParser.isMeaningfulComment(body)
+                        ) {
+                            val isDefault = desc.isEmpty()
+                            if (bestComment == null || (isDefault && !bestIsDefaultDesc) ||
+                                (isDefault == bestIsDefaultDesc && body.length > bestComment.length)
+                            ) {
+                                bestComment = body
+                                bestIsDefaultDesc = isDefault
+                            }
+                        }
+                    }
+                }
+                pos += frameSize
+            }
+            return bestComment
+        }
+    }
+
+    private fun decodeId3Comm(data: ByteArray, offset: Int, length: Int): Pair<String, String>? {
+        if (length < 5) return null
+        val encoding = data[offset].toInt() and 0xFF
+        val charset = when (encoding) {
+            1 -> StandardCharsets.UTF_16
+            2 -> StandardCharsets.UTF_16BE
+            3 -> StandardCharsets.UTF_8
+            else -> StandardCharsets.ISO_8859_1
+        }
+        val descStart = offset + 4
+        var p = descStart
+        val end = offset + length
+        var descEnd = end
+        if (encoding == 1 || encoding == 2) {
+            while (p + 1 < end) {
+                if (data[p] == 0.toByte() && data[p + 1] == 0.toByte()) {
+                    descEnd = p
+                    p += 2
+                    break
+                }
+                p += 2
+            }
+        } else {
+            while (p < end) {
+                if (data[p] == 0.toByte()) {
+                    descEnd = p
+                    p++
+                    break
+                }
+                p++
+            }
+        }
+        if (p >= end) return null
+        val desc = String(data, descStart, (descEnd - descStart).coerceAtLeast(0), charset)
+            .trim('\u0000', ' ', '\ufeff')
+        val body = String(data, p, end - p, charset)
+            .trim('\u0000', ' ', '\r', '\n', '\t', '\ufeff')
+        return if (body.isNotEmpty()) desc to body else null
+    }
+
+    private fun readHeaderViaParser(file: File): String? {
+        val len = file.length()
+        if (len <= 0L) return null
+        val headSize = minOf(len, 256L * 1024L).toInt()
+        val head = ByteArray(headSize)
+        var tail: ByteArray? = null
+        RandomAccessFile(file, "r").use { raf ->
+            raf.readFully(head)
+            if (len > headSize) {
+                val tailSize = minOf(len - headSize, 128L * 1024L).toInt()
+                val buf = ByteArray(tailSize)
+                raf.seek(len - tailSize)
+                raf.readFully(buf)
+                tail = buf
+            }
+        }
+        return Pan115MetadataParser.parse(head, file.name, len, tail).comment
     }
 }

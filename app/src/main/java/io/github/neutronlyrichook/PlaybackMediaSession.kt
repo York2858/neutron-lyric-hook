@@ -1,6 +1,7 @@
 package io.github.neutronlyrichook
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.Rating
 import android.media.session.MediaSession
@@ -100,6 +101,17 @@ internal class PlaybackMediaSession(
         if (snapshot.title.isNotBlank()) scheduleLyricInfoPublish(0L)
     }
 
+    fun currentTrackMediaId(current: PlaybackSnapshot): String? {
+        return try {
+            val metadata = mediaSessionRef?.get()?.controller?.metadata ?: return null
+            if (current.guid == 0L && !metadataMatchesSnapshot(metadata, current)) return null
+            metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.trim()
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: read current track media ID failed: ${t.message}")
+            null
+        }
+    }
+
     fun decorateMediaMetadataWithHeart(orig: MediaMetadata): MediaMetadata {
         val metaTitle = runCatching { orig.getString(MediaMetadata.METADATA_KEY_TITLE) }.getOrNull().orEmpty()
         val isFav = if (metaTitle.isBlank() || snapshot.title.isBlank() || metaTitle == snapshot.title) {
@@ -157,6 +169,59 @@ internal class PlaybackMediaSession(
 
     fun onHostMetadataPublished(session: MediaSession) {
         if (mediaSessionRef?.get() === session) scheduleLyricInfoPublish(0L)
+    }
+
+    fun decoratePan115Metadata(meta: MediaMetadata, previous: PlaybackSnapshot = snapshot): MediaMetadata {
+        val current = snapshot
+        val mediaId = meta.getString(MediaMetadata.METADATA_KEY_MEDIA_ID).orEmpty()
+        val hostTitle = meta.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+        val hostArtist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
+        val hostAlbum = meta.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
+        val hostGuid = mediaId.toLongOrNull()
+            ?: NeutronLibraryBrowser.EGUID_REGEX.find(mediaId)?.groupValues?.get(1)?.toLongOrNull()
+        val sameTrack = current.guid != 0L && PlaybackStateStore.isCurrentPan115Track(current.guid) &&
+            if (hostGuid != null) hostGuid == current.guid else (
+                PlaybackStateStore.matchesPan115HostFields(current.guid, hostTitle, hostArtist, hostAlbum) ||
+                    (current.guid == previous.guid && metadataMatchesSnapshot(meta, previous))
+                )
+        val identifiedCloud = hostGuid != null && PlaybackStateStore.isCurrentPan115Track(hostGuid)
+        if (!sameTrack && !identifiedCloud && listOf(mediaId, hostTitle, hostArtist, hostAlbum).none(::isPan115SourcePath)) return meta
+        val title = if (sameTrack) current.title else pan115PlaybackField(hostTitle, null, null, isTitle = true)
+        val artist = if (sameTrack) current.artist else pan115PlaybackField(hostArtist, null, null)
+        val album = if (sameTrack) current.album else pan115PlaybackField(hostAlbum, null, null)
+        val builder = MediaMetadata.Builder(meta)
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, artist)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION, album)
+        if (isPan115SourcePath(mediaId)) builder.putString(MediaMetadata.METADATA_KEY_MEDIA_ID, hostGuid?.toString())
+        for (key in listOf(MediaMetadata.METADATA_KEY_MEDIA_URI, MediaMetadata.METADATA_KEY_ART_URI,
+            MediaMetadata.METADATA_KEY_ALBUM_ART_URI, MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)) {
+            if (isPan115SourcePath(meta.getString(key))) builder.putString(key, null)
+        }
+        if (sameTrack) {
+            if (current.durationMs > 0) builder.putLong(MediaMetadata.METADATA_KEY_DURATION, current.durationMs)
+            if (meta.description.iconBitmap == null) current.albumArt?.let { art ->
+                val side = maxOf(art.width, art.height)
+                val image = if (side <= 256) art else Bitmap.createScaledBitmap(
+                    art, (art.width * 256 / side).coerceAtLeast(1), (art.height * 256 / side).coerceAtLeast(1), true
+                )
+                builder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, image)
+            }
+        }
+        return builder.build()
+    }
+
+    fun syncPan115Metadata(previous: PlaybackSnapshot) {
+        mainHandler.post {
+            if (snapshot.guid != previous.guid) return@post
+            val session = mediaSessionRef?.get() ?: return@post
+            val base = session.controller.metadata ?: return@post
+            val updated = decoratePan115Metadata(base, previous)
+            if (updated !== base) HookEntry.pushHeartRatingToMediaSession(session, updated)
+        }
     }
 
     fun onHostPlaybackStatePublished(session: MediaSession) {
@@ -358,6 +423,9 @@ internal class PlaybackMediaSession(
             ?.trim()
             .orEmpty()
         if (mediaId.isNotEmpty() && snap.guid != 0L && mediaId == snap.guid.toString()) return true
+        NeutronLibraryBrowser.EGUID_REGEX.find(mediaId)?.groupValues?.get(1)?.toLongOrNull()?.let {
+            return snap.guid != 0L && it == snap.guid
+        }
         val title = runCatching { meta.getString(MediaMetadata.METADATA_KEY_TITLE) }
             .getOrNull()
             ?.trim()

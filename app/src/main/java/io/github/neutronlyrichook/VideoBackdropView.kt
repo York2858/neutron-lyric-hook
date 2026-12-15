@@ -19,7 +19,7 @@ import kotlin.math.roundToInt
 
 internal class VideoBackdropView(
     context: Context,
-    private val onVideoVisibilityChanged: () -> Unit
+    private val onVideoAlphaChanged: (Boolean) -> Unit
 ) : FrameLayout(context) {
     private companion object {
         const val FADE_IN_MS = 180L
@@ -45,12 +45,27 @@ internal class VideoBackdropView(
         private set
     val isVideoVisible: Boolean get() = alpha > 0f
 
+    private var morph = 1f
+    private var readyAlpha = 0f
+
+    fun setMorphProgress(progress: Float) {
+        morph = progress
+        updateOpacity()
+    }
+
+    private fun updateOpacity() {
+        val next = CoverVideoTransition.opacity(morph, readyAlpha)
+        if (next == alpha) return
+        val wasVisible = isVideoVisible
+        alpha = next
+        onVideoAlphaChanged(wasVisible != isVideoVisible)
+    }
+
     private val fadeIn = ValueAnimator.ofFloat(0f, 1f).apply {
         duration = FADE_IN_MS
         addUpdateListener { animator ->
-            val wasVisible = isVideoVisible
-            alpha = animator.animatedValue as Float
-            if (!wasVisible && isVideoVisible) onVideoVisibilityChanged()
+            readyAlpha = animator.animatedValue as Float
+            updateOpacity()
         }
     }
 
@@ -103,7 +118,11 @@ internal class VideoBackdropView(
     }
 
     fun showVideo() {
-        if (textureView != null && !isVideoVisible && !fadeIn.isStarted) {
+        if (textureView == null || readyAlpha == 1f || fadeIn.isStarted) return
+        if (morph > 0f) {
+            readyAlpha = 1f
+            updateOpacity()
+        } else {
             fadeIn.start()
         }
     }
@@ -114,10 +133,8 @@ internal class VideoBackdropView(
         seamColor = null
         bottomColor = Color.TRANSPARENT
         seamPaint.shader = null
-        if (isVideoVisible) {
-            alpha = 0f
-            onVideoVisibilityChanged()
-        }
+        readyAlpha = 0f
+        updateOpacity()
     }
 
     fun setSeamColors(seam: Int, bottom: Int, animate: Boolean) {

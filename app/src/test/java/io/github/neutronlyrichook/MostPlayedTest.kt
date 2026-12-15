@@ -7,9 +7,30 @@ import org.junit.Test
 
 class MostPlayedTest {
     @Test
+    fun playlistRootPinsBuiltInsAndKeepsUserPlaylistsSortable() {
+        val custom = LibraryBrowseItem(true, "榜单", browsePath = "custom", containerType = 2)
+        val folder = LibraryBrowseItem(true, "所有文件夹", browsePath = "TOP:8,ITR:0,POS:0|TYPE:9,GUID:0")
+        val recent = LibraryBrowseItem(true, "Recent", browsePath = "recent", containerType = 19)
+        val a = custom.copy(title = "A", browsePath = "a")
+        val b = custom.copy(title = "B", browsePath = "b")
+        val root = PlaylistRoot.build(listOf(b, recent, custom, folder, a, recent.copy(containerType = 27)))
+        val index = BrowseIndex(root, PlaylistRoot.PINNED)
+        for (mode in BrowseSortMode.entries) {
+            val ordered = index.ordered(BrowseIndex.Sort(mode))
+            assertEquals(listOf("所有歌曲", "所有文件夹", "榜单", "最近添加"), ordered.take(4).map { it.title })
+            assertEquals(listOf(PlaylistRoot.ALL, folder.browsePath, PlaylistRoot.CHART, recent.browsePath),
+                ordered.take(4).map { it.browsePath })
+            assertEquals(7, ordered.size)
+            assertEquals(listOf(PlaylistRoot.CHART, "custom"), index.filter(ordered, "榜单").map { it.browsePath })
+        }
+        assertEquals(listOf(a, custom, b), index.ordered(BrowseIndex.Sort(BrowseSortMode.NEUTRON_REVERSE)).drop(4))
+        assertEquals(4, PlaylistRoot.build(emptyList()).size)
+    }
+
+    @Test
     fun playCountTabFollowsRatings() {
         assertEquals(QueueTab.MOST_PLAYED, QueueTab.entries[QueueTab.RATINGS.ordinal + 1])
-        assertEquals("播放次数", QueueTab.MOST_PLAYED.label)
+        assertEquals("榜单", QueueTab.MOST_PLAYED.label)
     }
 
     @Test

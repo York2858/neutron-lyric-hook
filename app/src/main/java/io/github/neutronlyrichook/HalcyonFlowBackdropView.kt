@@ -37,6 +37,7 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
 
     private var contentBitmap: Bitmap? = null
     private var sourceCover: Bitmap? = null
+    private var sourceMostlyMonochrome: Boolean = false
     private var palette: HalcyonPalette = HalcyonPalette.Default
     private var frameBitmap: Bitmap? = null
     private var prevFrameBitmap: Bitmap? = null
@@ -86,10 +87,23 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
     private val beautifulGradPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val beautifulBlobPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val beautifulOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var beautifulShaderW = -1f
+    private var beautifulShaderH = -1f
+    private var beautifulShaderBrightness = -1
+    private var beautifulShaderColorsRef: IntArray? = null
+    private val beautifulBlobShaders = arrayOfNulls<android.graphics.RadialGradient>(4)
+    private val beautifulBlobMatrix = Matrix()
+    private val beautifulCx = FloatArray(4)
+    private val beautifulCy = FloatArray(4)
+    private val beautifulAlphas = FloatArray(4)
+    private val beautifulRads = floatArrayOf(0.70f, 0.62f, 0.58f, 0.72f)
+
+    private val vividArtFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(2.5f) })
+    private val monoArtFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0.18f) })
 
     private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         isFilterBitmap = true
-        colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(2.5f) })
+        colorFilter = vividArtFilter
     }
 
     private val frameScheduler = object : Runnable {
@@ -195,6 +209,7 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
                 )
             }
         }
+        sourceMostlyMonochrome = HalcyonPalette.isMostlyMonochrome(sourceCover)
         beautifulColorsDirty = true
         staticBlurSourceRef = null
         staticBlurCover = null
@@ -276,10 +291,11 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         val blurR = (((appleFlowBlur.coerceIn(30, 100) - 30f) / 70f) * 17f + 8f).roundToInt().coerceIn(8, 25)
         val washPrimary = HalcyonPalette.withAlpha(HalcyonPalette.blendColors(bg, Color.BLACK, 0.28f), 0.34f)
         val washSecondary = 0x2E000000
+        val monochrome = sourceMostlyMonochrome
 
         worker.execute {
             val bmp = runCatching {
-                createAppleFlowFrameBitmap(cover, vw, vh, scaledTimeMs, blurR, washPrimary, washSecondary)
+                createAppleFlowFrameBitmap(cover, vw, vh, scaledTimeMs, blurR, washPrimary, washSecondary, monochrome)
             }.getOrNull()
             mainHandler.post {
                 renderInFlight = false
@@ -312,8 +328,10 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         timeMs: Long,
         blurRadius: Int,
         washPrimaryArgb: Int,
-        washSecondaryArgb: Int
+        washSecondaryArgb: Int,
+        monochrome: Boolean
     ): Bitmap {
+        artPaint.colorFilter = if (monochrome) monoArtFilter else vividArtFilter
         val downsample = if (densityDpi >= 420) 24f else 16f
         val w = ((viewportW * 1.3f) / downsample).roundToInt().coerceAtLeast(4)
         val h = ((viewportH * 1.3f) / downsample).roundToInt().coerceAtLeast(4)
@@ -551,7 +569,9 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
             val dh = toDraw.height * scale
             dstRect.set((w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f)
             framePaint.alpha = (0.78f * 255f).roundToInt()
+            framePaint.colorFilter = if (sourceMostlyMonochrome) monoArtFilter else null
             canvas.drawBitmap(toDraw, null, dstRect, framePaint)
+            framePaint.colorFilter = null
             framePaint.alpha = 255
         }
         if (gradCacheH != height || gradCacheMode != 2 || gradCachePalette != palette) {
@@ -602,67 +622,80 @@ class HalcyonFlowBackdropView(context: Context) : View(context) {
         }
         val brightness = (beautifulBrightness.coerceIn(30, 120) / 100f).coerceIn(0.3f, 1.2f)
         val sc = beautifulColors
+        val brightnessKey = beautifulBrightness.coerceIn(30, 120)
+        if (beautifulShaderW != w || beautifulShaderH != h ||
+            beautifulShaderBrightness != brightnessKey || beautifulShaderColorsRef !== sc
+        ) {
+            beautifulShaderW = w
+            beautifulShaderH = h
+            beautifulShaderBrightness = brightnessKey
+            beautifulShaderColorsRef = sc
+            beautifulGradPaint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(
+                    sc[0],
+                    HalcyonPalette.withAlpha(sc[1], (0.92f * brightness).coerceIn(0.55f, 1f)),
+                    sc[2]
+                ),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            beautifulOverlayPaint.shader = LinearGradient(
+                0f, h * 0.68f, 0f, h,
+                Color.TRANSPARENT, 0x24000000, Shader.TileMode.CLAMP
+            )
+            for (i in 0 until 4) {
+                beautifulBlobShaders[i] = android.graphics.RadialGradient(
+                    0f, 0f, 1f,
+                    sc[3 + i] or (0xFF shl 24), Color.TRANSPARENT, Shader.TileMode.CLAMP
+                )
+            }
+        }
 
         canvas.save()
         canvas.scale(1.08f, 1.08f, w * 0.5f, h * 0.5f)
         canvas.drawColor(palette.middle)
-
-        beautifulGradPaint.shader = LinearGradient(
-            0f, 0f, w, h,
-            intArrayOf(
-                sc[0],
-                HalcyonPalette.withAlpha(sc[1], (0.92f * brightness).coerceIn(0.55f, 1f)),
-                sc[2]
-            ),
-            null,
-            Shader.TileMode.CLAMP
-        )
         canvas.drawRect(0f, 0f, w, h, beautifulGradPaint)
 
         val t = drift * kotlin.math.PI.toFloat() * 2f
-        val cx = floatArrayOf(
-            0.12f + 0.42f * kotlin.math.sin(t),
-            0.86f + 0.36f * kotlin.math.cos(t * 2f + 0.35f),
-            0.44f + 0.46f * kotlin.math.sin(t * 2f + 1.4f),
-            0.72f + 0.42f * kotlin.math.cos(t + 2.1f)
-        )
-        val cy = floatArrayOf(
-            0.18f + 0.34f * kotlin.math.cos(t),
-            0.26f + 0.36f * kotlin.math.sin(t + 0.8f),
-            0.58f + 0.32f * kotlin.math.cos(t * 3f + 0.25f),
-            0.84f + 0.28f * kotlin.math.sin(t * 2f + 1.1f)
-        )
-        val alphas = floatArrayOf(
-            ((0.70f + pulse * 0.18f) * brightness).coerceIn(0f, 1f),
-            (0.66f * brightness).coerceIn(0f, 1f),
-            (0.58f * brightness).coerceIn(0f, 1f),
-            (0.72f * brightness).coerceIn(0f, 1f)
-        )
-        val rads = floatArrayOf(0.70f, 0.62f, 0.58f, 0.72f)
+        beautifulCx[0] = 0.12f + 0.42f * kotlin.math.sin(t)
+        beautifulCx[1] = 0.86f + 0.36f * kotlin.math.cos(t * 2f + 0.35f)
+        beautifulCx[2] = 0.44f + 0.46f * kotlin.math.sin(t * 2f + 1.4f)
+        beautifulCx[3] = 0.72f + 0.42f * kotlin.math.cos(t + 2.1f)
+        beautifulCy[0] = 0.18f + 0.34f * kotlin.math.cos(t)
+        beautifulCy[1] = 0.26f + 0.36f * kotlin.math.sin(t + 0.8f)
+        beautifulCy[2] = 0.58f + 0.32f * kotlin.math.cos(t * 3f + 0.25f)
+        beautifulCy[3] = 0.84f + 0.28f * kotlin.math.sin(t * 2f + 1.1f)
+        beautifulAlphas[0] = ((0.70f + pulse * 0.18f) * brightness).coerceIn(0f, 1f)
+        beautifulAlphas[1] = (0.66f * brightness).coerceIn(0f, 1f)
+        beautifulAlphas[2] = (0.58f * brightness).coerceIn(0f, 1f)
+        beautifulAlphas[3] = (0.72f * brightness).coerceIn(0f, 1f)
         val maxDim = max(w, h)
         for (i in 0 until 4) {
-            val bx = cx[i] * w
-            val by = cy[i] * h
-            val r = (maxDim * rads[i]).coerceAtLeast(1f)
-            val blobColor = HalcyonPalette.withAlpha(sc[3 + i], alphas[i])
-            beautifulBlobPaint.shader = android.graphics.RadialGradient(
-                bx, by, r,
-                blobColor, Color.TRANSPARENT, Shader.TileMode.CLAMP
-            )
+            val bx = beautifulCx[i] * w
+            val by = beautifulCy[i] * h
+            val r = (maxDim * beautifulRads[i]).coerceAtLeast(1f)
+            val shader = beautifulBlobShaders[i] ?: continue
+            beautifulBlobMatrix.setScale(r, r)
+            beautifulBlobMatrix.postTranslate(bx, by)
+            shader.setLocalMatrix(beautifulBlobMatrix)
+            beautifulBlobPaint.shader = shader
+            beautifulBlobPaint.alpha = (beautifulAlphas[i] * 255f).roundToInt().coerceIn(0, 255)
             canvas.drawCircle(bx, by, r, beautifulBlobPaint)
         }
         canvas.restore()
 
-        beautifulOverlayPaint.shader = LinearGradient(
-            0f, h * 0.68f, 0f, h,
-            Color.TRANSPARENT, 0x24000000, Shader.TileMode.CLAMP
-        )
         canvas.drawRect(0f, h * 0.68f, w, h, beautifulOverlayPaint)
     }
 
     private fun sampleBeautifulLyricsColors(bmp: Bitmap?, p: HalcyonPalette): IntArray {
         if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) {
             return intArrayOf(p.top, p.accent, p.bottom, p.accent, p.top, Color.WHITE, p.bottom)
+        }
+        if (sourceMostlyMonochrome) {
+            val midHighlight = HalcyonPalette.lightenColor(p.top, 0.22f)
+            val softSilver = HalcyonPalette.lightenColor(p.top, 0.38f)
+            return intArrayOf(p.top, p.middle, p.bottom, midHighlight, p.top, softSilver, p.bottom)
         }
         val coords = arrayOf(
             0.18f to 0.18f,

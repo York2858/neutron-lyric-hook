@@ -100,16 +100,27 @@ data class HalcyonPalette(
             onBackground = Color.WHITE
         )
 
+        internal data class CoverColorSample(
+            val color: Int,
+            val mostlyMonochrome: Boolean
+        )
+
         fun fromCoverBackground(bitmap: Bitmap?): HalcyonPalette {
-            val rep = representativeAccent(bitmap) ?: return Default
-            return fromAccent(toPlayerAccent(rep), Color.WHITE)
+            val sample = analyzeCoverBitmap(bitmap) ?: return Default
+            return fromAccent(
+                toPlayerAccent(sample.color, preserveNeutral = true, forceNeutral = sample.mostlyMonochrome),
+                Color.WHITE
+            )
         }
 
         fun fromVideoFrame(bitmap: Bitmap): HalcyonPalette {
-            val rep = representativeAccent(bitmap) ?: return Default
-            val accent = toPlayerAccent(rep, preserveNeutral = true)
+            val sample = analyzeCoverBitmap(bitmap) ?: return Default
+            val accent = toPlayerAccent(sample.color, preserveNeutral = true, forceNeutral = sample.mostlyMonochrome)
             return fromAccent(accent, lightenColor(accent, 0.88f))
         }
+
+        fun isMostlyMonochrome(bitmap: Bitmap?): Boolean =
+            analyzeCoverBitmap(bitmap)?.mostlyMonochrome == true
 
         fun extractEdgeSeamColor(
             bitmap: Bitmap,
@@ -128,40 +139,59 @@ data class HalcyonPalette(
             onBackground = onBackground
         )
 
-        private fun representativeAccent(source: Bitmap?): Int? {
+        private fun analyzeCoverBitmap(source: Bitmap?): CoverColorSample? {
             if (source == null || source.isRecycled || source.width <= 0 || source.height <= 0) return null
             val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && source.config == Bitmap.Config.HARDWARE) {
                 source.copy(Bitmap.Config.ARGB_8888, false) ?: return null
             } else {
                 source
             }
-            val sampleStep = (min(bitmap.width, bitmap.height) / 36).coerceAtLeast(1)
+            return try {
+                analyzePixels(bitmap.width, bitmap.height) { x, y -> bitmap.getPixel(x, y) }
+            } finally {
+                if (bitmap !== source) bitmap.recycle()
+            }
+        }
+
+        internal fun analyzePixels(
+            width: Int,
+            height: Int,
+            pixelAt: (Int, Int) -> Int
+        ): CoverColorSample? {
+            if (width <= 0 || height <= 0) return null
+            val sampleStep = (min(width, height) / 36).coerceAtLeast(1)
             val buckets = LinkedHashMap<Int, LongArray>()
             val fallback = LongArray(4)
-            val hsv = FloatArray(3)
             var sampled = 0
+            var nonBlack = 0
+            var chromatic = 0
             var brightNeutral = 0
             var eligible = 0
 
             var y = 0
-            while (y < bitmap.height) {
+            while (y < height) {
                 var x = 0
-                while (x < bitmap.width) {
-                    val pixel = bitmap.getPixel(x, y)
-                    val alpha = Color.alpha(pixel)
+                while (x < width) {
+                    val pixel = pixelAt(x, y)
+                    val alpha = (pixel ushr 24) and 0xFF
                     if (alpha > 24) {
-                        val r = Color.red(pixel)
-                        val g = Color.green(pixel)
-                        val b = Color.blue(pixel)
-                        Color.RGBToHSV(r, g, b, hsv)
-                        val saturation = hsv[1]
-                        val value = hsv[2]
+                        val r = (pixel ushr 16) and 0xFF
+                        val g = (pixel ushr 8) and 0xFF
+                        val b = pixel and 0xFF
+                        val maxC = maxOf(r, g, b)
+                        val minC = minOf(r, g, b)
+                        val value = maxC / 255f
+                        val saturation = if (maxC == 0) 0f else (maxC - minC).toFloat() / maxC.toFloat()
 
                         sampled++
                         fallback[0]++
                         fallback[1] += r.toLong()
                         fallback[2] += g.toLong()
                         fallback[3] += b.toLong()
+                        if (value >= 0.10f) {
+                            nonBlack++
+                            if (saturation >= 0.20f) chromatic++
+                        }
                         if (value > 0.78f && saturation < 0.18f) brightNeutral++
 
                         if (value > 0.08f && !(value > 0.94f && saturation < 0.20f)) {
@@ -180,13 +210,32 @@ data class HalcyonPalette(
             }
 
             if (fallback[0] == 0L) return null
+            val mostlyMonochrome = sampled > 0 && (
+                chromatic.toFloat() / sampled.toFloat() < 0.08f ||
+                    (nonBlack > 0 && chromatic.toFloat() / nonBlack.toFloat() < 0.25f)
+                )
+
+            if (mostlyMonochrome) {
+                val c = fallback[0].coerceAtLeast(1L)
+                val avgR = (fallback[1] / c).toInt()
+                val avgG = (fallback[2] / c).toInt()
+                val avgB = (fallback[3] / c).toInt()
+                val lum = ((0.2126f * avgR + 0.7152f * avgG + 0.0722f * avgB) / 255f).coerceIn(0f, 1f)
+                // Sleek dark graphite/charcoal tone proportional to overall cover brightness
+                val gray = (96f + lum * 36f).roundToInt().coerceIn(88, 136)
+                return CoverColorSample(packRgb(gray, gray, (gray + 3).coerceAtMost(255)), mostlyMonochrome = true)
+            }
+
             if (
                 sampled > 0 &&
                 brightNeutral.toFloat() / sampled.toFloat() > 0.56f &&
                 eligible.toFloat() / sampled.toFloat() < 0.24f
             ) {
                 val c = fallback[0].coerceAtLeast(1L)
-                return Color.rgb((fallback[1] / c).toInt(), (fallback[2] / c).toInt(), (fallback[3] / c).toInt())
+                return CoverColorSample(
+                    packRgb((fallback[1] / c).toInt(), (fallback[2] / c).toInt(), (fallback[3] / c).toInt()),
+                    mostlyMonochrome = false
+                )
             }
 
             val best = buckets.values.maxByOrNull { bucket ->
@@ -194,30 +243,43 @@ data class HalcyonPalette(
                 val r = (bucket[1] / count).toInt()
                 val g = (bucket[2] / count).toInt()
                 val b = (bucket[3] / count).toInt()
-                Color.RGBToHSV(r, g, b, hsv)
+                val maxC = maxOf(r, g, b)
+                val minC = minOf(r, g, b)
+                val sat = if (maxC == 0) 0f else (maxC - minC).toFloat() / maxC.toFloat()
                 val lum = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
                 val balance = 1f - abs(lum - 0.50f).coerceIn(0f, 0.50f) * 1.25f
-                count.toFloat() * (0.55f + hsv[1] * 1.65f) * (0.75f + balance * 0.55f)
+                count.toFloat() * (0.72f + sat * 0.95f) * (0.78f + balance * 0.48f)
             } ?: fallback
 
             val count = best[0].coerceAtLeast(1L)
-            return Color.rgb(
-                (best[1] / count).toInt().coerceIn(0, 255),
-                (best[2] / count).toInt().coerceIn(0, 255),
-                (best[3] / count).toInt().coerceIn(0, 255)
+            return CoverColorSample(
+                packRgb(
+                    (best[1] / count).toInt().coerceIn(0, 255),
+                    (best[2] / count).toInt().coerceIn(0, 255),
+                    (best[3] / count).toInt().coerceIn(0, 255)
+                ),
+                mostlyMonochrome = false
             )
         }
 
-        private fun toPlayerAccent(color: Int, preserveNeutral: Boolean = false): Int {
+        private fun packRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        private fun toPlayerAccent(
+            color: Int,
+            preserveNeutral: Boolean = true,
+            forceNeutral: Boolean = false
+        ): Int {
             val hsv = FloatArray(3)
             Color.colorToHSV(color, hsv)
-            if (hsv[1] < 0.12f) {
-                if (!preserveNeutral) return 0xFF4D72B8.toInt()
+            if (forceNeutral || hsv[1] < 0.12f) {
+                if (!preserveNeutral && !forceNeutral) return 0xFF4D72B8.toInt()
                 hsv[1] = 0f
+                hsv[2] = hsv[2].coerceIn(0.36f, 0.54f)
             } else {
-                hsv[1] = hsv[1].coerceAtLeast(0.34f)
+                hsv[1] = hsv[1].coerceIn(0.20f, 0.78f)
+                hsv[2] = hsv[2].coerceIn(0.44f, 0.86f)
             }
-            hsv[2] = hsv[2].coerceIn(0.46f, 0.88f)
             return Color.HSVToColor(hsv)
         }
 

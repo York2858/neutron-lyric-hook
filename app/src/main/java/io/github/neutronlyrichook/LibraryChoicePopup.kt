@@ -27,7 +27,7 @@ internal class LibraryChoicePopup(
     private val density = host.resources.displayMetrics.density
     private fun dp(value: Int) = (value * density).roundToInt()
 
-    private val surface = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, null).apply {
+    private val surface = GradientDrawable().apply {
         cornerRadius = dp(16).toFloat()
     }
     private val title = TextView(context).apply {
@@ -68,7 +68,6 @@ internal class LibraryChoicePopup(
         setOnDismissListener(onDismiss)
     }
     private val rowViews = ArrayList<Pair<TextView, TextView>>()
-    private var currentPalette: HalcyonPalette? = null
 
     private val fields = ArrayList<EditText>()
     private var message: TextView? = null
@@ -179,34 +178,26 @@ internal class LibraryChoicePopup(
         rowViews.add(name to path)
     }
 
-    fun applyPalette(palette: HalcyonPalette) {
-        if (currentPalette == palette) return
-        currentPalette = palette
-        surface.colors = intArrayOf(palette.middle, palette.bottom)
-        surface.setStroke(dp(1), HalcyonPalette.withAlpha(palette.accent, 0.42f))
-        title.setTextColor(palette.onBackground)
-        val secondary = HalcyonPalette.withAlpha(palette.onBackground, 0.75f)
-        val ripple = ColorStateList.valueOf(HalcyonPalette.withAlpha(palette.onBackground, 0.22f))
-        message?.setTextColor(secondary)
+    fun show() {
+        surface.setColor(PopupColors.BACKGROUND)
+        title.setTextColor(PopupColors.PRIMARY)
+        val ripple = ColorStateList.valueOf(0x38FFFFFF)
+        message?.setTextColor(PopupColors.SECONDARY)
         for (field in fields) {
-            field.setTextColor(palette.onBackground)
-            field.setHintTextColor(HalcyonPalette.withAlpha(palette.onBackground, 0.6f))
+            field.setTextColor(PopupColors.PRIMARY)
+            field.setHintTextColor(PopupColors.SECONDARY)
             field.background = GradientDrawable().apply {
                 cornerRadius = dp(10).toFloat()
-                setColor(HalcyonPalette.withAlpha(palette.onBackground, 0.12f))
+                setColor(0x1EFFFFFF)
             }
         }
         rowViews.forEach { (name, path) ->
-            name.setTextColor(palette.onBackground)
-            path.setTextColor(secondary)
+            name.setTextColor(PopupColors.ACTION)
+            path.setTextColor(PopupColors.SECONDARY)
             (name.parent as View).background = RippleDrawable(ripple, null, GradientDrawable().apply {
-                setColor(palette.onBackground)
+                setColor(PopupColors.PRIMARY)
             })
         }
-    }
-
-    fun show(palette: HalcyonPalette) {
-        applyPalette(palette)
         popup.width = popup.width.coerceAtMost((host.width - dp(24)).coerceAtLeast(1))
         popup.showAtLocation(host, Gravity.CENTER, 0, 0)
     }

@@ -58,6 +58,15 @@ internal class QueueAdapter(
     private val rows: List<QueueDisplayRow> get() = dragRows ?: items
     private var contentColor: Int = Color.WHITE
     private var showDragHandle: Boolean = true
+    private var favoriteArtistKeys: Set<String> = emptySet()
+
+    fun setFavoriteArtistKeys(keys: Set<String>) {
+        if (favoriteArtistKeys != keys) {
+            favoriteArtistKeys = keys
+            notifyDataSetChanged()
+        }
+    }
+    private var focusedGuid: Long = 0L
 
     fun submit(newItems: List<QueueDisplayRow>, showDrag: Boolean = showDragHandle) {
         items = newItems
@@ -74,33 +83,50 @@ internal class QueueAdapter(
     }
 
     fun submitBrowse(browseItems: List<LibraryBrowseItem>, showDrag: Boolean) {
+        val rowCache = android.util.LruCache<Int, QueueDisplayRow>(128)
         submit(object : AbstractList<QueueDisplayRow>() {
             override val size: Int get() = browseItems.size
             override fun get(index: Int): QueueDisplayRow {
+                rowCache.get(index)?.let { return it }
                 val item = browseItems[index]
-                if (item.isGroup) return QueueDisplayRow.GroupRow(item)
-                return QueueDisplayRow.TrackRow(
-                    QueueTrackItem(
-                        guid = item.guid,
-                        title = item.title,
-                        artist = item.subtitle.ifBlank { "Unknown Artist" },
-                        album = item.album,
-                        filePath = item.filePath,
-                        coverPath = item.coverPath,
-                        mediaId = item.playMediaId,
-                        durationSec = item.durationSec,
-                        trackNr = item.trackNr,
-                        discNr = item.discNr,
-                        fileTime = item.fileTime,
-                        hasSortMeta = true
-                    ),
-                    browseItem = item
-                )
+                val built = if (item.isGroup) {
+                    QueueDisplayRow.GroupRow(item)
+                } else {
+                    QueueDisplayRow.TrackRow(
+                        QueueTrackItem(
+                            guid = item.guid,
+                            title = item.title,
+                            artist = if (isPan115SourcePath(item.filePath)) item.subtitle else item.subtitle.ifBlank { "Unknown Artist" },
+                            album = item.album,
+                            filePath = item.filePath,
+                            coverPath = item.coverPath,
+                            mediaId = item.playMediaId,
+                            durationSec = item.durationSec,
+                            trackNr = item.trackNr,
+                            discNr = item.discNr,
+                            fileTime = item.fileTime,
+                            hasSortMeta = true
+                        ),
+                        browseItem = item
+                    )
+                }
+                rowCache.put(index, built)
+                return built
             }
         }, showDrag)
     }
 
     fun currentRows(): List<QueueDisplayRow> = rows
+
+    /** 手动跳转目标行，用与正在播放行相同的底色突出显示。 */
+    fun setFocusedTrack(guid: Long) {
+        if (focusedGuid == guid) return
+        focusedGuid = guid
+        notifyDataSetChanged()
+    }
+
+    private fun QueueDisplayRow.TrackRow.isFocusedTarget(): Boolean =
+        browseItem != null && item.guid != 0L && item.guid == focusedGuid
 
     fun setDragHandleVisible(visible: Boolean) {
         if (showDragHandle == visible) return
@@ -252,20 +278,42 @@ internal class QueueAdapter(
                 holder.cover.visibility = View.GONE
                 holder.groupBadge.visibility = View.VISIBLE
                 val tint = HalcyonPalette.withAlpha(contentColor, 0.88f)
-                val icon = BpmCatalog.scene(gItem.browsePath)?.let {
-                    assets.getTintedDrawable("ic_bpm_${it.id}", tint)
-                }
+                val iconName = PlaylistRoot.iconName(gItem)
+                    ?: BpmCatalog.scene(gItem.browsePath)?.let { "ic_bpm_${it.id}" }
+                val icon = iconName?.let { assets.getTintedDrawable(it, tint) }
                 holder.groupBadge.foreground = icon
                 holder.groupBadge.text = if (icon == null) groupGlyph(gItem) else ""
                 holder.groupBadge.setTextColor(tint)
-                val artFile = gItem.iconPath?.takeIf { it.startsWith("/") }
-                if (artFile != null) {
-                    val thumbKey = gItem.browsePath.hashCode().toLong()
-                    val album = QueueTrackItem(thumbKey, gItem.title, gItem.subtitle, "", coverPath = artFile)
-                    bindCover(holder, album, isGroup = true)
+                val isArtist = gItem.containerType == 4 ||
+                    (gItem.browsePath.startsWith("TOP:1,") && !gItem.browsePath.contains(';'))
+                (holder.groupBadge.background as? GradientDrawable)?.cornerRadius =
+                    dpF(if (isArtist) 24f else 8f)
+                if (iconName == null) {
+                    val artFile = gItem.coverPath?.takeIf { it.startsWith("/") }
+                        ?: gItem.iconPath?.takeIf { it.startsWith("/") }
+                    val audioFile = gItem.filePath?.takeIf { it.isNotBlank() }
+                    if (artFile != null || audioFile != null) {
+                        holder.cover.setCornerRadiusDp(if (isArtist) 24f else 5f)
+                        val thumbKey = gItem.coverTrackGuid.takeIf { it != 0L }
+                            ?: gItem.browsePath.hashCode().toLong().takeIf { it != 0L }
+                            ?: 1L
+                        val coverSource = QueueTrackItem(
+                            thumbKey, gItem.title, gItem.subtitle, "",
+                            filePath = audioFile, coverPath = artFile
+                        )
+                        bindCover(holder, coverSource, isGroup = true)
+                    }
+                }
+                val isPinnedFavArtist = isArtist &&
+                    FavoriteArtistStore.normalizeKey(gItem.title) in favoriteArtistKeys
+                if (isPinnedFavArtist) {
+                    holder.playCount.visibility = View.VISIBLE
+                    holder.playCount.text = "★"
+                    holder.playCount.setTextColor(HalcyonPalette.withAlpha(contentColor, 0.72f))
                 }
 
-                holder.title.text = gItem.title
+                val folderGuid = gItem.containerGuid.takeIf { gItem.browsePath.startsWith("TOP:8,") }
+                holder.title.text = Pan115Runtime.loaded()?.resolveDisplayDirName(folderGuid, gItem.title) ?: gItem.title
                 holder.title.setTextColor(HalcyonPalette.withAlpha(contentColor, 0.94f))
                 if (gItem.subtitle.isNotBlank()) {
                     holder.artist.visibility = View.VISIBLE
@@ -275,19 +323,23 @@ internal class QueueAdapter(
                     holder.artist.visibility = View.GONE
                 }
                 holder.dragHandle.visibility = View.GONE
-                holder.chevron.visibility = View.VISIBLE
-                holder.chevron.setTextColor(HalcyonPalette.withAlpha(contentColor, 0.45f))
+                holder.chevron.visibility = if (isArtist) View.GONE else View.VISIBLE
+                if (!isArtist) {
+                    holder.chevron.setTextColor(HalcyonPalette.withAlpha(contentColor, 0.45f))
+                }
                 rowView.setBackgroundColor(Color.TRANSPARENT)
             }
             is QueueDisplayRow.TrackRow -> {
                 val item = displayRow.item
+                holder.cover.setCornerRadiusDp(5f)
                 holder.cover.visibility = View.VISIBLE
                 holder.groupBadge.visibility = View.GONE
                 holder.title.text = item.title
                 holder.artist.visibility = View.VISIBLE
                 holder.artist.text = NeutronLibraryBrowser.formatTrackSubtitle(item.artist, item.album)
                 val isCurrent = displayRow.isCurrent()
-                holder.title.setTextColor(HalcyonPalette.withAlpha(contentColor, if (isCurrent) 1f else 0.94f))
+                val highlighted = isCurrent || displayRow.isFocusedTarget()
+                holder.title.setTextColor(HalcyonPalette.withAlpha(contentColor, if (highlighted) 1f else 0.94f))
                 holder.artist.setTextColor(HalcyonPalette.withAlpha(contentColor, 0.45f))
                 holder.chevron.visibility = View.GONE
 
@@ -297,7 +349,7 @@ internal class QueueAdapter(
                     holder.dragHandle.setTint(contentColor, 0.32f)
                 }
 
-                rowView.setBackgroundColor(if (isCurrent) 0x16FFFFFF else Color.TRANSPARENT)
+                rowView.setBackgroundColor(if (highlighted) 0x16FFFFFF else Color.TRANSPARENT)
 
                 bindCover(holder, item, isGroup = false)
             }

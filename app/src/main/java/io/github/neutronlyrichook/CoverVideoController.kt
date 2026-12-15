@@ -58,6 +58,7 @@ internal class CoverVideoController(
     private var enabled = true
     private var playbackRequested = false
     private var playbackPlaying = false
+    private var onCover = false
     private var released = false
     // The main handler owns the readback bitmap. The decoder and backdrop worker never receive it.
     private var seamSampleBitmap: Bitmap? = null
@@ -108,14 +109,26 @@ internal class CoverVideoController(
         refresh()
     }
 
-    fun setPlaybackRequested(requested: Boolean, playing: Boolean, releaseImmediately: Boolean = false) {
+    fun setPlaybackRequested(
+        requested: Boolean,
+        playing: Boolean,
+        onCover: Boolean = false,
+        releaseImmediately: Boolean = false
+    ) {
         if (released) return
-        if (playbackRequested != requested || playbackPlaying != playing) {
+        if (playbackRequested != requested || playbackPlaying != playing || this.onCover != onCover) {
             val resumingPlayback = playing && !playbackPlaying
             if (resumingPlayback) failedForActivation = false
+            val returning = onCover && !this.onCover
+            if (returning) failedForActivation = false
+            this.onCover = onCover
             playbackRequested = requested
             playbackPlaying = playing
             refresh(if (resumingPlayback) SEAM_SAMPLE_MS else seamSampleIntervalMs)
+            if (returning && active && lookupScheduled) {
+                handler.removeCallbacks(debounce)
+                debounce.run()
+            }
         }
         if (releaseImmediately && !requested && source != null) {
             handler.removeCallbacks(releaseWhenHidden)
@@ -180,9 +193,9 @@ internal class CoverVideoController(
             host.hideVideo()
             cancelFirstFrameTimeout()
         }
-        // 暂停只冻结解码，视频画面保持可见；只有离开封面页/不可见才隐藏并释放。
+        // 切页保留解码器和纹理；窗口隐藏时才启动延迟释放。
         if (!playbackPlaying) cancelFirstFrameTimeout()
-        updatePlayer(active && playbackPlaying)
+        updatePlayer(CoverVideoTransition.shouldDecode(active, playbackPlaying, onCover, hasFrame))
         updateSeamSampling(nextSeamSampleDelayMs)
     }
 
@@ -260,6 +273,7 @@ internal class CoverVideoController(
             videoCoverLog("first frame readback unavailable file=${matchedFile?.name}")
         }
         if (active) showVideo()
+        if (!onCover) updatePlayer(active = false)
         player?.finishFirstFrameSampling(current)
     }
 
@@ -282,7 +296,7 @@ internal class CoverVideoController(
         }
     }
 
-    private fun canSampleSeam() = !released && active && playbackPlaying && host.isVideoVisible
+    private fun canSampleSeam() = !released && active && onCover && playbackPlaying && host.isVideoVisible
 
     private fun stopSeamSampling() {
         if (seamSampleScheduled) {

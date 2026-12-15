@@ -3,6 +3,8 @@ package io.github.neutronlyrichook
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 
 // Neutron uses its own SQLite build. Never let Android SQLite reset the WAL
@@ -14,6 +16,7 @@ internal object LibrarySnapshot {
 
     private val retired = mutableListOf<SQLiteDatabase>()
     private var scanning = false
+    private var externalWritePending = false
     private val deferredWrites = linkedMapOf<Pair<Int, Long>, () -> Unit>()
 
     // Freeze the last complete view until Neutron finishes its batch. In
@@ -24,12 +27,32 @@ internal object LibrarySnapshot {
     }
 
     @Synchronized
-    fun endScan() {
+    fun endScan(forceRefresh: Boolean = true) {
         scanning = false
-        key = null
+        if (forceRefresh || externalWritePending) key = null
+        externalWritePending = false
         val pending = deferredWrites.values.toList()
         deferredWrites.clear()
         pending.forEach { it() }
+    }
+
+    @Synchronized
+    fun invalidate() {
+        if (scanning) externalWritePending = true else key = null
+    }
+
+    private fun copyFileFast(src: File, dst: File) {
+        FileInputStream(src).channel.use { input ->
+            FileOutputStream(dst).channel.use { output ->
+                val total = input.size()
+                var pos = 0L
+                while (pos < total) {
+                    val n = input.transferTo(pos, total - pos, output)
+                    if (n <= 0L) break
+                    pos += n
+                }
+            }
+        }
     }
 
     // A queue drag is the one remaining direct database write. Keep only
@@ -70,8 +93,8 @@ internal object LibrarySnapshot {
             val copy = File.createTempFile("snapshot-", ".db", root)
             var fresh: SQLiteDatabase? = null
             try {
-                source.copyTo(copy, overwrite = true, bufferSize = 262144)
-                if (before.walBytes > 0) wal.copyTo(File(copy.path + "-wal"), bufferSize = 262144)
+                copyFileFast(source, copy)
+                if (before.walBytes > 0) copyFileFast(wal, File(copy.path + "-wal"))
                 if (before != stamp()) return@repeat
                 fresh = SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READWRITE)
                 fresh.rawQuery("SELECT 1 FROM plist_music_details LIMIT 1", null).use { it.moveToFirst() }

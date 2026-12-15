@@ -1,21 +1,65 @@
 package io.github.neutronlyrichook
 
 import android.content.Context
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.nio.charset.Charset
 import java.util.IdentityHashMap
 import java.util.Locale
 
-/**
- * One album row parsed from an imported ranking TXT, e.g. RateYourMusic exports:
- *
- * ```
- * 1. Talking Heads – Remain in Light (1980) ★4.25 73000 人评分
- *    https://rateyourmusic.com/release/album/talking-heads/remain-in-light/
- * ```
- *
- * The chart itself only ranks albums; tracks that belong to an album inherit the
- * album rank and keep their own disc/track order inside the album.
- */
+internal object ChartBindingScope {
+    const val GLOBAL_KEY = "global"
+    private val VIRTUAL_SINGLETON_TYPES = setOf(6, 19, 20, 27)
+    private val TYPE_REGEX = Regex("""(?:^|,)TYPE:(-?\d+)""")
+    private val GUID_REGEX = Regex("""(?:^|,)GUID:(-?\d+)""")
+    private val POS_SEGMENT_REGEX = Regex(""",POS:\d+""")
+
+    fun normalizeGuid(guid: Long): Long =
+        if (guid in 0x8000_0000L..0xFFFF_FFFFL) guid.toInt().toLong() else guid
+
+    fun parseTypeGuidFromPath(path: String?): Pair<Int, Long>? {
+        if (path.isNullOrBlank()) return null
+        val tail = path.substringAfterLast('|').substringAfterLast(';')
+        val type = TYPE_REGEX.find(tail)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val guid = GUID_REGEX.find(tail)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        return type to guid
+    }
+
+    fun canonicalScopeKey(
+        tab: QueueTab,
+        path: String?,
+        containerType: Int = 0,
+        containerGuid: Long = 0L
+    ): String {
+        if (path.isNullOrBlank()) return GLOBAL_KEY
+        if (tab == QueueTab.BPM) return "bpm:${path.trim()}"
+
+        val resolved = if (containerType > 0) {
+            containerType to containerGuid
+        } else {
+            parseTypeGuidFromPath(path)
+        }
+        if (resolved != null) {
+            val (type, rawGuid) = resolved
+            if (type in VIRTUAL_SINGLETON_TYPES) return "container:$type:0"
+            if (type > 0 && rawGuid != 0L) return "container:$type:${normalizeGuid(rawGuid)}"
+        }
+        val stablePath = path.trim().replace(POS_SEGMENT_REGEX, "")
+        return "path:$stablePath"
+    }
+
+    fun forLevel(tab: QueueTab, level: BrowseLevel?): String =
+        if (level == null) GLOBAL_KEY
+        else canonicalScopeKey(tab, level.path, level.containerType, level.containerGuid)
+
+    fun forGroup(tab: QueueTab, group: LibraryBrowseItem): String =
+        canonicalScopeKey(tab, group.browsePath, group.containerType, group.containerGuid)
+}
+
+/** The right column holds an album or song title. */
 data class ChartAlbumRank(
     val rank: Int,
     val artist: String,
@@ -77,6 +121,21 @@ internal fun normalizeChartAlbum(raw: String): String =
 internal fun chartAlbumKey(artist: String, album: String): String =
     "${normalizeChartArtist(artist)}|${normalizeChartAlbum(album)}"
 
+private val TRACK_QUALIFIER = Regex(
+    """\b(feat|ft|featuring|remaster(ed)?|remix|live|radio edit|deluxe|explicit|bonus|version|edit)\b""",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun stripTrackQualifiers(raw: String): String {
+    var title = raw.trim()
+    while (true) {
+        val match = TRAILING_GROUP.find(title) ?: return title
+        val suffix = match.groupValues[1].trim()
+        if (!YEAR_ONLY.matches(suffix) && !TRACK_QUALIFIER.containsMatchIn(suffix)) return title
+        title = title.take(match.range.first).trimEnd()
+    }
+}
+
 /**
  * Parsed + indexed ranking chart. Lookups prefer an exact artist+album key and
  * fall back to album title alone when that album appears only once in the chart.
@@ -88,6 +147,40 @@ class ChartSortData private constructor(
     private val albumRanks: Map<String, Int>
 ) {
     val isEmpty: Boolean get() = entries.isEmpty()
+
+    val hasYearlessEntries = entries.any { it.year == 0 }
+    private val exactTracks = HashMap<String, Int>()
+    private val strippedTracks = HashMap<String, Int>()
+    private val uniqueTitles = HashMap<String, Int?>()
+
+    init {
+        // Entries are sorted by rank. Keep the best rank for duplicate pairs.
+        fun index(artist: String, title: String, rank: Int, indexUniqueTitle: Boolean) {
+            val a = normalizeChartArtist(artist)
+            val t = normalizeChartText(title)
+            if (t.isEmpty()) return
+            if (indexUniqueTitle) {
+                uniqueTitles[t] = if (uniqueTitles.containsKey(t)) null else rank
+            }
+            if (a.isEmpty()) return
+            exactTracks.putIfAbsent("$a|$t", rank)
+            val stripped = normalizeChartText(stripTrackQualifiers(title))
+            if (stripped.isNotEmpty()) strippedTracks.putIfAbsent("$a|$stripped", rank)
+        }
+        // Forward matches take precedence over reversed rows, regardless of rank.
+        // Only the right-hand title column feeds uniqueTitles so an artist name (e.g. "1. Uru - Kamihitoe")
+        // never false-matches an unrelated song titled "Uru".
+        for (entry in entries) index(entry.artist, entry.album, entry.rank, indexUniqueTitle = true)
+        for (entry in entries) index(entry.album, entry.artist, entry.rank, indexUniqueTitle = false)
+    }
+
+    fun rankForTrack(artist: String, title: String): Int? {
+        val a = normalizeChartArtist(artist)
+        val t = normalizeChartText(title)
+        return exactTracks["$a|$t"]
+            ?: strippedTracks["$a|${normalizeChartText(stripTrackQualifiers(title))}"]
+            ?: uniqueTitles[t]
+    }
 
     fun rankFor(artist: String, album: String): Int? {
         if (entries.isEmpty()) return null
@@ -102,18 +195,30 @@ class ChartSortData private constructor(
             Regex("""^\s*(\d{1,5})\s*[.、]\s*(.+?)\s*[（(]\s*(\d{4})\s*[）)]""")
         private val SEPARATOR_REGEX = Regex("""\s+[–—]\s+|\s+-\s+""")
 
+        private val TRACK_LINE_REGEX = Regex("""^\s*(\d{1,5})(?:\s*[、）]\s*|\s*[.)]\s+)(.+?)\s*$""")
+        private val TRAILING_RATING_REGEX = Regex("""\s+[★☆]\s*[\d.]+.*$""")
+        private val TRACK_SEPARATOR = Regex("""\s+[–—]\s+|\t+""")
+        private val HYPHEN = Regex("""\s+-\s+""")
+
         val EMPTY = ChartSortData("", emptyList(), emptyMap(), emptyMap())
 
         fun parse(name: String, text: String): ChartSortData {
             val parsed = ArrayList<ChartAlbumRank>(64)
-            for (raw in text.lineSequence()) {
+            for (raw in text.removePrefix("\uFEFF").lineSequence()) {
                 val line = raw.trim()
                 if (line.isEmpty() || line.startsWith("http", ignoreCase = true)) continue
-                val match = LINE_REGEX.find(line) ?: continue
-                val rank = match.groupValues[1].toIntOrNull() ?: continue
+                val dated = LINE_REGEX.find(line)
+                val match = dated ?: TRACK_LINE_REGEX.matchEntire(line) ?: continue
+                val rank = match.groupValues[1].toInt()
                 val head = match.groupValues[2].trim()
-                val year = match.groupValues[3].toIntOrNull() ?: 0
-                val parts = SEPARATOR_REGEX.split(head, limit = 2).map { it.trim() }
+                val year = dated?.groupValues?.get(3)?.toInt() ?: 0
+                val parts = if (dated != null) {
+                    SEPARATOR_REGEX.split(head, limit = 2)
+                } else {
+                    val body = head.replace(TRAILING_RATING_REGEX, "")
+                    val columns = TRACK_SEPARATOR.split(body, limit = 2)
+                    if (columns.size == 2) columns else HYPHEN.split(body, limit = 2)
+                }.map { it.trim() }
                 if (parts.size != 2) continue
                 val artist = parts[0]
                 val album = parts[1]
@@ -150,12 +255,6 @@ internal fun compareDiscTrack(a: LibraryBrowseItem, b: LibraryBrowseItem): Int {
     return ta.compareTo(tb)
 }
 
-/**
- * Orders tracks by an imported chart: charted albums first (ascending or
- * descending by album rank), tracks inside an album always by disc/track number,
- * and everything missing from the chart after them in the caller-provided
- * fallback order.
- */
 internal fun sortBrowseItemsByChart(
     items: List<LibraryBrowseItem>,
     chart: ChartSortData,
@@ -172,14 +271,21 @@ internal fun sortBrowseItemsByChart(
     fun fallbackOf(item: LibraryBrowseItem): Int =
         fallbackIndex[item] ?: Int.MAX_VALUE
 
-    val ranks = IdentityHashMap<LibraryBrowseItem, Int>(items.size)
+    val tracks = IdentityHashMap<LibraryBrowseItem, Int>()
+    val albums = IdentityHashMap<LibraryBrowseItem, Int>(items.size)
     val albumRankCache = HashMap<Pair<String, String>, Int>()
     for (item in items) {
         if (item.isGroup) continue
         val rank = albumRankCache.getOrPut(item.subtitle to item.album) {
             chart.rankFor(item.subtitle, item.album) ?: Int.MAX_VALUE
         }
-        if (rank != Int.MAX_VALUE) ranks[item] = rank
+        if (rank != Int.MAX_VALUE) albums[item] = rank
+        chart.rankForTrack(item.subtitle, item.title)?.let { tracks[item] = it }
+    }
+    val trackMode = tracks.values.toSet().size > albums.values.toSet().size
+    val ranks = if (trackMode) tracks else albums
+    if (!trackMode && chart.hasYearlessEntries) {
+        tracks.forEach { (item, rank) -> albums.putIfAbsent(item, rank) }
     }
 
     return items.sortedWith { a, b ->
@@ -191,7 +297,7 @@ internal fun sortBrowseItemsByChart(
         val cmp = when {
             ra != null && rb != null -> {
                 var c = if (descending) rb.compareTo(ra) else ra.compareTo(rb)
-                if (c == 0) c = compareDiscTrack(a, b)
+                if (!trackMode && c == 0) c = compareDiscTrack(a, b)
                 if (c == 0) c = fallbackOf(a).compareTo(fallbackOf(b))
                 c
             }
@@ -203,32 +309,293 @@ internal fun sortBrowseItemsByChart(
     }
 }
 
-/** Persists the last imported ranking TXT inside the host app's SharedPreferences. */
+data class ChartRecord(
+    val id: String,
+    val name: String,
+    val entryCount: Int,
+    val updatedAt: Long,
+    val contentHash: String
+)
+
+data class ChartIndexSnapshot(
+    val charts: List<ChartRecord> = emptyList(),
+    val bindings: Map<String, String> = emptyMap() // scopeKey -> chartId
+) {
+    fun chartById(id: String): ChartRecord? = charts.firstOrNull { it.id == id }
+    fun bindingCount(chartId: String): Int = bindings.values.count { it == chartId }
+    fun boundScopeKeysFor(chartId: String): Set<String> =
+        bindings.filterValues { it == chartId }.keys
+}
+
+data class ResolvedChartBinding(
+    val record: ChartRecord,
+    val boundScopeKey: String,
+    val isInherited: Boolean,
+    val inheritedFromTitle: String? = null
+)
+
+data class ChartImportTarget(
+    val scopeKey: String,
+    val scopeLabel: String,
+    val autoApplyMode: BrowseSortMode? = null
+)
+
+/** Version 1 uses a fixed field order, with arbitrary escaped strings as binding keys. */
+private object ChartIndexJson {
+    private fun quote(value: String) = buildString {
+        append('"')
+        for (c in value) when (c) {
+            '"', '\\' -> append('\\').append(c)
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (c < ' ') append("\\u").append(c.code.toString(16).padStart(4, '0')) else append(c)
+        }
+        append('"')
+    }
+
+    fun encode(snapshot: ChartIndexSnapshot): String = buildString {
+        append("""{"version":1,"charts":[""")
+        snapshot.charts.joinTo(this, ",") { c ->
+            """{"id":${quote(c.id)},"name":${quote(c.name)},"entryCount":${c.entryCount},"updatedAt":${c.updatedAt},"contentHash":${quote(c.contentHash)}}"""
+        }
+        append("""],"bindings":{""")
+        snapshot.bindings.entries.joinTo(this, ",") { (key, id) -> quote(key) + ":" + quote(id) }
+        append("}}")
+    }
+
+    class Reader(private val raw: String) {
+        private var pos = 0
+
+        private fun consume(c: Char): Boolean {
+            while (raw.getOrNull(pos)?.isWhitespace() == true) pos++
+            if (raw.getOrNull(pos) != c) return false
+            pos++
+            return true
+        }
+
+        private fun string(): String = buildString {
+            require(consume('"'))
+            while (true) {
+                val c = raw[pos++]
+                if (c == '"') break
+                require(c >= ' ')
+                if (c != '\\') append(c) else append(when (val escaped = raw[pos++]) {
+                    '\\', '/', '"' -> escaped
+                    'n' -> '\n'
+                    'r' -> '\r'
+                    't' -> '\t'
+                    'b' -> '\b'
+                    'f' -> '\u000c'
+                    'u' -> raw.substring(pos, pos + 4).toInt(16).toChar().also { pos += 4 }
+                    else -> error("Invalid JSON escape")
+                })
+            }
+        }
+
+        private fun field(name: String) {
+            require(string() == name && consume(':'))
+        }
+
+        private fun number(): Long {
+            consume('-')
+            val start = if (raw.getOrNull(pos - 1) == '-') pos - 1 else pos
+            while (raw.getOrNull(pos)?.isDigit() == true) pos++
+            return raw.substring(start, pos).toLong()
+        }
+
+        fun read(): ChartIndexSnapshot {
+            require(consume('{'))
+            field("version")
+            require(number() == 1L && consume(','))
+            field("charts")
+            require(consume('['))
+            val charts = mutableListOf<ChartRecord>()
+            val ids = hashSetOf<String>()
+            if (!consume(']')) {
+                do {
+                    require(consume('{'))
+                    field("id")
+                    val id = string()
+                    require(id.matches(Regex("[a-zA-Z0-9_-]+")) && ids.add(id) && consume(','))
+                    field("name")
+                    val name = string()
+                    require(consume(','))
+                    field("entryCount")
+                    val count = number()
+                    require(count in 1..Int.MAX_VALUE.toLong() && consume(','))
+                    field("updatedAt")
+                    val updated = number()
+                    require(consume(','))
+                    field("contentHash")
+                    charts.add(ChartRecord(id, name, count.toInt(), updated, string()))
+                    require(consume('}'))
+                } while (consume(','))
+                require(consume(']'))
+            }
+            require(consume(','))
+            field("bindings")
+            require(consume('{'))
+            val bindings = linkedMapOf<String, String>()
+            if (!consume('}')) {
+                do {
+                    val key = string()
+                    require(consume(':'))
+                    val id = string()
+                    if (id in ids) bindings[key] = id
+                } while (consume(','))
+                require(consume('}'))
+            }
+            require(consume('}') && raw.substring(pos).isBlank())
+            return ChartIndexSnapshot(charts, bindings)
+        }
+    }
+}
+
+internal class ChartRepository(private val baseDir: File) {
+    companion object {
+        const val MAX_CHART_FILE_BYTES = 4 * 1024 * 1024
+        private const val INDEX_FILE = "index.json"
+    }
+
+    private val lock = Any()
+    @Volatile private var snapshotCache: ChartIndexSnapshot? = null
+    private val parsedCache = HashMap<String, ChartSortData>()
+    private val index = File(baseDir, INDEX_FILE)
+    private fun chartFile(id: String) = File(baseDir, "chart_$id.txt")
+
+    private fun writeFileAtomically(target: File, content: String) {
+        baseDir.mkdirs()
+        val tmp = File(baseDir, target.name + ".tmp." + System.nanoTime())
+        try {
+            FileOutputStream(tmp).use {
+                it.write(content.toByteArray(Charsets.UTF_8))
+                it.fd.sync()
+            }
+            if (!tmp.renameTo(target)) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    fun indexFileExists() = index.isFile
+    fun peekSnapshot() = snapshotCache ?: ChartIndexSnapshot()
+    fun peekParsedChart(chartId: String) = synchronized(lock) { parsedCache[chartId] }
+
+    fun loadIndex(): ChartIndexSnapshot = synchronized(lock) {
+        val snapshot = runCatching { ChartIndexJson.Reader(index.readText()).read() }
+            .getOrDefault(ChartIndexSnapshot())
+        parsedCache.clear()
+        snapshotCache = snapshot
+        snapshot
+    }
+
+    private fun current() = snapshotCache ?: loadIndex()
+
+    private fun save(snapshot: ChartIndexSnapshot) {
+        writeFileAtomically(index, ChartIndexJson.encode(snapshot))
+        snapshotCache = snapshot
+    }
+
+    fun importAndBind(
+        scopeKey: String, displayName: String, rawText: String, nowMs: Long = System.currentTimeMillis()
+    ): Pair<ChartRecord, ChartSortData>? {
+        val parsed = ChartSortData.parse(displayName, rawText)
+        if (parsed.isEmpty) return null
+        val hash = MessageDigest.getInstance("SHA-256").digest(rawText.toByteArray())
+            .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+        return synchronized(lock) {
+            val snap = current()
+            val existing = snap.charts.find { it.contentHash == hash }
+            val id = existing?.id ?: "c_${nowMs}_${hash.take(8)}"
+            check(existing != null || snap.chartById(id) == null)
+            val record = ChartRecord(id, displayName, parsed.entries.size, nowMs, hash)
+            val file = chartFile(id)
+            if (existing == null || !file.isFile) writeFileAtomically(file, rawText)
+            val charts = snap.charts.filterNot { it.id == id } + record
+            save(ChartIndexSnapshot(charts, snap.bindings + (scopeKey to id)))
+            parsedCache[id] = parsed
+            record to parsed
+        }
+    }
+
+    fun bindExisting(scopeKey: String, chartId: String): ChartRecord? = synchronized(lock) {
+        val snap = current()
+        val record = snap.chartById(chartId) ?: return null
+        save(snap.copy(bindings = snap.bindings + (scopeKey to chartId)))
+        record
+    }
+
+    fun unbind(scopeKey: String): Boolean = synchronized(lock) {
+        val snap = current()
+        if (scopeKey !in snap.bindings) return false
+        save(snap.copy(bindings = snap.bindings - scopeKey))
+        true
+    }
+
+    fun deleteChart(chartId: String): Boolean = synchronized(lock) {
+        val snap = current()
+        val record = snap.chartById(chartId) ?: return false
+        save(ChartIndexSnapshot(snap.charts - record, snap.bindings.filterValues { it != chartId }))
+        chartFile(chartId).delete()
+        parsedCache.remove(chartId)
+        true
+    }
+
+    fun loadChartData(chartId: String): ChartSortData? = synchronized(lock) {
+        parsedCache[chartId]?.let { return it }
+        val record = current().chartById(chartId) ?: return null
+        val text = runCatching { chartFile(chartId).readText() }.getOrNull() ?: return null
+        ChartSortData.parse(record.name, text).takeUnless { it.isEmpty }?.also { parsedCache[chartId] = it }
+    }
+
+    fun resolveBindingForStack(tab: QueueTab, levelsBottomToTop: List<BrowseLevel>): ResolvedChartBinding? {
+        val snap = peekSnapshot()
+        fun record(key: String) = snap.bindings[key]?.let(snap::chartById)
+        val global = ChartBindingScope.GLOBAL_KEY
+        if (levelsBottomToTop.isEmpty()) return record(global)?.let { ResolvedChartBinding(it, global, false) }
+        for (i in levelsBottomToTop.indices.reversed()) {
+            val level = levelsBottomToTop[i]
+            val inherited = i != levelsBottomToTop.lastIndex
+            if (inherited && level.path.isNullOrBlank()) break
+            val key = ChartBindingScope.forLevel(tab, level)
+            val bound = record(key) ?: continue
+            return ResolvedChartBinding(bound, key, inherited, level.title.takeIf { inherited })
+        }
+        return null
+    }
+}
+
 class ChartRankStore(context: Context) {
-    private val prefs = (context.applicationContext ?: context)
-        .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext ?: context
+    private val repo = ChartRepository(File(appContext.noBackupFilesDir ?: appContext.filesDir, "nlh-charts"))
 
-    fun load(): ChartSortData? {
-        val text = prefs.getString(KEY_TEXT, null) ?: return null
-        if (text.isBlank()) return null
-        val name = prefs.getString(KEY_NAME, "") ?: ""
-        val data = ChartSortData.parse(name, text)
-        return data.takeUnless { it.isEmpty }
+    fun ensureMigratedAndLoad(): ChartIndexSnapshot {
+        if (repo.indexFileExists()) return repo.loadIndex()
+        val prefs = appContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("migrated_v1", false)) {
+            val text = prefs.getString(KEY_TEXT, null)
+            val name = prefs.getString(KEY_NAME, null).orEmpty().ifBlank { "已导入榜单" }
+            if (!text.isNullOrBlank() && repo.importAndBind(ChartBindingScope.GLOBAL_KEY, name, text) != null) {
+                prefs.edit().remove(KEY_TEXT).remove(KEY_NAME).putBoolean("migrated_v1", true).apply()
+            }
+        }
+        return repo.loadIndex()
     }
 
-    fun save(name: String, text: String) {
-        prefs.edit()
-            .putString(KEY_NAME, name)
-            .putString(KEY_TEXT, text)
-            .apply()
-    }
-
-    fun clear() {
-        prefs.edit()
-            .remove(KEY_NAME)
-            .remove(KEY_TEXT)
-            .apply()
-    }
+    fun peekSnapshot() = repo.peekSnapshot()
+    fun peekParsedChart(id: String) = repo.peekParsedChart(id)
+    fun loadIndex() = repo.loadIndex()
+    fun importAndBind(scopeKey: String, displayName: String, rawText: String, nowMs: Long = System.currentTimeMillis()) =
+        repo.importAndBind(scopeKey, displayName, rawText, nowMs)
+    fun bindExisting(scopeKey: String, chartId: String) = repo.bindExisting(scopeKey, chartId)
+    fun unbind(scopeKey: String) = repo.unbind(scopeKey)
+    fun deleteChart(chartId: String) = repo.deleteChart(chartId)
+    fun loadChartData(chartId: String) = repo.loadChartData(chartId)
+    fun resolveBindingForStack(tab: QueueTab, levelsBottomToTop: List<BrowseLevel>) =
+        repo.resolveBindingForStack(tab, levelsBottomToTop)
 
     companion object {
         private const val PREF_NAME = "neutron_chart_sort_prefs"

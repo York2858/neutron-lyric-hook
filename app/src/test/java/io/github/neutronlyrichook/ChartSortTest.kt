@@ -172,4 +172,159 @@ class ChartSortTest {
             "1. A – B (2000)".toByteArray(Charsets.UTF_8)
         assertEquals("1. A – B (2000)", ChartRankStore.decodeText(bytes))
     }
+
+    @Test
+    fun canonicalScopeUsesSignedGuidAndStableContainerIdentity() {
+        val tab = QueueTab.PLAYLISTS
+        val path = "TYPE:4,GUID:11|TYPE:2,GUID:4294967295,POS:7"
+        val group = LibraryBrowseItem(true, "A", browsePath = path, containerType = 2, containerGuid = -1)
+        assertEquals(2 to 4294967295L, ChartBindingScope.parseTypeGuidFromPath(path))
+        assertEquals("container:2:-1", ChartBindingScope.forGroup(tab, group))
+        assertEquals(ChartBindingScope.forGroup(tab, group), ChartBindingScope.forLevel(tab, BrowseLevel("A", path)))
+        assertEquals("bpm:$path", ChartBindingScope.forGroup(QueueTab.BPM, group))
+        for (type in listOf(6, 19, 20, 27)) {
+            assertEquals("container:$type:0", ChartBindingScope.canonicalScopeKey(tab, path, type, 123))
+        }
+        assertEquals("path:A|TYPE:2,GUID:0", ChartBindingScope.canonicalScopeKey(tab, "A,POS:1|TYPE:2,GUID:0,POS:2"))
+        assertEquals("global", ChartBindingScope.forLevel(tab, BrowseLevel("root", null, listOf(group))))
+    }
+
+    @Test
+    fun mixedChartAcceptsBomRatingsTabsAndReversedSongs() {
+        val chart = ChartSortData.parse("mixed", "\uFEFF1. Lady Gaga - Poker Face ★4.5\r\n" +
+            "2、晴天 - 周杰伦\r\n3.14 stray - line\n4. 说明行\n5) A\tB\n6. X – Y (2001)")
+        assertEquals(listOf(1, 2, 5, 6), chart.entries.map { it.rank })
+        assertEquals(listOf(0, 0, 0, 2001), chart.entries.map { it.year })
+        assertEquals("Poker Face", chart.entries.first().album)
+        assertEquals(2, chart.rankForTrack("周杰伦", "晴天"))
+        assertEquals(5, chart.rankForTrack("A", "B"))
+        assertTrue(chart.hasYearlessEntries)
+    }
+
+    @Test
+    fun exactSongWinsOverReversedAndStrippedMatchesAndAmbiguousTitlesAreIgnored() {
+        val chart = ChartSortData.parse("songs", "1. Song - Singer\n2. Singer - Song\n" +
+            "3. Singer - Song (Live)\n4. Other - Song\n5. Artist - Title [Remix]")
+        assertEquals(2, chart.rankForTrack("Singer", "Song"))
+        assertEquals(3, chart.rankForTrack("Singer", "Song (Live)"))
+        assertEquals(5, chart.rankForTrack("Artist", "Title (feat. Guest) [2020]"))
+        assertEquals(null, chart.rankForTrack("Unknown", "Song"))
+        assertEquals(5, chart.rankForTrack("Unknown", "Title [Remix]"))
+    }
+
+    @Test
+    fun songChartNeverPromotesUnlistedAlbumMates() {
+        val chart = ChartSortData.parse("hits", "1. Michael Jackson - Thriller (1982)\n2. Gaga - Poker Face")
+        val billie = track("Billie Jean", "Michael Jackson", "Thriller", 1)
+        val thriller = track("Thriller", "Michael Jackson", "Thriller", 2)
+        val poker = track("Poker Face", "Gaga", "The Fame")
+        val items = listOf(billie, poker, thriller)
+        assertEquals(listOf(thriller, poker, billie), sortBrowseItemsByChart(items, chart, false, items))
+        assertEquals(listOf(poker, thriller, billie), sortBrowseItemsByChart(items, chart, true, items))
+        val album = ChartSortData.parse("album", "1. Michael Jackson - Thriller (1982)")
+        assertEquals(listOf(billie, thriller, poker), sortBrowseItemsByChart(items, album, false, items.reversed()))
+    }
+
+    private fun withCharts(test: (java.io.File, ChartRepository) -> Unit) {
+        val dir = java.nio.file.Files.createTempDirectory("chart-test").toFile()
+        try {
+            test(dir, ChartRepository(dir))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun repositoryRestartsDeduplicatesAndDeletesAllReferences() = withCharts { dir, repo ->
+        val key = "A\"\\\n\r\t\u0001"
+        val a = repo.importAndBind(key, key, "1. Artist - Title", 1)!!.first
+        val b = repo.importAndBind("B", "B", "1. X - Y", 2)!!.first
+        val copy = repo.importAndBind("C", key, "1. Artist - Title", 3)!!.first
+        assertEquals(a.id, copy.id)
+        assertEquals(64, copy.contentHash.length)
+        assertEquals(2, repo.peekSnapshot().charts.size)
+        val restarted = ChartRepository(dir)
+        assertEquals(repo.peekSnapshot(), restarted.loadIndex())
+        assertEquals(1, restarted.loadChartData(a.id)?.rankForTrack("Artist", "Title"))
+        assertTrue(restarted.unbind(key))
+        assertEquals(b.id, restarted.peekSnapshot().bindings["B"])
+        assertTrue(dir.resolve("chart_" + a.id + ".txt").isFile)
+        assertEquals(copy, restarted.bindExisting("D", a.id))
+        assertEquals(2, restarted.peekSnapshot().bindingCount(a.id))
+        assertTrue(restarted.deleteChart(a.id))
+        assertEquals(null, restarted.peekParsedChart(a.id))
+        assertTrue(!dir.resolve("chart_" + a.id + ".txt").exists())
+        assertEquals(mapOf("B" to b.id), ChartRepository(dir).loadIndex().bindings)
+        assertTrue(dir.listFiles()!!.none { ".tmp." in it.name })
+    }
+
+    @Test
+    fun invalidIndexAndFailedIndexWriteDoNotPublishBindings() = withCharts { dir, repo ->
+        val file = dir.resolve("index.json")
+        file.writeText("""{"version":1,"charts":[],"bindings":{"missing":"bad"}}""")
+        assertTrue(repo.loadIndex().bindings.isEmpty())
+        file.writeText("{broken")
+        assertEquals(ChartIndexSnapshot(), repo.loadIndex())
+        assertTrue(file.delete() && file.mkdir())
+        file.resolve("block").writeText("keep")
+        assertTrue(runCatching { repo.importAndBind("A", "A", "1. X - Y") }.isFailure)
+        assertEquals(ChartIndexSnapshot(), repo.peekSnapshot())
+        assertTrue(dir.listFiles()!!.none { ".tmp." in it.name })
+    }
+
+    @Test
+    fun stackInheritanceStopsBeforeGlobalAndChildOverridesParent() = withCharts { _, repo ->
+        val tab = QueueTab.PLAYLISTS
+        val root = BrowseLevel("root", null)
+        val parent = BrowseLevel("Folder", "A")
+        val child = BrowseLevel("List", "B")
+        val global = repo.importAndBind("global", "G", "1. G - X")!!.first
+        fun resolve(vararg levels: BrowseLevel) = repo.resolveBindingForStack(tab, levels.toList())
+        assertEquals(global, resolve()?.record)
+        assertEquals(global, resolve(root)?.record)
+        assertEquals(null, resolve(root, parent))
+        val own = repo.importAndBind("path:A", "A", "1. A - X")!!.first
+        assertEquals(ResolvedChartBinding(own, "path:A", true, "Folder"), resolve(root, parent, child))
+        repo.bindExisting("path:B", global.id)
+        assertEquals(ResolvedChartBinding(global, "path:B", false), resolve(root, parent, child))
+        assertEquals(own, resolve(root, parent)?.record)
+    }
+
+    @Test
+    fun scopeModesRoundTripResolveAndEvictLeastRecentlyUpdated() {
+        val key = "path:A|:,=\n+%目录"
+        val codec = ScopeSortModeCodec
+        val modes = codec.decode(codec.encode(linkedMapOf(key to BrowseSortMode.CHART_ASC, "B" to BrowseSortMode.CHART_DESC)))
+        fun effective(scope: String, bound: Boolean, tracks: Boolean = true) = codec.resolveEffectiveMode(
+            QueueTab.PLAYLISTS, scope, modes[scope], BrowseSortMode.CHART_DESC, BrowseSortMode.TITLE_ASC, bound, tracks
+        )
+        assertEquals(BrowseSortMode.CHART_ASC, effective(key, true))
+        assertEquals(BrowseSortMode.CHART_DESC, effective("B", true))
+        assertEquals(BrowseSortMode.TITLE_ASC, effective("C", false))
+        assertEquals(BrowseSortMode.NEUTRON_DEFAULT, effective(key, true, false))
+        codec.putBounded(modes, key, BrowseSortMode.CHART_ASC)
+        repeat(199) { codec.putBounded(modes, it.toString(), BrowseSortMode.TITLE_DESC) }
+        assertEquals(200, modes.size)
+        assertTrue(key in modes && "B" !in modes)
+    }
+
+    @Test
+    fun artistNameDoesNotFalseMatchUnrelatedTrackTitle() {
+        val chart = ChartSortData.parse("tracks", "1. Uru - Kamihitoe\n2、晴天 - 周杰伦")
+        assertEquals(1, chart.rankForTrack("Uru", "Kamihitoe"))
+        assertEquals(2, chart.rankForTrack("周杰伦", "晴天"))
+        // An unrelated song whose title happens to equal another chart entry's artist name must NOT match.
+        assertEquals(null, chart.rankForTrack("Amanati", "Uru"))
+        assertEquals(null, chart.rankForTrack("Other Artist", "晴天"))
+    }
+
+    @Test
+    fun nestedSemicolonPathUsesLeafSegmentGuid() {
+        val nested = "TOP:8,ITR:0,POS:0|TYPE:9,GUID:111;TYPE:9,GUID:222"
+        assertEquals(9 to 222L, ChartBindingScope.parseTypeGuidFromPath(nested))
+        assertEquals(
+            "container:9:222",
+            ChartBindingScope.canonicalScopeKey(QueueTab.PLAYLISTS, nested)
+        )
+    }
 }

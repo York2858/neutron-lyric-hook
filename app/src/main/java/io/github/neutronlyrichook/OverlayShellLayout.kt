@@ -11,7 +11,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.min
 
-internal enum class NowPlayingPage { COVER, LYRICS, QUEUE }
+internal enum class NowPlayingPage { COVER, LYRICS, SEARCH, QUEUE }
 
 internal class OverlayShellLayout(
     private val activity: Activity,
@@ -28,6 +28,8 @@ internal class OverlayShellLayout(
         fun onPortraitLayout(height: Int)
         fun openPage(page: NowPlayingPage)
         fun openMenu()
+        fun openAlbumDetail(album: String, artist: String)
+        fun openArtistDetail(artist: String)
         fun revealPortraitChrome()
         fun openSystemMediaOutput()
         fun closeNeutronLyricsAndDismiss()
@@ -171,9 +173,12 @@ internal class OverlayShellLayout(
         }.apply {
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
-        val btnFooterCast = makeIconButton("ic_nowplaying_fullscreen_cast", 28f, 28f) {
-            actions.revealPortraitChrome()
-            actions.openSystemMediaOutput()
+        val btnFooterSearch = makeIconButton("ic_nowplaying_search", 28f, 28f) {
+            if (actions.currentPage == NowPlayingPage.SEARCH) {
+                actions.openPage(NowPlayingPage.COVER)
+            } else {
+                actions.openPage(NowPlayingPage.SEARCH)
+            }
         }.apply {
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
@@ -187,7 +192,7 @@ internal class OverlayShellLayout(
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         footerRow.addView(btnFooterLyrics, LinearLayout.LayoutParams(dp(60), dp(60)).apply { marginEnd = dp(43) })
-        footerRow.addView(btnFooterCast, LinearLayout.LayoutParams(dp(60), dp(60)))
+        footerRow.addView(btnFooterSearch, LinearLayout.LayoutParams(dp(60), dp(60)))
         footerRow.addView(btnFooterQueue, LinearLayout.LayoutParams(dp(60), dp(60)).apply { marginStart = dp(43) })
         controlsBody.addView(footerRow)
         chromeBox.addView(controlsBody)
@@ -212,12 +217,12 @@ internal class OverlayShellLayout(
                 onTitle = { LyricoLauncher.openSongTags(activity, actions.snapshot) },
                 onAlbum = {
                     if (actions.snapshot.album.isNotBlank()) {
-                        LyricoLauncher.openAlbumPage(activity, actions.snapshot)
+                        actions.openAlbumDetail(actions.snapshot.album, actions.snapshot.artist)
                     }
                 },
                 onArtist = {
                     if (actions.snapshot.artist.isNotBlank()) {
-                        LyricoLauncher.openArtistPage(activity, actions.snapshot)
+                        actions.openArtistDetail(actions.snapshot.artist)
                     }
                 }
             )
@@ -338,7 +343,7 @@ internal class OverlayShellLayout(
             btnPlayPause = btnPlayPause,
             btnNext = btnNext,
             footerLyricsBtn = btnFooterLyrics,
-            footerAirplayBtn = btnFooterCast,
+            footerSearchBtn = btnFooterSearch,
             footerQueueBtn = btnFooterQueue
         )
     }
@@ -405,12 +410,12 @@ internal class OverlayShellLayout(
                 onTitle = { LyricoLauncher.openSongTags(activity, actions.snapshot) },
                 onAlbum = {
                     if (actions.snapshot.album.isNotBlank()) {
-                        LyricoLauncher.openAlbumPage(activity, actions.snapshot)
+                        actions.openAlbumDetail(actions.snapshot.album, actions.snapshot.artist)
                     }
                 },
                 onArtist = {
                     if (actions.snapshot.artist.isNotBlank()) {
-                        LyricoLauncher.openArtistPage(activity, actions.snapshot)
+                        actions.openArtistDetail(actions.snapshot.artist)
                     }
                 }
             )
@@ -496,8 +501,12 @@ internal class OverlayShellLayout(
                 actions.openPage(NowPlayingPage.LYRICS)
             }
         }
-        val btnFooterCast = makeIconButton("ic_nowplaying_fullscreen_cast", 28f, 28f) {
-            actions.openSystemMediaOutput()
+        val btnFooterSearch = makeIconButton("ic_nowplaying_search", 28f, 28f) {
+            if (actions.currentPage == NowPlayingPage.SEARCH) {
+                actions.openPage(NowPlayingPage.COVER)
+            } else {
+                actions.openPage(NowPlayingPage.SEARCH)
+            }
         }
         val btnFooterQueue = makeIconButton("ic_nowplaying_queue", 28f, 28f) {
             if (actions.currentPage == NowPlayingPage.QUEUE) {
@@ -507,7 +516,7 @@ internal class OverlayShellLayout(
             }
         }
         footerRow.addView(btnFooterLyrics, LinearLayout.LayoutParams(0, dp(58), 1f))
-        footerRow.addView(btnFooterCast, LinearLayout.LayoutParams(0, dp(58), 1f))
+        footerRow.addView(btnFooterSearch, LinearLayout.LayoutParams(0, dp(58), 1f))
         footerRow.addView(btnFooterQueue, LinearLayout.LayoutParams(0, dp(58), 1f))
         leftCol.addView(footerRow)
 
@@ -564,7 +573,7 @@ internal class OverlayShellLayout(
             btnPlayPause = btnPlayPause,
             btnNext = btnNext,
             footerLyricsBtn = btnFooterLyrics,
-            footerAirplayBtn = btnFooterCast,
+            footerSearchBtn = btnFooterSearch,
             footerQueueBtn = btnFooterQueue
         )
     }
@@ -690,7 +699,7 @@ internal class OverlayShellViews(
     val btnPlayPause: HalcyonVectorIconView,
     val btnNext: HalcyonVectorIconView,
     val footerLyricsBtn: HalcyonVectorIconView,
-    val footerAirplayBtn: HalcyonVectorIconView,
+    val footerSearchBtn: HalcyonVectorIconView,
     val footerQueueBtn: HalcyonVectorIconView
 )
 

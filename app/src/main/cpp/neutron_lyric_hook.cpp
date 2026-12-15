@@ -1,20 +1,28 @@
 #include <algorithm>
 #include <android/log.h>
 #include <atomic>
+#include <string_view>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <functional>
 #include <jni.h>
 #include <link.h>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <random>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,7 +38,9 @@ JavaVM* g_jvm = nullptr;
 jclass g_hook_entry_cls = nullptr;
 jmethodID g_on_lyrics_state_mid = nullptr;
 jmethodID g_on_scan_progress_mid = nullptr;
+jmethodID g_on_meta_progress_mid = nullptr;
 std::atomic<bool> g_installed{false};
+std::atomic<bool> g_perf_hooks_ready{false};
 std::atomic<void*> g_active_widget{nullptr};
 
 using CtorFn = void (*)(void*, void*, void*);
@@ -181,13 +191,15 @@ bool installHook16(uintptr_t target, void* replacement, void** out_orig, uint32_
         return false;
     }
 
+    *out_orig = tramp;
+    std::atomic_thread_fence(std::memory_order_release);
+
     std::memcpy(reinterpret_cast<void*>(target), &jump_pair, sizeof(jump_pair));
     uintptr_t rep_addr = reinterpret_cast<uintptr_t>(replacement);
     std::memcpy(reinterpret_cast<void*>(target + 8), &rep_addr, sizeof(rep_addr));
     __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
     mprotect(reinterpret_cast<void*>(page_start), len, PROT_READ | PROT_EXEC);
 
-    *out_orig = tramp;
     return true;
 }
 
@@ -330,7 +342,7 @@ void installAnalysisObservers(uintptr_t base, const OffsetSet* offsets) {
                   reinterpret_cast<void**>(&g_orig_save_dsp), 0xd10183ff);
 }
 
-using RunSourceScanFn = void (*)(uint32_t, const void*, bool);
+using RunSourceScanFn = void (*)(uint32_t, const void*, uint32_t);
 using ReportScanCountsFn = void (*)(uint32_t, uint32_t, uint32_t, const void*);
 using RunSourceRefreshFn = bool (*)(uint32_t);
 RunSourceScanFn g_orig_run_source_scan = nullptr;
@@ -338,6 +350,8 @@ RunSourceRefreshFn g_orig_run_source_refresh = nullptr;
 ReportScanCountsFn g_orig_report_scan_counts = nullptr;
 std::mutex g_scan_mutex;
 std::unordered_set<uint32_t> g_pending_scan_sources;
+std::mutex g_pan115_sources_mutex;
+std::unordered_set<uint32_t> g_pan115_sources;
 bool g_incremental = false;
 jint g_changed_sources = 0;
 jint g_scan_total = 0;
@@ -345,6 +359,1087 @@ jint g_scan_completed = 0;
 jlong g_scan_audio_files = 0;
 std::chrono::steady_clock::time_point g_last_scan_update;
 thread_local uint32_t* g_active_source_audio_files = nullptr;
+thread_local std::chrono::steady_clock::time_point g_last_host_report{};
+
+// ---- Performance acceleration hooks for Neutron 2.30.1 arm64 ----
+struct NString {
+    const char* data;
+    uint32_t size;
+};
+
+struct PairHash {
+    template <typename A, typename B>
+    size_t operator()(const std::pair<A, B>& p) const noexcept {
+        uint64_t a = static_cast<uint64_t>(p.first);
+        uint64_t b = static_cast<uint64_t>(p.second);
+        a ^= b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2);
+        return static_cast<size_t>(a);
+    }
+};
+
+struct AlbumUpsertVal {
+    int64_t artist = 0;
+    std::string name;
+    std::string data;
+    bool operator==(const AlbumUpsertVal& o) const {
+        return artist == o.artist && name == o.name && data == o.data;
+    }
+};
+
+struct DirEntryNode {
+    DirEntryNode* next;
+    DirEntryNode* prev;
+    uint32_t flags;
+    const char* name;
+};
+
+struct OrphanTrackNode {
+    int64_t guid;
+    uint32_t refcount;
+    uint32_t pad;
+    int64_t cue_guid;
+    OrphanTrackNode* next;
+};
+
+struct OrphanExtNode {
+    int64_t guid;
+    uint32_t refcount;
+    uint32_t pad;
+    int64_t extra;
+    OrphanExtNode* next;
+};
+
+using OrphanCleanupFn = int (*)(void*, uint32_t, uint32_t);
+using HasEntity64Fn = bool (*)(void*, int64_t);
+using HasGenreFn = bool (*)(void*, uint32_t);
+using RemoveOrphansFn = int (*)(void*, uint32_t);
+using DeleteMusicDetailsFn = void (*)(void*, int64_t, uint32_t, uint32_t);
+using DeletePlistMusicFn = void (*)(void*, uint32_t, int64_t);
+using UpsertNamed64Fn = bool (*)(void*, int64_t, const NString*);
+using UpsertPair64Fn = bool (*)(void*, int64_t, int64_t);
+using UpsertAlbumFn = bool (*)(void*, int64_t, const NString*, int64_t, const NString*);
+using UpsertGenreFn = bool (*)(void*, uint32_t, const NString*);
+using ReadDirFn = int (*)(void*, const char* const*, uint32_t, int32_t);
+using OpenDecoderFn = void* (*)(const char* const*, uint32_t);
+
+OrphanCleanupFn g_orig_orphan_cleanup = nullptr;
+HasEntity64Fn g_orig_has_artist = nullptr;
+HasEntity64Fn g_orig_has_composer = nullptr;
+HasEntity64Fn g_orig_has_album = nullptr;
+HasGenreFn g_orig_has_genre = nullptr;
+RemoveOrphansFn g_orig_remove_orphans = nullptr;
+DeleteMusicDetailsFn g_orig_delete_music_details = nullptr;
+DeletePlistMusicFn g_orig_delete_plist_music = nullptr;
+UpsertNamed64Fn g_orig_upsert_artist = nullptr;
+UpsertPair64Fn g_orig_upsert_album_artist = nullptr;
+UpsertNamed64Fn g_orig_upsert_composer = nullptr;
+UpsertPair64Fn g_orig_upsert_album_composer = nullptr;
+UpsertAlbumFn g_orig_upsert_album = nullptr;
+UpsertGenreFn g_orig_upsert_genre = nullptr;
+ReadDirFn g_orig_read_dir = nullptr;
+OpenDecoderFn g_orig_open_decoder = nullptr;
+std::atomic<bool> g_sqlite_api_verified{false};
+std::atomic<bool> g_dir_helpers_verified{false};
+std::atomic<bool> g_sqlite_tuned{false};
+
+inline std::string readNString(const NString* s) {
+    if (!s || !s->data || s->size <= 1) return std::string();
+    return std::string(s->data, static_cast<size_t>(s->size - 1));
+}
+
+void closeAndDestroyDecoder(void* dec) {
+    if (!dec) return;
+    auto** vtbl = *reinterpret_cast<void***>(dec);
+    if (!vtbl) return;
+    reinterpret_cast<void (*)(void*)>(vtbl[0x68 / sizeof(void*)])(dec);
+    reinterpret_cast<void (*)(void*)>(vtbl[0x18 / sizeof(void*)])(dec);
+}
+
+bool execHostSql(uintptr_t base, void* handle, const char* sql, bool use_write) {
+    if (!base || !handle || !sql || !g_sqlite_api_verified.load(std::memory_order_acquire)) return false;
+    using ExecSqlFn = bool (*)(void*, const char*, bool, int*, void*);
+    return reinterpret_cast<ExecSqlFn>(base + 0x51aed0)(handle, sql, use_write, nullptr, nullptr);
+}
+
+template <typename Fn>
+bool queryHostSql(uintptr_t base, void* connection, const char* sql, Fn&& onRow) {
+    if (!base || !connection || !sql || !g_sqlite_api_verified.load(std::memory_order_acquire)) return false;
+    using QueryFn = void* (*)(void*, const char*);
+    using RowValidFn = bool (*)(void*);
+    using RowColFn = void* (*)(void*, uint32_t);
+    void* cursor = reinterpret_cast<QueryFn>(base + 0x51d240)(connection, sql);
+    if (!cursor) return false;
+    auto** vtbl = *reinterpret_cast<void***>(cursor);
+    auto isEof = reinterpret_cast<bool (*)(void*)>(vtbl[0x30 / sizeof(void*)]);
+    auto nextRow = reinterpret_cast<void* (*)(void*)>(vtbl[0x38 / sizeof(void*)]);
+    auto destroyCursor = reinterpret_cast<void (*)(void*)>(vtbl[0x18 / sizeof(void*)]);
+    auto rowValid = reinterpret_cast<RowValidFn>(base + 0x522548);
+    auto rowCol = reinterpret_cast<RowColFn>(base + 0x522568);
+    if (!isEof(cursor)) {
+        for (;;) {
+            void* row = nextRow(cursor);
+            if (!row || !rowValid(row)) break;
+            onRow(row, rowCol);
+        }
+    }
+    destroyCursor(cursor);
+    return true;
+}
+
+inline int64_t hostFieldInt64(uintptr_t base, void* field) {
+    return reinterpret_cast<int64_t (*)(void*)>(base + 0x51ef68)(field);
+}
+
+inline int32_t hostFieldInt32(uintptr_t base, void* field) {
+    return reinterpret_cast<int32_t (*)(void*)>(base + 0x51ef38)(field);
+}
+
+inline const char* hostFieldCStr(uintptr_t base, void* field) {
+    return reinterpret_cast<const char* (*)(void*)>(base + 0x51ef80)(field);
+}
+
+constexpr const char* kPan115PathPattern = "'http://127.0.0.1:[0-9]*/p115/*/r/*'";
+
+void* pan115Connection(uintptr_t base, void* db = nullptr) {
+    if (!base || !g_sqlite_api_verified.load(std::memory_order_acquire)) return nullptr;
+    if (!db) db = *reinterpret_cast<void* const*>(base + 0x194bf08);
+    auto handle = db ? *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(db) + 0x5d8) : nullptr;
+    return handle ? *reinterpret_cast<void* const*>(handle + 0x18) : nullptr;
+}
+
+bool isPan115Source(uintptr_t base, uint32_t source, void* db = nullptr) {
+    {
+        std::lock_guard<std::mutex> lock(g_pan115_sources_mutex);
+        if (g_pan115_sources.count(source)) return true;
+    }
+    auto connection = pan115Connection(base, db);
+    if (!connection) return false;
+    const std::string sql = "SELECT 1 FROM plist_directory_top_level WHERE plist=" + std::to_string(source) +
+        " AND path GLOB " + kPan115PathPattern + " LIMIT 1";
+    bool found = false;
+    queryHostSql(base, connection, sql.c_str(), [&](void*, auto) { found = true; });
+    return found;
+}
+
+bool isPan115Track(uintptr_t base, void* db, int64_t guid) {
+    auto connection = pan115Connection(base, db);
+    if (!connection) return false;
+    const std::string sql = "SELECT 1 FROM plist_music_details m JOIN plist_directory d ON d.guid=m.loc"
+        " WHERE m.guid=" + std::to_string(guid) + " AND d.path GLOB " + kPan115PathPattern + " LIMIT 1";
+    bool found = false;
+    queryHostSql(base, connection, sql.c_str(), [&](void*, auto) { found = true; });
+    return found;
+}
+
+void tuneSqliteForBulkOp(uintptr_t base) {
+    if (!base || !g_sqlite_api_verified.load(std::memory_order_acquire)) return;
+    if (g_sqlite_tuned.load(std::memory_order_acquire)) return;
+    auto db = *reinterpret_cast<uint8_t* const*>(base + 0x194bf08);
+    auto handle = db ? *reinterpret_cast<void* const*>(db + 0x5d8) : nullptr;
+    auto connection = handle ? *reinterpret_cast<void* const*>(reinterpret_cast<uint8_t*>(handle) + 0x18) : nullptr;
+    if (!connection) return;
+    auto thread = reinterpret_cast<uintptr_t (*)()>(base + 0x14a7288)();
+    auto batch = reinterpret_cast<uint8_t* (*)(void*, uintptr_t)>(base + 0x51cb60)(connection, thread);
+    if (batch && *reinterpret_cast<int*>(batch + 8) != 0) return; // avoid queuing PRAGMA inside an open batch
+    execHostSql(base, handle, "PRAGMA cache_size = -16384", true);
+    execHostSql(base, handle, "PRAGMA temp_store = MEMORY", true);
+    execHostSql(base, handle, "PRAGMA cache_size = -16384", false);
+    execHostSql(base, handle, "PRAGMA temp_store = MEMORY", false);
+    g_sqlite_tuned.store(true, std::memory_order_release);
+}
+
+// Persistent lazy native worker pool for parallel stat and audio file decoding.
+class NativeWorkerPool {
+public:
+    static NativeWorkerPool& instance() {
+        static NativeWorkerPool pool;
+        return pool;
+    }
+
+    void submit(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ensureStartedLocked();
+            queue_.push_back(std::move(task));
+        }
+        cv_.notify_one();
+    }
+
+    size_t threadCount() const { return kThreads; }
+
+private:
+    static constexpr size_t kThreads = 6;
+
+    void ensureStartedLocked() {
+        if (started_) return;
+        started_ = true;
+        workers_.reserve(kThreads);
+        for (size_t i = 0; i < kThreads; ++i) {
+            workers_.emplace_back([this]() { run(); });
+            workers_.back().detach();
+        }
+    }
+
+    void run() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return !queue_.empty(); });
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            if (task) task();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::vector<std::thread> workers_;
+    bool started_ = false;
+};
+
+struct OrphanLookupCache {
+    bool loaded = false;
+    bool valid = false;
+    void* db = nullptr;
+    std::unordered_set<int64_t> artists;
+    std::unordered_set<int64_t> composers;
+    std::unordered_set<int64_t> albums;
+    std::unordered_set<int32_t> genres;
+};
+
+struct ScanWriteContext {
+    uint32_t source = 0;
+    bool skip_missing_deletes = false;
+    bool dedup_entities = true;
+    bool existing_loaded = false;
+    bool existing_valid = false;
+    std::unordered_set<int64_t> existing_details;
+    std::unordered_set<int64_t> existing_plist_music;
+    std::unordered_map<int64_t, std::string> seen_artists;
+    std::unordered_map<int64_t, std::string> seen_composers;
+    std::unordered_map<uint32_t, std::string> seen_genres;
+    std::unordered_set<std::pair<int64_t, int64_t>, PairHash> seen_album_artists;
+    std::unordered_set<std::pair<int64_t, int64_t>, PairHash> seen_album_composers;
+    std::unordered_map<int64_t, AlbumUpsertVal> seen_albums;
+};
+
+struct PrefetchEntry {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    uint32_t flags = 0;
+    void* decoder = nullptr;
+};
+
+struct ScanPrefetchContext {
+    static constexpr size_t kMaxInFlight = 20;
+    uintptr_t base = 0;
+    bool incremental = false;
+    std::atomic<bool> cancelled{false};
+    std::atomic<uint32_t> observed_flags{0x0au};
+    std::unordered_set<int64_t> existing_guids;
+    std::mutex mu;
+    std::condition_variable drain_cv;
+    std::deque<std::string> pending_paths;
+    std::unordered_map<std::string, std::shared_ptr<PrefetchEntry>> entries;
+    size_t active_workers = 0;
+
+    void enqueueBatch(std::vector<std::string>&& paths) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& p : paths) {
+            if (entries.find(p) == entries.end()) {
+                pending_paths.push_back(std::move(p));
+            }
+        }
+        pumpLocked();
+    }
+
+    void pumpLocked() {
+        if (cancelled.load(std::memory_order_acquire) || !g_orig_open_decoder) return;
+        while (entries.size() < kMaxInFlight && !pending_paths.empty()) {
+            std::string path = std::move(pending_paths.front());
+            pending_paths.pop_front();
+            if (entries.find(path) != entries.end()) continue;
+            auto entry = std::make_shared<PrefetchEntry>();
+            uint32_t flags = observed_flags.load(std::memory_order_acquire);
+            entry->flags = flags;
+            entries.emplace(path, entry);
+            ++active_workers;
+            uintptr_t b = base;
+            NativeWorkerPool::instance().submit([this, b, path = std::move(path), flags, entry]() {
+                void* dec = nullptr;
+                if (!cancelled.load(std::memory_order_acquire)) {
+                    const char* empty = *reinterpret_cast<const char* const*>(b + 0x193dde8) + 24;
+                    const char* cow = empty;
+                    auto assign = reinterpret_cast<void* (*)(const char**, const char*, size_t)>(b + 0x12f4344);
+                    auto release = reinterpret_cast<void* (*)(const char**, const char* const*)>(b + 0x12f4b5c);
+                    assign(&cow, path.data(), path.size());
+                    dec = g_orig_open_decoder(&cow, flags);
+                    release(&cow, &empty);
+                }
+                {
+                    std::lock_guard<std::mutex> elk(entry->mu);
+                    entry->decoder = dec;
+                    entry->done = true;
+                }
+                entry->cv.notify_all();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    --active_workers;
+                    if (active_workers == 0) drain_cv.notify_all();
+                }
+            });
+        }
+    }
+
+    bool tryTake(const std::string& path, uint32_t flags, void** out_decoder) {
+        observed_flags.store(flags, std::memory_order_release);
+        std::shared_ptr<PrefetchEntry> entry;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = entries.find(path);
+            if (it == entries.end()) {
+                pumpLocked();
+                return false;
+            }
+            entry = std::move(it->second);
+            entries.erase(it);
+            pumpLocked();
+        }
+        void* dec = nullptr;
+        uint32_t entry_flags = 0;
+        {
+            std::unique_lock<std::mutex> elk(entry->mu);
+            entry->cv.wait(elk, [&]() { return entry->done; });
+            dec = entry->decoder;
+            entry_flags = entry->flags;
+            entry->decoder = nullptr;
+        }
+        if (entry_flags != flags) {
+            closeAndDestroyDecoder(dec);
+            return false;
+        }
+        *out_decoder = dec;
+        return true;
+    }
+
+    ~ScanPrefetchContext() {
+        cancelled.store(true, std::memory_order_release);
+        std::unordered_map<std::string, std::shared_ptr<PrefetchEntry>> leftovers;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            pending_paths.clear();
+            drain_cv.wait(lk, [&]() { return active_workers == 0; });
+            leftovers.swap(entries);
+        }
+        for (auto& kv : leftovers) {
+            if (kv.second && kv.second->decoder) {
+                closeAndDestroyDecoder(kv.second->decoder);
+                kv.second->decoder = nullptr;
+            }
+        }
+    }
+};
+
+struct CachedDirEntry {
+    std::string name;
+    uint32_t flags = 0;
+};
+
+struct CachedDir {
+    bool open_failed = false;
+    bool has_nomedia = false;
+    std::vector<CachedDirEntry> entries;
+};
+
+struct DirTreeCache {
+    static constexpr size_t kMaxDirs = 60000;
+    static constexpr int kMaxDepth = 48;
+
+    bool valid = false;
+    std::unordered_map<std::string, CachedDir> dirs;
+
+    static std::string normalizeDir(const char* raw, size_t len) {
+        while (len > 1 && raw[len - 1] == '/') --len;
+        return std::string(raw, len);
+    }
+
+    static void scanOneDir(
+            const std::string& dir_path,
+            CachedDir& out_dir,
+            std::vector<std::pair<std::string, bool>>& out_subdirs,
+            std::vector<std::pair<uint64_t, uint64_t>>& out_special_dev_ino) {
+        DIR* d = opendir(dir_path.c_str());
+        if (!d) {
+            out_dir.open_failed = true;
+            return;
+        }
+        const bool is_root = (dir_path.size() == 1 && dir_path[0] == '/');
+        while (struct dirent* e = readdir(d)) {
+            const char* name = e->d_name;
+            if (!name || !*name) continue;
+            uint32_t flags = 0;
+            bool is_dir = false;
+            bool via_stat = false;
+            uint64_t dev = 0;
+            uint64_t ino = 0;
+            if (e->d_type == DT_DIR) {
+                flags = 0x10u;
+                is_dir = true;
+            } else if (e->d_type == DT_REG) {
+                flags = 0x08u;
+                is_dir = false;
+            } else {
+                std::string full;
+                full.reserve(dir_path.size() + 1 + std::strlen(name));
+                full.append(dir_path);
+                if (!is_root) full.push_back('/');
+                full.append(name);
+                struct stat st{};
+                if (stat(full.c_str(), &st) != 0) continue;
+                is_dir = S_ISDIR(st.st_mode);
+                flags = (is_dir ? 0x10u : 0x08u) | (((st.st_mode & 0x180u) == 0x100u) ? 1u : 0u);
+                via_stat = true;
+                dev = static_cast<uint64_t>(st.st_dev);
+                ino = static_cast<uint64_t>(st.st_ino);
+            }
+            if (std::strcmp(name, ".nomedia") == 0) {
+                out_dir.has_nomedia = true;
+            }
+            out_dir.entries.push_back(CachedDirEntry{std::string(name), flags});
+            if (is_dir &&
+                !(name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))) {
+                std::string child;
+                child.reserve(dir_path.size() + 1 + std::strlen(name));
+                child.append(dir_path);
+                if (!is_root) child.push_back('/');
+                child.append(name);
+                out_subdirs.emplace_back(std::move(child), via_stat);
+                out_special_dev_ino.emplace_back(dev, ino);
+            }
+        }
+        closedir(d);
+    }
+
+    void buildForSource(uintptr_t base, uint32_t source) {
+        if (!base || !source || !g_sqlite_api_verified.load(std::memory_order_acquire) ||
+            !g_dir_helpers_verified.load(std::memory_order_acquire)) {
+            return;
+        }
+        auto db = *reinterpret_cast<uint8_t* const*>(base + 0x194bf08);
+        auto handle = db ? *reinterpret_cast<uint8_t* const*>(db + 0x5d8) : nullptr;
+        auto connection = handle ? *reinterpret_cast<void* const*>(handle + 0x18) : nullptr;
+        if (!connection) return;
+
+        std::vector<std::string> roots;
+        std::string q = "SELECT path FROM plist_directory_top_level WHERE plist = " + std::to_string(source);
+        queryHostSql(base, connection, q.c_str(),
+                     [&](void* row, void* (*getCol)(void*, uint32_t)) {
+                         const char* p = hostFieldCStr(base, getCol(row, 0));
+                         if (p && p[0] == '/') {
+                             roots.push_back(normalizeDir(p, std::strlen(p)));
+                         }
+                     });
+        if (roots.empty()) return;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::pair<std::string, int>> queue;
+        std::unordered_set<std::string> queued;
+        std::unordered_set<std::pair<uint64_t, uint64_t>, PairHash> visited_symlink_dirs;
+
+        auto enqueueSubdirsLocked = [&](const std::vector<std::pair<std::string, bool>>& subdirs,
+                                        const std::vector<std::pair<uint64_t, uint64_t>>& dev_inos,
+                                        int next_depth) {
+            if (next_depth > kMaxDepth) return;
+            for (size_t i = 0; i < subdirs.size(); ++i) {
+                if (queued.size() >= kMaxDirs) break;
+                if (subdirs[i].second && !visited_symlink_dirs.insert(dev_inos[i]).second) {
+                    continue;
+                }
+                if (queued.insert(subdirs[i].first).second) {
+                    queue.emplace_back(subdirs[i].first, next_depth);
+                }
+            }
+        };
+
+        // Fast path: scan roots synchronously first; only wake worker pool if subdirs exist.
+        for (const auto& r : roots) {
+            if (!queued.insert(r).second) continue;
+            CachedDir cd;
+            std::vector<std::pair<std::string, bool>> subdirs;
+            std::vector<std::pair<uint64_t, uint64_t>> dev_inos;
+            scanOneDir(r, cd, subdirs, dev_inos);
+            const bool has_nomedia = cd.has_nomedia;
+            dirs.emplace(r, std::move(cd));
+            if (!has_nomedia) {
+                enqueueSubdirsLocked(subdirs, dev_inos, 1);
+            }
+        }
+
+        if (!queue.empty()) {
+            const size_t nthreads = std::min(queue.size(), NativeWorkerPool::instance().threadCount());
+            size_t active = 0;
+            bool done = false;
+            size_t workers_left = nthreads;
+
+            for (size_t t = 0; t < nthreads; ++t) {
+                NativeWorkerPool::instance().submit([&]() {
+                    for (;;) {
+                        std::string cur_path;
+                        int cur_depth = 0;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [&]() { return !queue.empty() || done; });
+                            if (queue.empty()) break;
+                            auto item = std::move(queue.front());
+                            queue.pop_front();
+                            cur_path = std::move(item.first);
+                            cur_depth = item.second;
+                            ++active;
+                        }
+                        CachedDir cd;
+                        std::vector<std::pair<std::string, bool>> subdirs;
+                        std::vector<std::pair<uint64_t, uint64_t>> dev_inos;
+                        scanOneDir(cur_path, cd, subdirs, dev_inos);
+                        const bool has_nomedia = cd.has_nomedia;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            dirs.emplace(std::move(cur_path), std::move(cd));
+                            if (!has_nomedia && !subdirs.empty()) {
+                                enqueueSubdirsLocked(subdirs, dev_inos, cur_depth + 1);
+                            }
+                            --active;
+                            if (queue.empty() && active == 0) {
+                                done = true;
+                                cv.notify_all();
+                            } else if (!queue.empty()) {
+                                cv.notify_all();
+                            }
+                        }
+                    }
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (--workers_left == 0) cv.notify_all();
+                });
+            }
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return workers_left == 0; });
+        }
+
+        valid = !dirs.empty();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (dirs.size() >= 8) {
+            LOGI("DirTreeCache built for src=%u: %zu dirs in %lldms",
+                 source, dirs.size(), static_cast<long long>(ms));
+        }
+    }
+};
+
+thread_local OrphanLookupCache* g_orphan_cache = nullptr;
+thread_local ScanWriteContext* g_write_ctx = nullptr;
+thread_local ScanPrefetchContext* g_prefetch_ctx = nullptr;
+thread_local DirTreeCache* g_dir_cache = nullptr;
+thread_local void* g_single_shot_decoder = nullptr;
+thread_local const char* g_single_shot_path = nullptr;
+thread_local uint32_t g_single_shot_flags = 0;
+
+bool isPrefetchAudioExt(const char* name, size_t len) {
+    if (!name || len < 4) return false;
+    const char* dot = nullptr;
+    for (size_t i = len; i > 0; --i) {
+        if (name[i - 1] == '.') {
+            dot = name + i;
+            break;
+        }
+    }
+    if (!dot || *dot == '\0') return false;
+    char ext[8];
+    size_t elen = 0;
+    while (dot[elen] && elen < sizeof(ext) - 1) {
+        ext[elen] = static_cast<char>(std::tolower(static_cast<unsigned char>(dot[elen])));
+        ++elen;
+    }
+    if (dot[elen] != '\0') return false;
+    ext[elen] = '\0';
+    static const char* const kExts[] = {
+        "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "aif", "aiff",
+        "wv", "ape", "alac", "wma", "dsf", "dff", "mp4", "m4b", "mpc", "tta", "mka"
+    };
+    for (const char* e : kExts) {
+        if (std::strcmp(ext, e) == 0) return true;
+    }
+    return false;
+}
+
+bool ensureOrphanCacheLoaded(OrphanLookupCache* cache, void* db) {
+    if (!cache || !db) return false;
+    if (cache->loaded) return cache->valid && cache->db == db;
+    cache->loaded = true;
+    cache->db = db;
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    auto handle = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uint8_t*>(db) + 0x5d8);
+    auto connection = handle ? *reinterpret_cast<void* const*>(handle + 0x18) : nullptr;
+    if (!base || !connection) return false;
+    cache->artists.reserve(4096);
+    cache->composers.reserve(2048);
+    cache->albums.reserve(8192);
+    cache->genres.reserve(128);
+    const bool ok = queryHostSql(
+        base, connection,
+        "SELECT artist, composer, album, genre FROM plist_music_details",
+        [&](void* row, void* (*getCol)(void*, uint32_t)) {
+            cache->artists.insert(hostFieldInt64(base, getCol(row, 0)));
+            cache->composers.insert(hostFieldInt64(base, getCol(row, 1)));
+            cache->albums.insert(hostFieldInt64(base, getCol(row, 2)));
+            cache->genres.insert(hostFieldInt32(base, getCol(row, 3)));
+        });
+    cache->valid = ok;
+    return ok;
+}
+
+int hook_orphan_cleanup(void* db, uint32_t arg1, uint32_t arg2) {
+    if (!g_perf_hooks_ready.load(std::memory_order_acquire)) {
+        return g_orig_orphan_cleanup(db, arg1, arg2);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    OrphanLookupCache cache;
+    auto* prev = g_orphan_cache;
+    g_orphan_cache = &cache;
+    bool prev_skip = false;
+    if (g_write_ctx) {
+        prev_skip = g_write_ctx->skip_missing_deletes;
+        g_write_ctx->skip_missing_deletes = false;
+    }
+    int res = g_orig_orphan_cleanup(db, arg1, arg2);
+    if (g_write_ctx) {
+        g_write_ctx->skip_missing_deletes = prev_skip;
+        g_write_ctx->existing_loaded = false;
+    }
+    g_orphan_cache = prev;
+    if (cache.valid) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        LOGI("Orphan cleanup completed in %lldms (cached sets: a=%zu alb=%zu c=%zu g=%zu)",
+             static_cast<long long>(ms), cache.artists.size(), cache.albums.size(),
+             cache.composers.size(), cache.genres.size());
+    }
+    return res;
+}
+
+bool hook_has_artist(void* db, int64_t guid) {
+    if (auto* c = g_orphan_cache; c && ensureOrphanCacheLoaded(c, db)) {
+        return c->artists.find(guid) != c->artists.end();
+    }
+    return g_orig_has_artist(db, guid);
+}
+
+bool hook_has_composer(void* db, int64_t guid) {
+    if (auto* c = g_orphan_cache; c && ensureOrphanCacheLoaded(c, db)) {
+        return c->composers.find(guid) != c->composers.end();
+    }
+    return g_orig_has_composer(db, guid);
+}
+
+bool hook_has_album(void* db, int64_t guid) {
+    if (auto* c = g_orphan_cache; c && ensureOrphanCacheLoaded(c, db)) {
+        return c->albums.find(guid) != c->albums.end();
+    }
+    return g_orig_has_album(db, guid);
+}
+
+bool hook_has_genre(void* db, uint32_t guid) {
+    if (auto* c = g_orphan_cache; c && ensureOrphanCacheLoaded(c, db)) {
+        return c->genres.find(static_cast<int32_t>(guid)) != c->genres.end();
+    }
+    return g_orig_has_genre(db, guid);
+}
+
+int hook_remove_orphans(void* tracker, uint32_t include_ext_raw) {
+    const bool include_ext = (include_ext_raw & 1u) != 0;
+    if (!g_perf_hooks_ready.load(std::memory_order_acquire) || !tracker) {
+        return g_orig_remove_orphans(tracker, include_ext_raw);
+    }
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    auto db = base ? *reinterpret_cast<uint8_t* const*>(base + 0x194bf08) : nullptr;
+    auto handle = db ? *reinterpret_cast<void* const*>(db + 0x5d8) : nullptr;
+    if (!handle || !g_sqlite_api_verified.load(std::memory_order_acquire)) {
+        return g_orig_remove_orphans(tracker, include_ext_raw);
+    }
+    auto** buckets = *reinterpret_cast<OrphanTrackNode***>(reinterpret_cast<uint8_t*>(tracker) + 0x8);
+    size_t bcount = *reinterpret_cast<size_t*>(reinterpret_cast<uint8_t*>(tracker) + 0x10);
+    if (!buckets || bcount == 0 || bcount > 4000000) {
+        return g_orig_remove_orphans(tracker, include_ext_raw);
+    }
+    OrphanTrackNode* end_node = buckets[bcount];
+    std::vector<int64_t> guids;
+    bool has_cue = false;
+    for (size_t b = 0; b < bcount; ++b) {
+        for (OrphanTrackNode* n = buckets[b]; n && n != end_node; n = n->next) {
+            if (n->refcount == 0) {
+                if (n->cue_guid != 0) {
+                    has_cue = true;
+                    break;
+                }
+                guids.push_back(n->guid);
+            }
+        }
+        if (has_cue) break;
+    }
+    bool has_ext_orphans = false;
+    if (include_ext && !has_cue) {
+        auto** ebuckets = *reinterpret_cast<OrphanExtNode***>(reinterpret_cast<uint8_t*>(tracker) + 0x38);
+        size_t ebcount = *reinterpret_cast<size_t*>(reinterpret_cast<uint8_t*>(tracker) + 0x40);
+        if (ebuckets && ebcount > 0 && ebcount <= 4000000) {
+            OrphanExtNode* eend = ebuckets[ebcount];
+            for (size_t b = 0; b < ebcount; ++b) {
+                for (OrphanExtNode* n = ebuckets[b]; n && n != eend; n = n->next) {
+                    if (n->refcount == 0) {
+                        has_ext_orphans = true;
+                        break;
+                    }
+                }
+                if (has_ext_orphans) break;
+            }
+        }
+    }
+    if (has_cue || has_ext_orphans || guids.size() < 16) {
+        bool prev_skip = false;
+        if (g_write_ctx) {
+            prev_skip = g_write_ctx->skip_missing_deletes;
+            g_write_ctx->skip_missing_deletes = false;
+        }
+        int res = g_orig_remove_orphans(tracker, include_ext_raw);
+        if (g_write_ctx) {
+            g_write_ctx->skip_missing_deletes = prev_skip;
+            g_write_ctx->existing_loaded = false;
+        }
+        return res;
+    }
+
+    // The bulk path bypasses the individual delete hooks.
+    if (auto connection = pan115Connection(base, db)) {
+        std::unordered_set<int64_t> protected_guids;
+        const std::string sql = std::string("SELECT m.guid FROM plist_music_details m JOIN plist_directory d ON d.guid=m.loc"
+            " WHERE d.path GLOB ") + kPan115PathPattern;
+        if (!queryHostSql(base, connection, sql.c_str(), [&](void* row, auto getCol) {
+                protected_guids.insert(hostFieldInt64(base, getCol(row, 0)));
+            })) {
+            return g_orig_remove_orphans(tracker, include_ext_raw);
+        }
+        guids.erase(std::remove_if(guids.begin(), guids.end(), [&](int64_t guid) {
+            return protected_guids.count(guid) != 0;
+        }), guids.end());
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    static constexpr size_t kChunk = 500;
+    std::string in_list;
+    in_list.reserve(kChunk * 22);
+    std::string sql;
+    sql.reserve(kChunk * 22 + 80);
+
+    static const char* const kBaseDeletes[] = {
+        "DELETE FROM plist_music_details WHERE guid IN (",
+        "DELETE FROM plist_music_cue WHERE music IN (",
+        "DELETE FROM plist_music_details_performer WHERE guid IN ("
+    };
+    static const char* const kExtDeletes[] = {
+        "DELETE FROM plist_queue_music_v2 WHERE music IN (",
+        "DELETE FROM plist_music_dsp WHERE guid IN (",
+        "DELETE FROM plist_music_bpm WHERE guid IN (",
+        "DELETE FROM rating_music WHERE guid IN (",
+        "DELETE FROM plist_recently_added WHERE guid IN (",
+        "DELETE FROM plist_recently_played_v2 WHERE guid IN (",
+        "DELETE FROM plist_most_played WHERE guid IN (",
+        "DELETE FROM plist_music_ignore_v2 WHERE guid IN ("
+    };
+
+    for (size_t start = 0; start < guids.size(); start += kChunk) {
+        size_t end = std::min(guids.size(), start + kChunk);
+        in_list.clear();
+        for (size_t i = start; i < end; ++i) {
+            if (i > start) in_list.push_back(',');
+            in_list.append(std::to_string(guids[i]));
+        }
+        in_list.push_back(')');
+        for (const char* prefix : kBaseDeletes) {
+            sql.assign(prefix);
+            sql.append(in_list);
+            execHostSql(base, handle, sql.c_str(), true);
+        }
+        if (include_ext) {
+            for (const char* prefix : kExtDeletes) {
+                sql.assign(prefix);
+                sql.append(in_list);
+                execHostSql(base, handle, sql.c_str(), true);
+            }
+        }
+    }
+    if (include_ext) {
+        auto get_dsp = reinterpret_cast<void* (*)()>(base + 0x3020c0);
+        auto get_bpm = reinterpret_cast<void* (*)()>(base + 0x3020d0);
+        auto cancel_job = reinterpret_cast<void (*)(void*, int64_t)>(base + 0x2c2c08);
+        auto evict_dsp = reinterpret_cast<void (*)(void*, int64_t)>(base + 0x1c8cc8);
+        auto evict_bpm = reinterpret_cast<void (*)(void*, int64_t)>(base + 0x1c95f8);
+        void* dsp_mgr = get_dsp();
+        void* bpm_mgr = get_bpm();
+        for (int64_t g : guids) {
+            if (dsp_mgr) cancel_job(dsp_mgr, g);
+            evict_dsp(db, g);
+            if (bpm_mgr) cancel_job(bpm_mgr, g);
+            evict_bpm(db, g);
+        }
+    }
+    if (g_write_ctx) g_write_ctx->existing_loaded = false;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    LOGI("Bulk orphan wipe: %zu tracks in %lldms (include_ext=%d)",
+         guids.size(), static_cast<long long>(ms), include_ext ? 1 : 0);
+    return include_ext ? static_cast<int>(guids.size()) : 0;
+}
+
+void ensureExistingGuidsLoaded(ScanWriteContext* ctx, void* db) {
+    if (!ctx || ctx->existing_loaded) return;
+    ctx->existing_loaded = true;
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    auto handle = db ? *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uint8_t*>(db) + 0x5d8) : nullptr;
+    auto connection = handle ? *reinterpret_cast<void* const*>(handle + 0x18) : nullptr;
+    if (!base || !connection) return;
+    ctx->existing_details.clear();
+    ctx->existing_plist_music.clear();
+    bool ok1 = queryHostSql(base, connection, "SELECT guid FROM plist_music_details",
+                            [&](void* row, void* (*getCol)(void*, uint32_t)) {
+                                ctx->existing_details.insert(hostFieldInt64(base, getCol(row, 0)));
+                            });
+    std::string q2 = "SELECT guid FROM plist_music WHERE plist = " + std::to_string(ctx->source);
+    bool ok2 = queryHostSql(base, connection, q2.c_str(),
+                            [&](void* row, void* (*getCol)(void*, uint32_t)) {
+                                ctx->existing_plist_music.insert(hostFieldInt64(base, getCol(row, 0)));
+                            });
+    ctx->existing_valid = ok1 && ok2;
+}
+
+void hook_delete_music_details(void* db, int64_t guid, uint32_t delete_stats, uint32_t preserve_ignore) {
+    if (isPan115Track(g_lib_base.load(std::memory_order_acquire), db, guid)) return;
+    if (auto* ctx = g_write_ctx;
+        ctx && ctx->skip_missing_deletes && (delete_stats & 1u) == 0 && (preserve_ignore & 1u) == 0) {
+        ensureExistingGuidsLoaded(ctx, db);
+        if (ctx->existing_valid && ctx->existing_details.insert(guid).second) {
+            return;
+        }
+    }
+    g_orig_delete_music_details(db, guid, delete_stats, preserve_ignore);
+}
+
+void hook_delete_plist_music(void* db, uint32_t plist, int64_t guid) {
+    if (isPan115Source(g_lib_base.load(std::memory_order_acquire), plist, db)) return;
+    if (auto* ctx = g_write_ctx; ctx && ctx->skip_missing_deletes && plist == ctx->source) {
+        ensureExistingGuidsLoaded(ctx, db);
+        if (ctx->existing_valid && ctx->existing_plist_music.insert(guid).second) {
+            return;
+        }
+    }
+    g_orig_delete_plist_music(db, plist, guid);
+}
+
+bool hook_upsert_artist(void* db, int64_t guid, const NString* name) {
+    auto* ctx = g_write_ctx;
+    if (ctx && ctx->dedup_entities && name && name->data) {
+        std::string s = readNString(name);
+        auto it = ctx->seen_artists.find(guid);
+        if (it != ctx->seen_artists.end() && it->second == s) return true;
+        bool ok = g_orig_upsert_artist(db, guid, name);
+        if (ok) ctx->seen_artists[guid] = std::move(s);
+        return ok;
+    }
+    return g_orig_upsert_artist(db, guid, name);
+}
+
+bool hook_upsert_album_artist(void* db, int64_t album, int64_t artist) {
+    auto* ctx = g_write_ctx;
+    if (ctx && ctx->dedup_entities) {
+        std::pair<int64_t, int64_t> key{album, artist};
+        if (ctx->seen_album_artists.find(key) != ctx->seen_album_artists.end()) return true;
+        bool ok = g_orig_upsert_album_artist(db, album, artist);
+        if (ok) ctx->seen_album_artists.insert(key);
+        return ok;
+    }
+    return g_orig_upsert_album_artist(db, album, artist);
+}
+
+bool hook_upsert_composer(void* db, int64_t guid, const NString* name) {
+    auto* ctx = g_write_ctx;
+    if (ctx && ctx->dedup_entities && name && name->data) {
+        std::string s = readNString(name);
+        auto it = ctx->seen_composers.find(guid);
+        if (it != ctx->seen_composers.end() && it->second == s) return true;
+        bool ok = g_orig_upsert_composer(db, guid, name);
+        if (ok) ctx->seen_composers[guid] = std::move(s);
+        return ok;
+    }
+    return g_orig_upsert_composer(db, guid, name);
+}
+
+bool hook_upsert_album_composer(void* db, int64_t album, int64_t composer) {
+    auto* ctx = g_write_ctx;
+    if (ctx && ctx->dedup_entities) {
+        std::pair<int64_t, int64_t> key{album, composer};
+        if (ctx->seen_album_composers.find(key) != ctx->seen_album_composers.end()) return true;
+        bool ok = g_orig_upsert_album_composer(db, album, composer);
+        if (ok) ctx->seen_album_composers.insert(key);
+        return ok;
+    }
+    return g_orig_upsert_album_composer(db, album, composer);
+}
+
+bool hook_upsert_album(void* db, int64_t guid, const NString* name, int64_t artist, const NString* data) {
+    auto* ctx = g_write_ctx;
+    if (ctx && ctx->dedup_entities && name && name->data) {
+        AlbumUpsertVal val{artist, readNString(name), readNString(data)};
+        auto it = ctx->seen_albums.find(guid);
+        if (it != ctx->seen_albums.end() && it->second == val) return true;
+        bool ok = g_orig_upsert_album(db, guid, name, artist, data);
+        if (ok) ctx->seen_albums[guid] = std::move(val);
+        return ok;
+    }
+    return g_orig_upsert_album(db, guid, name, artist, data);
+}
+
+bool hook_upsert_genre(void* db, uint32_t guid, const NString* name) {
+    auto* ctx = g_write_ctx;
+    if (ctx && ctx->dedup_entities && name && name->data) {
+        std::string s = readNString(name);
+        auto it = ctx->seen_genres.find(guid);
+        if (it != ctx->seen_genres.end() && it->second == s) return true;
+        bool ok = g_orig_upsert_genre(db, guid, name);
+        if (ok) ctx->seen_genres[guid] = std::move(s);
+        return ok;
+    }
+    return g_orig_upsert_genre(db, guid, name);
+}
+
+int hook_read_dir(void* out_list, const char* const* dir_path_ptr, uint32_t excl, int32_t incl) {
+    auto* dcache = g_dir_cache;
+    auto* pctx = g_prefetch_ctx;
+    if (dcache && dcache->valid && out_list && dir_path_ptr && *dir_path_ptr && (*dir_path_ptr)[0] == '/') {
+        const char* dir = *dir_path_ptr;
+        const size_t raw_len = std::strlen(dir);
+        std::string norm = DirTreeCache::normalizeDir(dir, raw_len);
+        auto it = dcache->dirs.find(norm);
+        if (it != dcache->dirs.end() && !it->second.open_failed) {
+            const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+            auto clear_list = reinterpret_cast<void (*)(void*)>(base + 0x149e858);
+            auto insert_entry = reinterpret_cast<uint32_t* (*)(void*, const char**)>(base + 0x149e660);
+            auto assign = reinterpret_cast<void* (*)(const char**, const char*, size_t)>(base + 0x12f4344);
+            auto release = reinterpret_cast<void* (*)(const char**, const char* const*)>(base + 0x12f4b5c);
+            const char* empty = *reinterpret_cast<const char* const*>(base + 0x193dde8) + 24;
+
+            clear_list(out_list);
+            const char* cow = empty;
+            const auto& cached = it->second;
+            for (const auto& item : cached.entries) {
+                if (excl != 0 && (item.flags & excl) != 0) continue;
+                if (incl != 0 && (item.flags & static_cast<uint32_t>(incl)) == 0) continue;
+                assign(&cow, item.name.data(), item.name.size());
+                uint32_t* slot = insert_entry(out_list, &cow);
+                *slot = item.flags;
+            }
+            release(&cow, &empty);
+
+            auto* sentinel = reinterpret_cast<DirEntryNode*>(reinterpret_cast<uint8_t*>(out_list) + 8);
+            int count = 0;
+            for (DirEntryNode* n = sentinel->next; n && n != sentinel && count < 200000; n = n->next) {
+                ++count;
+            }
+
+            if (pctx && excl == 6 && count > 0 && !cached.has_nomedia) {
+                const bool is_root = (norm.size() == 1 && norm[0] == '/');
+                std::vector<std::string> audio_paths;
+                audio_paths.reserve(cached.entries.size());
+                auto hash_fn = reinterpret_cast<int64_t (*)(const char*, int, const char*, int)>(pctx->base + 0x160c68);
+                for (const auto& item : cached.entries) {
+                    if ((item.flags & 0x8u) == 0) continue;
+                    if (!isPrefetchAudioExt(item.name.data(), item.name.size())) continue;
+                    std::string full;
+                    full.reserve(norm.size() + 1 + item.name.size());
+                    full.append(norm);
+                    if (!is_root) full.push_back('/');
+                    full.append(item.name);
+                    if (pctx->incremental && !pctx->existing_guids.empty()) {
+                        int64_t g = hash_fn(full.data(), static_cast<int>(full.size()), nullptr, 0);
+                        if (pctx->existing_guids.find(g) != pctx->existing_guids.end()) continue;
+                    }
+                    audio_paths.push_back(std::move(full));
+                }
+                if (!audio_paths.empty()) {
+                    pctx->enqueueBatch(std::move(audio_paths));
+                }
+            }
+            return count;
+        }
+    }
+
+    int count = g_orig_read_dir(out_list, dir_path_ptr, excl, incl);
+    if (!pctx || count <= 0 || excl != 6 || !out_list || !dir_path_ptr || !*dir_path_ptr) {
+        return count;
+    }
+    const char* dir = *dir_path_ptr;
+    if (dir[0] != '/') return count;
+    size_t dlen = std::strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/') --dlen;
+
+    auto* sentinel = reinterpret_cast<DirEntryNode*>(reinterpret_cast<uint8_t*>(out_list) + 8);
+    std::vector<std::string> audio_paths;
+    audio_paths.reserve(static_cast<size_t>(count));
+    auto hash_fn = reinterpret_cast<int64_t (*)(const char*, int, const char*, int)>(pctx->base + 0x160c68);
+    size_t walked = 0;
+    for (DirEntryNode* n = sentinel->next; n && n != sentinel && walked < 200000; n = n->next, ++walked) {
+        const char* fname = n->name;
+        if (!fname || !*fname) continue;
+        if (std::strcmp(fname, ".nomedia") == 0) {
+            return count;
+        }
+        if ((n->flags & 0x8u) == 0) continue;
+        size_t flen = std::strlen(fname);
+        if (!isPrefetchAudioExt(fname, flen)) continue;
+        std::string full;
+        full.reserve(dlen + 1 + flen);
+        full.append(dir, dlen);
+        full.push_back('/');
+        full.append(fname, flen);
+        if (pctx->incremental && !pctx->existing_guids.empty()) {
+            int64_t g = hash_fn(full.data(), static_cast<int>(full.size()), nullptr, 0);
+            if (pctx->existing_guids.find(g) != pctx->existing_guids.end()) continue;
+        }
+        audio_paths.push_back(std::move(full));
+    }
+    if (!audio_paths.empty()) {
+        pctx->enqueueBatch(std::move(audio_paths));
+    }
+    return count;
+}
+
+void* hook_open_decoder(const char* const* path_ptr, uint32_t flags) {
+    if (g_single_shot_decoder && path_ptr && *path_ptr && g_single_shot_path &&
+        flags == g_single_shot_flags && std::strcmp(*path_ptr, g_single_shot_path) == 0) {
+        void* dec = g_single_shot_decoder;
+        g_single_shot_decoder = nullptr;
+        g_single_shot_path = nullptr;
+        return dec;
+    }
+    if (auto* pctx = g_prefetch_ctx; pctx && path_ptr && *path_ptr && (*path_ptr)[0] == '/') {
+        void* dec = nullptr;
+        if (pctx->tryTake(std::string(*path_ptr), flags, &dec)) {
+            return dec;
+        }
+    }
+    return g_orig_open_decoder(path_ptr, flags);
+}
 
 void publishScanProgress() {
     g_last_scan_update = std::chrono::steady_clock::now();
@@ -354,18 +1449,26 @@ void publishScanProgress() {
 }
 
 void hook_report_scan_counts(uint32_t source, uint32_t audio_files, uint32_t changed_dirs, const void* path) {
-    g_orig_report_scan_counts(source, audio_files, changed_dirs, path);
-    // Neutron reports a cumulative file count for the source, including a final
-    // report with source == 0. Only count reports on a worker started by this batch.
     auto* last = g_active_source_audio_files;
-    if (!last || audio_files <= *last) return;
+    if (!last) {
+        g_orig_report_scan_counts(source, audio_files, changed_dirs, path);
+        return;
+    }
+    // Throttle Neutron's hidden GL progress spinner updates during our tracked scan.
+    const auto now = std::chrono::steady_clock::now();
+    if (source == 0 || *last == 0 ||
+        now - g_last_host_report >= std::chrono::milliseconds(200)) {
+        g_last_host_report = now;
+        g_orig_report_scan_counts(source, audio_files, changed_dirs, path);
+    }
+    if (audio_files <= *last) return;
     const uint32_t added = audio_files - *last;
     *last = audio_files;
     std::lock_guard<std::mutex> lock(g_scan_mutex);
     const bool first_audio_files = g_scan_audio_files == 0;
     g_scan_audio_files += added;
     if (first_audio_files ||
-        std::chrono::steady_clock::now() - g_last_scan_update >= std::chrono::milliseconds(200)) {
+        now - g_last_scan_update >= std::chrono::milliseconds(200)) {
         publishScanProgress();
     }
 }
@@ -378,7 +1481,58 @@ bool hook_run_source_refresh(uint32_t source) {
         std::lock_guard<std::mutex> lock(g_scan_mutex);
         tracked = g_incremental && g_pending_scan_sources.erase(source) != 0;
     }
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    if (isPan115Source(base, source)) {
+        if (tracked) {
+            std::lock_guard<std::mutex> lock(g_scan_mutex);
+            ++g_scan_completed;
+            publishScanProgress();
+        }
+        return false;
+    }
+    tuneSqliteForBulkOp(base);
+
+    ScanWriteContext write_ctx;
+    write_ctx.source = source;
+    write_ctx.skip_missing_deletes = false;
+    write_ctx.dedup_entities = true;
+    auto* prev_write = g_write_ctx;
+
+    std::unique_ptr<ScanPrefetchContext> prefetch;
+    std::unique_ptr<DirTreeCache> dir_cache;
+    auto* prev_prefetch = g_prefetch_ctx;
+    auto* prev_dir_cache = g_dir_cache;
+    if (g_perf_hooks_ready.load(std::memory_order_acquire) && g_orig_read_dir && g_orig_open_decoder) {
+        g_write_ctx = &write_ctx;
+        dir_cache = std::make_unique<DirTreeCache>();
+        dir_cache->buildForSource(base, source);
+        if (dir_cache->valid) {
+            g_dir_cache = dir_cache.get();
+        }
+        prefetch = std::make_unique<ScanPrefetchContext>();
+        prefetch->base = base;
+        prefetch->incremental = true;
+        auto db = base ? *reinterpret_cast<uint8_t* const*>(base + 0x194bf08) : nullptr;
+        auto handle = db ? *reinterpret_cast<uint8_t* const*>(db + 0x5d8) : nullptr;
+        auto connection = handle ? *reinterpret_cast<void* const*>(handle + 0x18) : nullptr;
+        if (connection) {
+            std::string q = "SELECT guid FROM plist_music WHERE plist = " + std::to_string(source);
+            queryHostSql(base, connection, q.c_str(),
+                         [&](void* row, void* (*getCol)(void*, uint32_t)) {
+                             prefetch->existing_guids.insert(hostFieldInt64(base, getCol(row, 0)));
+                         });
+        }
+        g_prefetch_ctx = prefetch.get();
+    }
+
     const bool changed = g_orig_run_source_refresh(source);
+
+    g_prefetch_ctx = prev_prefetch;
+    g_dir_cache = prev_dir_cache;
+    prefetch.reset();
+    dir_cache.reset();
+    g_write_ctx = prev_write;
+
     if (tracked) {
         std::lock_guard<std::mutex> lock(g_scan_mutex);
         if (changed) ++g_changed_sources;
@@ -389,21 +1543,70 @@ bool hook_run_source_refresh(uint32_t source) {
     return changed;
 }
 
-void hook_run_source_scan(uint32_t source, const void* paths, bool show_progress) {
+void hook_run_source_scan(uint32_t source, const void* paths, uint32_t show_progress_raw) {
+    const bool show_progress = (show_progress_raw & 1u) != 0;
     bool tracked = false;
     if (show_progress && !paths) {
         std::lock_guard<std::mutex> lock(g_scan_mutex);
         tracked = !g_incremental && g_pending_scan_sources.erase(source) != 0;
     }
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    if (isPan115Source(base, source)) {
+        if (tracked) {
+            std::lock_guard<std::mutex> lock(g_scan_mutex);
+            ++g_scan_completed;
+            publishScanProgress();
+        }
+        return;
+    }
+    tuneSqliteForBulkOp(base);
+
+    ScanWriteContext write_ctx;
+    write_ctx.source = source;
+    write_ctx.skip_missing_deletes = (paths == nullptr);
+    write_ctx.dedup_entities = true;
+    auto* prev_write = g_write_ctx;
+
+    std::unique_ptr<ScanPrefetchContext> prefetch;
+    std::unique_ptr<DirTreeCache> dir_cache;
+    auto* prev_prefetch = g_prefetch_ctx;
+    auto* prev_dir_cache = g_dir_cache;
+    if (g_perf_hooks_ready.load(std::memory_order_acquire) && g_orig_read_dir && g_orig_open_decoder) {
+        g_write_ctx = &write_ctx;
+        if (!paths) {
+            dir_cache = std::make_unique<DirTreeCache>();
+            dir_cache->buildForSource(base, source);
+            if (dir_cache->valid) {
+                g_dir_cache = dir_cache.get();
+            }
+        }
+        prefetch = std::make_unique<ScanPrefetchContext>();
+        prefetch->base = base;
+        prefetch->incremental = false;
+        g_prefetch_ctx = prefetch.get();
+    }
+
     if (!tracked) {
-        g_orig_run_source_scan(source, paths, show_progress);
+        g_orig_run_source_scan(source, paths, show_progress_raw);
+        g_prefetch_ctx = prev_prefetch;
+        g_dir_cache = prev_dir_cache;
+        prefetch.reset();
+        dir_cache.reset();
+        g_write_ctx = prev_write;
         return;
     }
     uint32_t audio_files = 0;
     auto* previous = g_active_source_audio_files;
     g_active_source_audio_files = &audio_files;
-    g_orig_run_source_scan(source, paths, show_progress);
+    g_last_host_report = std::chrono::steady_clock::time_point{};
+    g_orig_run_source_scan(source, paths, show_progress_raw);
     g_active_source_audio_files = previous;
+
+    g_prefetch_ctx = prev_prefetch;
+    g_dir_cache = prev_dir_cache;
+    prefetch.reset();
+    dir_cache.reset();
+    g_write_ctx = prev_write;
 
     std::lock_guard<std::mutex> lock(g_scan_mutex);
     ++g_scan_completed;
@@ -563,6 +1766,89 @@ void spliceUnplayedIntoShuffleList(uintptr_t plist, bool shuffleUnplayed) {
     }
 }
 
+void installScanPerfHooks(uintptr_t base, const OffsetSet* offsets) {
+    if (!supportsBpm(base, offsets)) return;
+    static constexpr struct { uintptr_t offset; uint32_t code[4]; } sqlite_checks[] = {
+        {0x51d240, {0xa9bd57f6u, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu}}, // query_cursor
+        {0x522548, {0xf9400408u, 0x39400100u, 0xd65f03c0u, 0x00000000u}}, // row_is_valid
+        {0x522568, {0xf9400408u, 0xb9400509u, 0x6b01013fu, 0x54000089u}}, // row_get_col
+        {0x51ef68, {0xf9400408u, 0xf9400500u, 0xb4000040u, 0x143dea3fu}}, // field_int64
+        {0x51ef38, {0xf9400408u, 0xf9400500u, 0xb4000040u, 0x143dec07u}}, // field_int32
+        {0x51ef80, {0xf9400408u, 0xf9400500u, 0xd65f03c0u, 0x00000000u}}, // field_cstr
+        {0x51aed0, {0xf81c0ff7u, 0xa90157f6u, 0xa9024ff4u, 0xa9037bfdu}}, // exec_sql
+        {0x1c8cc8, {0xf81c0ff7u, 0xa90157f6u, 0xa9024ff4u, 0xa9037bfdu}}, // evict_dsp
+        {0x1c95f8, {0xf81b0ff9u, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u}}, // evict_bpm
+        {0x3020c0, {0xb000b248u, 0xf946f108u, 0xf9541100u, 0xd65f03c0u}}, // get_dsp_mgr
+        {0x3020d0, {0xb000b248u, 0xf946f108u, 0xf9542500u, 0xd65f03c0u}}, // get_bpm_mgr
+        {0x2c2c08, {0xd10183ffu, 0xf9000bf9u, 0xa9025ff8u, 0xa90357f6u}}, // cancel_analysis
+        {0x160c68, {0xd10143ffu, 0xf90013f7u, 0xa90257f6u, 0xa9034ff4u}}, // hash_path (first word check below)
+    };
+    bool sqlite_ok = true;
+    for (size_t i = 0; i + 1 < sizeof(sqlite_checks) / sizeof(sqlite_checks[0]); ++i) {
+        if (std::memcmp(reinterpret_cast<const void*>(base + sqlite_checks[i].offset),
+                        sqlite_checks[i].code, sizeof(sqlite_checks[i].code)) != 0) {
+            sqlite_ok = false;
+            break;
+        }
+    }
+    if (!sqlite_ok || *reinterpret_cast<const uint32_t*>(base + 0x160c68) != 0xd10143ffu) {
+        LOGE("Scan perf hooks skipped: SQLite ABI mismatch");
+        return;
+    }
+    g_sqlite_api_verified.store(true, std::memory_order_release);
+
+    static constexpr uint32_t kClearDirList[4] = {0xd10143ffu, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u};
+    static constexpr uint32_t kInsertDirEntry[4] = {0xd10183ffu, 0xf90013f7u, 0xa90357f6u, 0xa9044ff4u};
+    if (std::memcmp(reinterpret_cast<const void*>(base + 0x149e858), kClearDirList, 16) == 0 &&
+        std::memcmp(reinterpret_cast<const void*>(base + 0x149e660), kInsertDirEntry, 16) == 0) {
+        g_dir_helpers_verified.store(true, std::memory_order_release);
+    }
+
+    auto tryHook = [&](uintptr_t off, const uint32_t expected[4], void* rep, void** orig) -> bool {
+        if (std::memcmp(reinterpret_cast<const void*>(base + off), expected, 16) != 0) {
+            return false;
+        }
+        return installHook16(base + off, rep, orig, expected[0]);
+    };
+
+    static constexpr uint32_t kOrphanCleanup[4] = {0xd104c3ffu, 0xfd0063e8u, 0xa90d6ffcu, 0xa90e67fau};
+    static constexpr uint32_t kHasEntity[4] = {0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu};
+    static constexpr uint32_t kRemoveOrphans[4] = {0xd10203ffu, 0xa9026ffcu, 0xa90367fau, 0xa9045ff8u};
+    static constexpr uint32_t kDeleteMusic[4] = {0xd10143ffu, 0xa90257f6u, 0xa9034ff4u, 0xa9047bfdu};
+    static constexpr uint32_t kUpsertStd[4] = {0xd10103ffu, 0xf9000bf5u, 0xa9024ff4u, 0xa9037bfdu};
+    static constexpr uint32_t kUpsertAlbum[4] = {0xd10143ffu, 0xf9000bf7u, 0xa90257f6u, 0xa9034ff4u};
+    static constexpr uint32_t kReadDir[4] = {0xd10103ffu, 0xa90157f6u, 0xa9024ff4u, 0xa9037bfdu};
+    static constexpr uint32_t kOpenDecoder[4] = {0xd10283ffu, 0xa90567fau, 0xa9065ff8u, 0xa90757f6u};
+
+    bool ok_orphan =
+        tryHook(0x19a7d8, kHasEntity, reinterpret_cast<void*>(hook_has_artist), reinterpret_cast<void**>(&g_orig_has_artist)) &&
+        tryHook(0x199b18, kHasEntity, reinterpret_cast<void*>(hook_has_composer), reinterpret_cast<void**>(&g_orig_has_composer)) &&
+        tryHook(0x19c4c0, kHasEntity, reinterpret_cast<void*>(hook_has_album), reinterpret_cast<void**>(&g_orig_has_album)) &&
+        tryHook(0x199690, kHasEntity, reinterpret_cast<void*>(hook_has_genre), reinterpret_cast<void**>(&g_orig_has_genre)) &&
+        tryHook(0x1a1960, kOrphanCleanup, reinterpret_cast<void*>(hook_orphan_cleanup), reinterpret_cast<void**>(&g_orig_orphan_cleanup));
+
+    bool ok_wipe = tryHook(0x1a1420, kRemoveOrphans, reinterpret_cast<void*>(hook_remove_orphans),
+                           reinterpret_cast<void**>(&g_orig_remove_orphans));
+
+    bool ok_dedup =
+        tryHook(0x195668, kDeleteMusic, reinterpret_cast<void*>(hook_delete_music_details), reinterpret_cast<void**>(&g_orig_delete_music_details)) &&
+        tryHook(0x193b88, kUpsertStd, reinterpret_cast<void*>(hook_delete_plist_music), reinterpret_cast<void**>(&g_orig_delete_plist_music)) &&
+        tryHook(0x1957a8, kUpsertStd, reinterpret_cast<void*>(hook_upsert_artist), reinterpret_cast<void**>(&g_orig_upsert_artist)) &&
+        tryHook(0x1958d0, kUpsertStd, reinterpret_cast<void*>(hook_upsert_album_artist), reinterpret_cast<void**>(&g_orig_upsert_album_artist)) &&
+        tryHook(0x195bc0, kUpsertStd, reinterpret_cast<void*>(hook_upsert_composer), reinterpret_cast<void**>(&g_orig_upsert_composer)) &&
+        tryHook(0x195cf0, kUpsertStd, reinterpret_cast<void*>(hook_upsert_album_composer), reinterpret_cast<void**>(&g_orig_upsert_album_composer)) &&
+        tryHook(0x195db0, kUpsertAlbum, reinterpret_cast<void*>(hook_upsert_album), reinterpret_cast<void**>(&g_orig_upsert_album)) &&
+        tryHook(0x195ef8, kUpsertStd, reinterpret_cast<void*>(hook_upsert_genre), reinterpret_cast<void**>(&g_orig_upsert_genre));
+
+    bool ok_prefetch =
+        tryHook(0x150138, kOpenDecoder, reinterpret_cast<void*>(hook_open_decoder), reinterpret_cast<void**>(&g_orig_open_decoder)) &&
+        tryHook(0x49d0e8, kReadDir, reinterpret_cast<void*>(hook_read_dir), reinterpret_cast<void**>(&g_orig_read_dir));
+
+    LOGI("Scan perf hooks installed: orphan=%d wipe=%d dedup=%d prefetch=%d dircache=%d",
+         ok_orphan ? 1 : 0, ok_wipe ? 1 : 0, ok_dedup ? 1 : 0, ok_prefetch ? 1 : 0,
+         g_dir_helpers_verified.load(std::memory_order_acquire) ? 1 : 0);
+}
+
 } // namespace
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -641,6 +1927,8 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInstall(JNIEnv* env, jclass claz
         if (matched->run_source_scan) {
             g_on_scan_progress_mid = env->GetStaticMethodID(g_hook_entry_cls, "onNativeLibraryScanProgress", "(IIJI)V");
             if (!g_on_scan_progress_mid && env->ExceptionCheck()) env->ExceptionClear();
+            g_on_meta_progress_mid = env->GetStaticMethodID(g_hook_entry_cls, "onNativeMetadataRefreshProgress", "(III)V");
+            if (!g_on_meta_progress_mid && env->ExceptionCheck()) env->ExceptionClear();
             static constexpr uint32_t refresh_entry[] = {0xfc190fe8u, 0xa9016ffcu, 0xa90267fau, 0xa9035ff8u};
             const uintptr_t refresh = phdr.base + matched->run_source_refresh;
             if (g_on_scan_progress_mid && matched->run_source_refresh &&
@@ -664,8 +1952,10 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInstall(JNIEnv* env, jclass claz
             }
         }
         installAnalysisObservers(phdr.base, matched);
+        installScanPerfHooks(phdr.base, matched);
         g_matched_offsets = matched;
         g_lib_base.store(phdr.base, std::memory_order_release);
+        g_perf_hooks_ready.store(true, std::memory_order_release);
         g_installed.store(true, std::memory_order_release);
         return JNI_TRUE;
     }
@@ -675,6 +1965,28 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInstall(JNIEnv* env, jclass claz
 // Neutron 2.30.1 arm64. The analysis dialog uses distinct workers for BPM
 // and normalization. Let the host own both queues and their SQLite updates.
 namespace {
+std::mutex g_loopback_net_mu;
+unsigned g_loopback_net_refcount[2] = {};
+bool g_loopback_net_forced[2] = {};
+
+bool supportsLoopbackNetworkAnalysis(uintptr_t base) {
+    static constexpr uint32_t code[] = {0x9103c313u, 0xb9400268u, 0x885ffe69u, 0x350000c9u};
+    return std::memcmp(reinterpret_cast<const void*>(base + 0x2c0d78), code, sizeof(code)) == 0;
+}
+
+std::atomic<uint32_t>& workerNetworkFlag(uint8_t* worker) {
+    static_assert(sizeof(std::atomic<uint32_t>) == 4 && std::atomic<uint32_t>::is_always_lock_free);
+    return *reinterpret_cast<std::atomic<uint32_t>*>(worker + 0xf0);
+}
+
+uint8_t* analysisWorker(uintptr_t base, uint8_t* engine, int slot, bool create) {
+    auto worker = *reinterpret_cast<uint8_t* const*>(engine + (slot ? 0x2820 : 0x2848));
+    if (!worker && create) {
+        worker = reinterpret_cast<uint8_t* (*)(void*)>(base + (slot ? 0x301040 : 0x3010c0))(engine);
+    }
+    return worker;
+}
+
 bool supportsBpm(uintptr_t base, const OffsetSet* offsets) {
     if (!base || !offsets || std::strcmp(offsets->version_label, "2.30.1") != 0) return false;
     static constexpr struct { uintptr_t offset; uint32_t code[4]; } checks[] = {
@@ -711,12 +2023,12 @@ Java_io_github_neutronlyrichook_HookEntry_nativeReadBpms(JNIEnv* env, jclass, jl
     using Lookup = const int* (*)(void*, int64_t);
     auto lookup = reinterpret_cast<Lookup>(base + 0x1c9088);
     bool empty = false;
-    for (jsize start = 0; start < size && !empty; start += 256) {
+    for (jsize start = 0; start < size && !empty; start += 2048) {
         NeutronMutexGuard lock(base, offsets);
         if (!lock.locked()) return nullptr;
         auto db = *reinterpret_cast<uint8_t* const*>(base + 0x194bf08);
         if (!db || !*reinterpret_cast<void* const*>(db + 0x5d8)) return nullptr;
-        for (jsize i = start; i < std::min(size, start + 256); ++i) {
+        for (jsize i = start; i < std::min(size, start + 2048); ++i) {
             const int* value = lookup(db, guids[i]);
             if (value && *value > 0) values[i] = *value;
             // An empty host map causes every lookup to reload the whole table.
@@ -759,6 +2071,37 @@ Java_io_github_neutronlyrichook_HookEntry_nativeGainMode(JNIEnv*, jclass) {
     return engine ? gainMode(engine) : -1;
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeSetLoopbackNetworkAnalysis(
+        JNIEnv*, jclass, jint mode, jboolean enable) {
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    const OffsetSet* offsets = g_matched_offsets;
+    if (!supportsBpm(base, offsets) || !supportsLoopbackNetworkAnalysis(base)) return JNI_FALSE;
+    const int slot = mode == 0 ? 0 : 1;
+    std::lock_guard<std::mutex> guard(g_loopback_net_mu);
+    auto& refs = g_loopback_net_refcount[slot];
+    auto& forced = g_loopback_net_forced[slot];
+    if (enable != JNI_TRUE) {
+        if (refs == 0 || --refs != 0 || !forced) return JNI_TRUE;
+        forced = false;
+    }
+    NeutronMutexGuard lock(base, offsets);
+    if (!lock.locked()) return JNI_FALSE;
+    auto engine = *reinterpret_cast<uint8_t* const*>(base + offsets->engine_ptr_off);
+    auto worker = engine ? analysisWorker(base, engine, slot, enable == JNI_TRUE) : nullptr;
+    if (enable == JNI_TRUE) {
+        if (!worker || *reinterpret_cast<const int*>(worker + 0x40) != (slot ? 0 : 1)) return JNI_FALSE;
+        auto& flag = workerNetworkFlag(worker);
+        const bool first = ++refs == 1;
+        const bool disabled = flag.load(std::memory_order_acquire) == 0;
+        if (first) forced = disabled;
+        if (disabled) flag.store(1, std::memory_order_release);
+    } else {
+        if (worker) workerNetworkFlag(worker).store(0, std::memory_order_release);
+    }
+    return JNI_TRUE;
+}
+
 // With a null path just read the remaining count (including the active job).
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_neutronlyrichook_HookEntry_nativeAnalysis(JNIEnv* env, jclass, jlong guid, jbyteArray path,
@@ -774,15 +2117,22 @@ Java_io_github_neutronlyrichook_HookEntry_nativeAnalysis(JNIEnv* env, jclass, jl
         env->GetByteArrayRegion(path, 0, size, reinterpret_cast<jbyte*>(utf8.data()));
         if (env->ExceptionCheck() || std::memchr(utf8.data(), 0, size)) return -1;
     }
+    const int slot = mode == 0 ? 0 : 1;
+    std::unique_lock<std::mutex> loopbackLock(g_loopback_net_mu, std::defer_lock);
+    if (!utf8.empty()) {
+        constexpr std::string_view prefix = "http://127.0.0.1:";
+        const std::string_view name(utf8.data(), utf8.size());
+        if (name.compare(0, prefix.size(), prefix) == 0 && name.find("/p115/") != name.npos &&
+            supportsLoopbackNetworkAnalysis(base)) loopbackLock.lock();
+    }
     NeutronMutexGuard lock(base, offsets);
     if (!lock.locked()) return -1;
     auto engine = *reinterpret_cast<uint8_t* const*>(base + offsets->engine_ptr_off);
     auto db = *reinterpret_cast<void* const*>(base + 0x194bf08);
     if (!engine || !db) return -1;
     if (mode && path && mode != gainMode(engine)) return -2;
-    auto worker = *reinterpret_cast<uint8_t* const*>(engine + (mode ? 0x2820 : 0x2848));
+    auto worker = analysisWorker(base, engine, slot, path != nullptr);
     if (!worker && !path) return 0;
-    if (!worker) worker = reinterpret_cast<uint8_t* (*)(void*)>(base + (mode ? 0x301040 : 0x3010c0))(engine);
     if (!worker || *reinterpret_cast<const int*>(worker + 0x40) != (mode ? 0 : 1)) return -1;
     auto remaining = reinterpret_cast<int (*)(void*)>(base + 0x2c28c8);
     if (path) {
@@ -815,6 +2165,9 @@ Java_io_github_neutronlyrichook_HookEntry_nativeAnalysis(JNIEnv* env, jclass, jl
         const int64_t wholeTrack[3] = {};
         using Enqueue = void (*)(void*, int64_t, const char* const*, const int64_t*,
                                  int, bool, bool, bool, int, void*);
+        if (loopbackLock.owns_lock() && g_loopback_net_refcount[slot] > 0) {
+            workerNetworkFlag(worker).store(1, std::memory_order_release);
+        }
         reinterpret_cast<Enqueue>(base + 0x2c1d78)(
             worker, guid, &name, wholeTrack, preset, mode != 0, mode && engine[0x98e], true, 0, nullptr);
         reinterpret_cast<AssignString>(base + 0x12f4b5c)(&name, &empty);
@@ -837,8 +2190,16 @@ struct MetadataBatch {
     PendingStatement entries;
 };
 
+std::atomic<int> g_supports_metadata_reload_cache{-1};
+
 bool supportsMetadataReload(uintptr_t base, const OffsetSet* offsets) {
-    if (!supportsBpm(base, offsets)) return false;
+    if (!base || !offsets) return false;
+    int cached = g_supports_metadata_reload_cache.load(std::memory_order_acquire);
+    if (cached >= 0) return cached == 1;
+    if (!supportsBpm(base, offsets)) {
+        g_supports_metadata_reload_cache.store(0, std::memory_order_release);
+        return false;
+    }
     static constexpr struct { uintptr_t offset; uint32_t code; } checks[] = {
         {0x3ab3a0, 0xd104c3ff}, {0x3ab4e8, 0x97fffb9c}, {0x3d8fa0, 0x320003e8},
         {0x3a9c70, 0xd000ad08}, {0x160c68, 0xd10143ff}, {0x51b530, 0xa9be4ff4},
@@ -847,7 +2208,88 @@ bool supportsMetadataReload(uintptr_t base, const OffsetSet* offsets) {
         {0x14a04e0, 0xb40000a0}, {0x522d30, 0xa9bc5ff8}
     };
     for (const auto& check : checks) {
-        if (*reinterpret_cast<const uint32_t*>(base + check.offset) != check.code) return false;
+        if (*reinterpret_cast<const uint32_t*>(base + check.offset) != check.code) {
+            g_supports_metadata_reload_cache.store(0, std::memory_order_release);
+            return false;
+        }
+    }
+    g_supports_metadata_reload_cache.store(1, std::memory_order_release);
+    return true;
+}
+
+inline bool fileStampMatches(const char* path, int64_t size, int64_t modified_ms) {
+    struct stat info{};
+    if (stat(path, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size != size) return false;
+    const int64_t exact_ms = info.st_mtim.tv_sec * 1000LL + info.st_mtim.tv_nsec / 1000000LL;
+    if (exact_ms == modified_ms) return true;
+    // Compatibility for callers whose Files.readAttributes truncates mtime to whole seconds.
+    return (modified_ms % 1000LL == 0LL) && (info.st_mtim.tv_sec * 1000LL == modified_ms);
+}
+
+bool extractTrackMetadataSql(
+        MetadataBatch* batch,
+        int64_t guid,
+        std::vector<std::string>& out_sql,
+        std::unordered_set<std::string>& emitted_entities) {
+    if (batch->state != 1 || batch->depth != 1) return false;
+    std::vector<std::string> retained;
+    retained.reserve(16);
+    const std::string guid_str = std::to_string(guid);
+    const std::string expected_del = "DELETE FROM plist_music_details WHERE guid = " + guid_str;
+    const std::string expected_ins = "VALUES (" + guid_str + ", ";
+    bool matched = false;
+    bool inserted = false;
+    for (auto* node = batch->entries.next; node != &batch->entries; node = node->next) {
+        if (!node || !node->sql || !*node->sql || retained.size() >= 4096) return false;
+        const std::string sql(*node->sql);
+        if (sql.compare(0, 30, "DELETE FROM plist_music WHERE ") == 0 ||
+            sql.compare(0, 25, "INSERT INTO plist_music (") == 0) {
+            continue;
+        }
+        if (sql.compare(0, 38, "DELETE FROM plist_music_details WHERE ") == 0) {
+            if (matched || sql != expected_del) return false;
+            matched = true;
+        } else if (sql.compare(0, 33, "INSERT INTO plist_music_details (") == 0) {
+            if (inserted || sql.find(expected_ins) == std::string::npos) return false;
+            inserted = true;
+        }
+        retained.push_back(sql);
+    }
+    if (!matched || !inserted) return false;
+
+    // Deduplicate repeated entity DELETE+INSERT / REPLACE pairs across tracks in the same batch.
+    auto isEntityDelete = [](const std::string& s) {
+        return s.compare(0, 31, "DELETE FROM plist_artist WHERE ") == 0 ||
+               s.compare(0, 33, "DELETE FROM plist_composer WHERE ") == 0 ||
+               s.compare(0, 30, "DELETE FROM plist_genre WHERE ") == 0 ||
+               s.compare(0, 37, "DELETE FROM plist_album_artist WHERE ") == 0 ||
+               s.compare(0, 39, "DELETE FROM plist_album_composer WHERE ") == 0;
+    };
+    auto isEntityInsert = [](const std::string& s) {
+        return s.compare(0, 26, "INSERT INTO plist_artist (") == 0 ||
+               s.compare(0, 28, "INSERT INTO plist_composer (") == 0 ||
+               s.compare(0, 25, "INSERT INTO plist_genre (") == 0 ||
+               s.compare(0, 32, "INSERT INTO plist_album_artist (") == 0 ||
+               s.compare(0, 34, "INSERT INTO plist_album_composer (") == 0 ||
+               s.compare(0, 26, "REPLACE INTO plist_album (") == 0;
+    };
+
+    for (size_t i = 0; i < retained.size(); ++i) {
+        const std::string& cur = retained[i];
+        if (isEntityDelete(cur) && i + 1 < retained.size() && isEntityInsert(retained[i + 1])) {
+            const std::string& ins = retained[i + 1];
+            if (emitted_entities.insert(ins).second) {
+                out_sql.push_back(cur);
+                out_sql.push_back(ins);
+            }
+            ++i;
+        } else if (cur.compare(0, 26, "REPLACE INTO plist_album (") == 0) {
+            if (emitted_entities.insert(cur).second) {
+                out_sql.push_back(cur);
+            }
+        } else {
+            out_sql.push_back(cur);
+        }
     }
     return true;
 }
@@ -907,6 +2349,103 @@ bool retainTrackMetadata(uintptr_t base, MetadataBatch* batch, int64_t guid) {
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeReloadHostLibrary(JNIEnv*, jclass) {
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    const OffsetSet* offsets = g_matched_offsets;
+    if (!supportsMetadataReload(base, offsets) || std::strcmp(offsets->version_label, "2.30.1") != 0) {
+        return JNI_FALSE;
+    }
+    static constexpr uint32_t reloadCode[] = {0xa9bc5ff8u, 0xa90157f6u, 0xa9024ff4u, 0xa9037bfdu};
+    static constexpr uint32_t notifyCode[] = {0xa9bd57f6u, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu};
+    static constexpr char event[] = "DB_SOURCE_UPDATED";
+    const auto eventName = reinterpret_cast<const char*>(base + 0x150dc91);
+    if (std::memcmp(reinterpret_cast<const void*>(base + 0x328748), reloadCode, sizeof(reloadCode)) ||
+        std::memcmp(reinterpret_cast<const void*>(base + 0x33ee28), notifyCode, sizeof(notifyCode)) ||
+        std::memcmp(eventName, event, sizeof(event))) return JNI_FALSE;
+    void* engine;
+    {
+        NeutronMutexGuard lock(base, offsets);
+        if (!lock.locked()) return JNI_FALSE;
+        engine = *reinterpret_cast<void* const*>(base + offsets->engine_ptr_off);
+    }
+    if (!engine) return JNI_FALSE;
+    reinterpret_cast<void (*)(void*, int, int)>(base + 0x328748)(engine, 1, 1);
+    reinterpret_cast<void (*)(void*, const char*, int)>(base + 0x33ee28)(engine, eventName, 0);
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeExecHostSqlBatch(JNIEnv* env, jclass, jobjectArray statements) {
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    const OffsetSet* offsets = g_matched_offsets;
+    if (!statements || !supportsMetadataReload(base, offsets) ||
+        !g_orig_run_source_refresh || !g_orig_run_source_scan ||
+        !g_orig_delete_plist_music || !g_orig_delete_music_details ||
+        !g_sqlite_api_verified.load(std::memory_order_acquire)) return JNI_FALSE;
+    const jsize count = env->GetArrayLength(statements);
+    if (count < 1 || count > 4096) return JNI_FALSE;
+    std::vector<std::string> sql;
+    sql.reserve(count);
+    for (jsize i = 0; i < count; ++i) {
+        auto bytes = static_cast<jbyteArray>(env->GetObjectArrayElement(statements, i));
+        if (!bytes) return JNI_FALSE;
+        const jsize length = env->GetArrayLength(bytes);
+        if (length < 1 || length > 128 * 1024) {
+            env->DeleteLocalRef(bytes);
+            return JNI_FALSE;
+        }
+        std::string& statement = sql.emplace_back(static_cast<size_t>(length), '\0');
+        env->GetByteArrayRegion(bytes, 0, length, reinterpret_cast<jbyte*>(statement.data()));
+        env->DeleteLocalRef(bytes);
+        if (env->ExceptionCheck() || statement.find('\0') != std::string::npos) return JNI_FALSE;
+    }
+
+    NeutronMutexGuard lock(base, offsets);
+    if (!lock.locked()) return JNI_FALSE;
+    auto db = *reinterpret_cast<uint8_t* const*>(base + 0x194bf08);
+    auto handle = db ? *reinterpret_cast<uint8_t* const*>(db + 0x5d8) : nullptr;
+    auto connection = handle ? *reinterpret_cast<void* const*>(handle + 0x18) : nullptr;
+    if (!connection) return JNI_FALSE;
+    auto thread = reinterpret_cast<uintptr_t (*)()>(base + 0x14a7288)();
+    auto batch = reinterpret_cast<MetadataBatch* (*)(void*, uintptr_t)>(base + 0x51cb60)(connection, thread);
+    using Transaction = int (*)(void*, bool);
+    auto cancel_batch = reinterpret_cast<void (*)(MetadataBatch*)>(base + 0x522c30);
+    if (!batch || batch->state || batch->depth ||
+        reinterpret_cast<Transaction>(base + 0x51b530)(handle, true) != 0) return JNI_FALSE;
+    auto enqueue = reinterpret_cast<void (*)(MetadataBatch*, const char*)>(base + 0x51afb8);
+    for (const auto& statement : sql) enqueue(batch, statement.c_str());
+    if (reinterpret_cast<Transaction>(base + 0x51b5c0)(handle, true) == 0) return JNI_TRUE;
+    cancel_batch(batch);
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeHashPath(JNIEnv* env, jclass, jbyteArray bytes) {
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    if (!bytes || !supportsMetadataReload(base, g_matched_offsets)) return 0;
+    const jsize length = env->GetArrayLength(bytes);
+    if (length <= 0 || length > 128 * 1024) return 0;
+    std::string path(static_cast<size_t>(length), '\0');
+    env->GetByteArrayRegion(bytes, 0, length, reinterpret_cast<jbyte*>(path.data()));
+    if (env->ExceptionCheck() || path.find('\0') != std::string::npos) return 0;
+    auto hash = reinterpret_cast<int64_t (*)(const char*, int, const char*, int)>(base + 0x160c68);
+    return hash(path.data(), length, nullptr, 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeSetPan115Sources(JNIEnv* env, jclass, jintArray sources) {
+    if (!sources) return;
+    const jsize length = env->GetArrayLength(sources);
+    std::vector<jint> ids(static_cast<size_t>(length));
+    if (length > 0) env->GetIntArrayRegion(sources, 0, length, ids.data());
+    if (env->ExceptionCheck()) return;
+    std::unordered_set<uint32_t> next;
+    for (jint id : ids) if (id > 0) next.insert(static_cast<uint32_t>(id));
+    std::lock_guard<std::mutex> lock(g_pan115_sources_mutex);
+    g_pan115_sources.swap(next);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_neutronlyrichook_HookEntry_nativeReloadMetadata(
         JNIEnv* env, jclass, jint source, jlong guid, jbyteArray bytes, jlong size, jlong modified) {
     const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
@@ -921,9 +2460,7 @@ Java_io_github_neutronlyrichook_HookEntry_nativeReloadMetadata(
     auto hash = reinterpret_cast<int64_t (*)(const char*, int, const char*, int)>(base + 0x160c68);
     if (hash(path.data(), length, nullptr, 0) != guid) return JNI_FALSE;
     auto unchanged = [&]() {
-        struct stat info{};
-        return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && info.st_size == size &&
-            info.st_mtim.tv_sec * 1000LL + info.st_mtim.tv_nsec / 1000000 == modified;
+        return fileStampMatches(path.c_str(), size, modified);
     };
     NeutronMutexGuard lock(base, offsets);
     if (!lock.locked() || !unchanged()) return JNI_FALSE;
@@ -942,6 +2479,431 @@ Java_io_github_neutronlyrichook_HookEntry_nativeReloadMetadata(
         return JNI_FALSE;
     }
     return reinterpret_cast<Transaction>(base + 0x51b5c0)(handle, true) == 0;
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeRefreshSourceMetadata(
+        JNIEnv* env,
+        jclass,
+        jint source,
+        jobjectArray jroots,
+        jlongArray jprev_guids,
+        jlongArray jprev_sizes,
+        jlongArray jprev_mods,
+        jboolean prev_whole_sec_only,
+        jlongArray jskip_guids,
+        jintArray jout_counts) {
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    const OffsetSet* offsets = g_matched_offsets;
+    if (!supportsMetadataReload(base, offsets) || !g_sqlite_api_verified.load(std::memory_order_acquire) ||
+        !source || !jroots || !jout_counts || env->GetArrayLength(jout_counts) < 4) {
+        return nullptr;
+    }
+
+    const auto t_start = std::chrono::steady_clock::now();
+    std::vector<std::string> roots;
+    const jsize root_count = env->GetArrayLength(jroots);
+    roots.reserve(static_cast<size_t>(root_count));
+    for (jsize i = 0; i < root_count; ++i) {
+        auto arr = static_cast<jbyteArray>(env->GetObjectArrayElement(jroots, i));
+        if (!arr) continue;
+        jsize len = env->GetArrayLength(arr);
+        if (len > 0 && len < 4096) {
+            std::string r(static_cast<size_t>(len), '\0');
+            env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte*>(r.data()));
+            roots.push_back(std::move(r));
+        }
+        env->DeleteLocalRef(arr);
+    }
+    if (env->ExceptionCheck() || roots.empty()) return nullptr;
+
+    struct StampPair {
+        int64_t size = 0;
+        int64_t modified = 0;
+    };
+    std::unordered_map<int64_t, StampPair> prev_map;
+    if (jprev_guids && jprev_sizes && jprev_mods) {
+        jsize n = env->GetArrayLength(jprev_guids);
+        if (n > 0 && n == env->GetArrayLength(jprev_sizes) && n == env->GetArrayLength(jprev_mods)) {
+            std::vector<jlong> g(n), s(n), m(n);
+            env->GetLongArrayRegion(jprev_guids, 0, n, g.data());
+            env->GetLongArrayRegion(jprev_sizes, 0, n, s.data());
+            env->GetLongArrayRegion(jprev_mods, 0, n, m.data());
+            if (env->ExceptionCheck()) return nullptr;
+            prev_map.reserve(static_cast<size_t>(n) * 2);
+            for (jsize i = 0; i < n; ++i) {
+                prev_map[g[i]] = StampPair{s[i], m[i]};
+            }
+        }
+    }
+
+    std::unordered_set<int64_t> skip_set;
+    if (jskip_guids) {
+        jsize n = env->GetArrayLength(jskip_guids);
+        if (n > 0) {
+            std::vector<jlong> sk(n);
+            env->GetLongArrayRegion(jskip_guids, 0, n, sk.data());
+            if (env->ExceptionCheck()) return nullptr;
+            skip_set.reserve(static_cast<size_t>(n) * 2);
+            for (jlong v : sk) skip_set.insert(v);
+        }
+    }
+
+    // Step 1: Query source tracks directly from Neutron's live SQLite connection (zero DB file copy).
+    struct TrackRow {
+        int64_t guid = 0;
+        int64_t catalog_sec = 0;
+        std::string path;
+        bool has_prev = false;
+        StampPair prev{};
+        bool stat_ok = false;
+        StampPair cur{};
+        bool needs_reload = false;
+    };
+    std::vector<TrackRow> rows;
+    {
+        auto db = *reinterpret_cast<uint8_t* const*>(base + 0x194bf08);
+        auto handle = db ? *reinterpret_cast<uint8_t* const*>(db + 0x5d8) : nullptr;
+        auto connection = handle ? *reinterpret_cast<void* const*>(handle + 0x18) : nullptr;
+        if (!connection) return nullptr;
+        std::string sql =
+            "SELECT m.guid, d.path, m.filename, m.filetime "
+            "FROM plist_music p JOIN plist_music_details m ON m.guid = p.guid "
+            "JOIN plist_directory d ON d.guid = m.loc "
+            "WHERE p.plist = " + std::to_string(source) +
+            " AND COALESCE(m.cue, 0) = 0 AND m.guid != 0 ORDER BY m.loc";
+        rows.reserve(std::max<size_t>(prev_map.size(), 256));
+        const bool ok = queryHostSql(base, connection, sql.c_str(),
+                                     [&](void* row, void* (*getCol)(void*, uint32_t)) {
+            int64_t guid = hostFieldInt64(base, getCol(row, 0));
+            const char* dir = hostFieldCStr(base, getCol(row, 1));
+            const char* name = hostFieldCStr(base, getCol(row, 2));
+            int64_t ftime = hostFieldInt64(base, getCol(row, 3));
+            if (!guid || !dir || !name || dir[0] != '/') return;
+            size_t nlen = std::strlen(name);
+            if (nlen == 0 || std::strchr(name, '/') != nullptr) return;
+            bool blank = true;
+            for (size_t i = 0; i < nlen; ++i) {
+                if (!std::isspace(static_cast<unsigned char>(name[i]))) { blank = false; break; }
+            }
+            if (blank || (nlen == 1 && name[0] == '.') || (nlen == 2 && name[0] == '.' && name[1] == '.')) return;
+            size_t dlen = std::strlen(dir);
+            while (dlen > 1 && dir[dlen - 1] == '/') --dlen;
+            std::string dir_check;
+            dir_check.reserve(dlen + 1);
+            dir_check.append(dir, dlen);
+            dir_check.push_back('/');
+            if (dir_check.find("/../") != std::string::npos) return;
+            std::string full;
+            full.reserve(dlen + 1 + nlen);
+            full.append(dir, dlen);
+            full.push_back('/');
+            full.append(name, nlen);
+            if (full.size() < 3 || full.size() >= 4096) return;
+            bool in_root = false;
+            for (const auto& r : roots) {
+                if (full.size() >= r.size() && full.compare(0, r.size(), r) == 0) {
+                    in_root = true;
+                    break;
+                }
+            }
+            if (!in_root) return;
+            TrackRow tr;
+            tr.guid = guid;
+            tr.catalog_sec = ftime;
+            tr.path = std::move(full);
+            auto pit = prev_map.find(guid);
+            if (pit != prev_map.end()) {
+                tr.has_prev = true;
+                tr.prev = pit->second;
+            }
+            rows.push_back(std::move(tr));
+        });
+        if (!ok) return nullptr;
+    }
+
+    // Step 2: Parallel stat() across native worker pool (grouped by m.loc directory order!).
+    const size_t total_rows = rows.size();
+    const bool whole_sec = (prev_whole_sec_only == JNI_TRUE);
+    auto hash_fn = reinterpret_cast<int64_t (*)(const char*, int, const char*, int)>(base + 0x160c68);
+
+    auto statSlice = [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            TrackRow& tr = rows[i];
+            struct stat st{};
+            if (stat(tr.path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                tr.stat_ok = true;
+                tr.cur.size = static_cast<int64_t>(st.st_size);
+                tr.cur.modified = st.st_mtim.tv_sec * 1000LL + st.st_mtim.tv_nsec / 1000000LL;
+                if (tr.has_prev) {
+                    if (whole_sec) {
+                        tr.needs_reload = (tr.cur.size != tr.prev.size) ||
+                                          (st.st_mtim.tv_sec * 1000LL != tr.prev.modified);
+                    } else {
+                        tr.needs_reload = (tr.cur.size != tr.prev.size) ||
+                                          (tr.cur.modified != tr.prev.modified);
+                    }
+                } else {
+                    tr.needs_reload = (st.st_mtim.tv_sec != tr.catalog_sec);
+                }
+            }
+        }
+    };
+
+    if (total_rows >= 64) {
+        const size_t nthreads = NativeWorkerPool::instance().threadCount();
+        const size_t slice = (total_rows + nthreads - 1) / nthreads;
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+        size_t remaining = 0;
+        for (size_t t = 0; t < nthreads; ++t) {
+            size_t b = t * slice;
+            if (b >= total_rows) break;
+            size_t e = std::min(total_rows, b + slice);
+            ++remaining;
+            NativeWorkerPool::instance().submit([&, b, e]() {
+                statSlice(b, e);
+                std::lock_guard<std::mutex> lk(done_mu);
+                if (--remaining == 0) done_cv.notify_one();
+            });
+        }
+        std::unique_lock<std::mutex> lk(done_mu);
+        done_cv.wait(lk, [&]() { return remaining == 0; });
+    } else if (total_rows > 0) {
+        statSlice(0, total_rows);
+    }
+
+    int32_t checked = static_cast<int32_t>(total_rows);
+    int32_t updated = 0;
+    int32_t failed = 0;
+    std::vector<size_t> reload_indices;
+    std::unordered_map<int64_t, StampPair> next_map;
+    next_map.reserve(total_rows * 2 + 16);
+    std::unordered_set<int64_t> queued_guids;
+
+    for (size_t i = 0; i < total_rows; ++i) {
+        TrackRow& tr = rows[i];
+        if (!tr.stat_ok) {
+            ++failed;
+            if (tr.has_prev) next_map[tr.guid] = tr.prev;
+            continue;
+        }
+        if (tr.needs_reload && skip_set.find(tr.guid) == skip_set.end() &&
+            queued_guids.insert(tr.guid).second) {
+            if (hash_fn(tr.path.data(), static_cast<int>(tr.path.size()), nullptr, 0) != tr.guid) {
+                ++failed;
+                if (tr.has_prev) next_map[tr.guid] = tr.prev;
+            } else {
+                reload_indices.push_back(i);
+            }
+        } else {
+            next_map[tr.guid] = tr.cur;
+        }
+    }
+
+    const auto t_stat = std::chrono::steady_clock::now();
+    if (g_on_meta_progress_mid && total_rows > 0) {
+        notifyJava(g_on_meta_progress_mid, checked, updated, failed);
+    }
+
+    // Step 3: Parallel audio decode + chunked SQLite transaction commits for changed tracks.
+    if (!reload_indices.empty()) {
+        tuneSqliteForBulkOp(base);
+        static constexpr size_t kReloadChunk = 64;
+        std::unordered_set<std::string> source_emitted_entities;
+        source_emitted_entities.reserve(1024);
+
+        auto assign = reinterpret_cast<void* (*)(const char**, const char*, size_t)>(base + 0x12f4344);
+        auto release = reinterpret_cast<void* (*)(const char**, const char* const*)>(base + 0x12f4b5c);
+        auto open_dec = g_orig_open_decoder
+            ? g_orig_open_decoder
+            : reinterpret_cast<OpenDecoderFn>(base + 0x150138);
+        using Transaction = int (*)(void*, bool);
+        auto begin_tx = reinterpret_cast<Transaction>(base + 0x51b530);
+        auto commit_tx = reinterpret_cast<Transaction>(base + 0x51b5c0);
+        auto clear_batch = reinterpret_cast<void (*)(MetadataBatch*)>(base + 0x522c38);
+        auto cancel_batch = reinterpret_cast<void (*)(MetadataBatch*)>(base + 0x522c30);
+        auto enqueue_sql = reinterpret_cast<void (*)(MetadataBatch*, const char*)>(base + 0x51afb8);
+
+        for (size_t cstart = 0; cstart < reload_indices.size(); cstart += kReloadChunk) {
+            const size_t cend = std::min(reload_indices.size(), cstart + kReloadChunk);
+            const size_t csize = cend - cstart;
+
+            // Phase A: Pre-open decoders in parallel OUTSIDE NeutronMutexGuard!
+            std::vector<void*> decoders(csize, nullptr);
+            if (g_orig_open_decoder && csize >= 2) {
+                const size_t nthreads = std::min(csize, NativeWorkerPool::instance().threadCount());
+                std::atomic<size_t> next_slot{0};
+                std::mutex done_mu;
+                std::condition_variable done_cv;
+                size_t remaining = nthreads;
+                for (size_t t = 0; t < nthreads; ++t) {
+                    NativeWorkerPool::instance().submit([&]() {
+                        const char* empty = *reinterpret_cast<const char* const*>(base + 0x193dde8) + 24;
+                        for (;;) {
+                            size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed);
+                            if (slot >= csize) break;
+                            const TrackRow& tr = rows[reload_indices[cstart + slot]];
+                            if (!fileStampMatches(tr.path.c_str(), tr.cur.size, tr.cur.modified)) continue;
+                            const char* cow = empty;
+                            assign(&cow, tr.path.data(), tr.path.size());
+                            decoders[slot] = open_dec(&cow, 0x0au);
+                            release(&cow, &empty);
+                        }
+                        std::lock_guard<std::mutex> lk(done_mu);
+                        if (--remaining == 0) done_cv.notify_one();
+                    });
+                }
+                std::unique_lock<std::mutex> lk(done_mu);
+                done_cv.wait(lk, [&]() { return remaining == 0; });
+            } else {
+                const char* empty = *reinterpret_cast<const char* const*>(base + 0x193dde8) + 24;
+                for (size_t slot = 0; slot < csize; ++slot) {
+                    const TrackRow& tr = rows[reload_indices[cstart + slot]];
+                    if (!fileStampMatches(tr.path.c_str(), tr.cur.size, tr.cur.modified)) continue;
+                    const char* cow = empty;
+                    assign(&cow, tr.path.data(), tr.path.size());
+                    decoders[slot] = open_dec(&cow, 0x0au);
+                    release(&cow, &empty);
+                }
+            }
+
+            // Phase B: Extract SQL & commit the whole 64-track chunk in ONE SQLite transaction.
+            std::vector<size_t> chunk_ok_indices;
+            chunk_ok_indices.reserve(csize);
+            std::vector<std::string> chunk_sql;
+            chunk_sql.reserve(csize * 12);
+            std::unordered_set<std::string> chunk_entities = source_emitted_entities;
+            bool committed = false;
+
+            {
+                NeutronMutexGuard lock(base, offsets);
+                auto db = *reinterpret_cast<uint8_t* const*>(base + 0x194bf08);
+                auto handle = db ? *reinterpret_cast<uint8_t* const*>(db + 0x5d8) : nullptr;
+                auto connection = handle ? *reinterpret_cast<void* const*>(handle + 0x18) : nullptr;
+                auto thread = reinterpret_cast<uintptr_t (*)()>(base + 0x14a7288)();
+                auto batch = connection
+                    ? reinterpret_cast<MetadataBatch* (*)(void*, uintptr_t)>(base + 0x51cb60)(connection, thread)
+                    : nullptr;
+                if (lock.locked() && batch && !batch->state && !batch->depth && begin_tx(handle, true) == 0) {
+                    for (size_t slot = 0; slot < csize; ++slot) {
+                        const size_t row_idx = reload_indices[cstart + slot];
+                        const TrackRow& tr = rows[row_idx];
+                        void* dec = decoders[slot];
+                        decoders[slot] = nullptr;
+                        if (!dec) {
+                            ++failed;
+                            if (tr.has_prev) next_map[tr.guid] = tr.prev;
+                            continue;
+                        }
+                        if (!fileStampMatches(tr.path.c_str(), tr.cur.size, tr.cur.modified)) {
+                            closeAndDestroyDecoder(dec);
+                            ++failed;
+                            if (tr.has_prev) next_map[tr.guid] = tr.prev;
+                            continue;
+                        }
+                        if (g_orig_open_decoder) {
+                            g_single_shot_decoder = dec;
+                            g_single_shot_path = tr.path.c_str();
+                            g_single_shot_flags = 0x0au;
+                        } else {
+                            closeAndDestroyDecoder(dec);
+                        }
+                        const bool read_ok = readSingleTrack(base, static_cast<uint32_t>(source), tr.path);
+                        if (g_single_shot_decoder) {
+                            closeAndDestroyDecoder(g_single_shot_decoder);
+                            g_single_shot_decoder = nullptr;
+                            g_single_shot_path = nullptr;
+                        }
+                        const size_t sql_before = chunk_sql.size();
+                        bool track_ok = read_ok &&
+                            fileStampMatches(tr.path.c_str(), tr.cur.size, tr.cur.modified) &&
+                            extractTrackMetadataSql(batch, tr.guid, chunk_sql, chunk_entities);
+                        clear_batch(batch);
+                        if (track_ok) {
+                            chunk_ok_indices.push_back(row_idx);
+                        } else {
+                            chunk_sql.resize(sql_before);
+                            ++failed;
+                            if (tr.has_prev) next_map[tr.guid] = tr.prev;
+                        }
+                    }
+                    if (!chunk_sql.empty()) {
+                        for (const auto& s : chunk_sql) enqueue_sql(batch, s.c_str());
+                        if (commit_tx(handle, true) == 0) {
+                            committed = true;
+                        } else {
+                            cancel_batch(batch);
+                        }
+                    } else {
+                        cancel_batch(batch);
+                    }
+                }
+            }
+
+            // Close any leftover pre-opened decoders if lock/tx failed.
+            for (void* dec : decoders) {
+                if (dec) closeAndDestroyDecoder(dec);
+            }
+
+            if (committed) {
+                source_emitted_entities.swap(chunk_entities);
+                for (size_t row_idx : chunk_ok_indices) {
+                    const TrackRow& tr = rows[row_idx];
+                    next_map[tr.guid] = tr.cur;
+                    ++updated;
+                }
+            } else {
+                for (size_t row_idx : chunk_ok_indices) {
+                    const TrackRow& tr = rows[row_idx];
+                    ++failed;
+                    if (tr.has_prev) next_map[tr.guid] = tr.prev;
+                }
+            }
+
+            if (g_on_meta_progress_mid) {
+                notifyJava(g_on_meta_progress_mid, checked, updated, failed);
+            }
+        }
+    }
+
+    const auto t_end = std::chrono::steady_clock::now();
+    const auto stat_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_stat - t_start).count();
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_start).count();
+    LOGI("Native metadata refresh src=%d: checked=%d candidates=%zu updated=%d failed=%d (stat=%lldms total=%lldms)",
+         source, checked, reload_indices.size(), updated, failed,
+         static_cast<long long>(stat_ms), static_cast<long long>(total_ms));
+
+    // Check if stamp cache changed (or needs upgrade from v1 whole-second format).
+    bool cache_changed = whole_sec || (next_map.size() != prev_map.size());
+    if (!cache_changed) {
+        for (const auto& kv : next_map) {
+            auto pit = prev_map.find(kv.first);
+            if (pit == prev_map.end() || pit->second.size != kv.second.size ||
+                pit->second.modified != kv.second.modified) {
+                cache_changed = true;
+                break;
+            }
+        }
+    }
+
+    jint counts[4] = {checked, updated, failed, cache_changed ? 1 : 0};
+    env->SetIntArrayRegion(jout_counts, 0, 4, counts);
+
+    const jsize out_len = cache_changed ? static_cast<jsize>(next_map.size() * 3) : 0;
+    jlongArray out_arr = env->NewLongArray(out_len);
+    if (!out_arr) return nullptr;
+    if (out_len > 0) {
+        std::vector<jlong> packed;
+        packed.reserve(static_cast<size_t>(out_len));
+        for (const auto& kv : next_map) {
+            packed.push_back(kv.first);
+            packed.push_back(kv.second.size);
+            packed.push_back(kv.second.modified);
+        }
+        env->SetLongArrayRegion(out_arr, 0, out_len, packed.data());
+    }
+    return out_arr;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

@@ -7,9 +7,16 @@ internal data class LibraryScanSource(
 ) {
     data class Root(val guid: Long, val path: String)
 
-    val label: String get() = name.ifBlank {
-        roots.firstOrNull()?.path?.trimEnd('/')?.substringAfterLast('/')
-            ?.takeIf { it.isNotBlank() } ?: "音乐源 $guid"
+    val isPan115: Boolean get() = roots.any { isPan115SourcePath(it.path) }
+
+    val label: String get() {
+        val cloudRoot = roots.firstOrNull { isPan115SourcePath(it.path) }
+        if (cloudRoot != null) return Pan115Runtime.loaded()?.resolveDisplayDirName(cloudRoot.guid, cloudRoot.path)
+            ?: name.ifBlank { "115 网盘" }
+        return name.ifBlank {
+            roots.firstOrNull()?.path?.trimEnd('/')?.substringAfterLast('/')
+                ?.takeIf { it.isNotBlank() } ?: "音乐源 $guid"
+        }
     }
 }
 

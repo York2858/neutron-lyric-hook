@@ -17,20 +17,17 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
-/**
- * Pure Android View bottom-sheet replicating `lyricon-source`'s `ImmersiveLyricsSettings.kt`
- * (`main`, `style`, and `background` pages, excluding custom `.ttf` font pickers).
- */
+/** Settings for the lyric overlay and its library integrations. */
 class LyricSettingsSheet(
     private val activity: Activity,
     private val assets: HalcyonModuleAssets,
     initialSettings: LyricDisplaySettings,
     initialOffsetMs: Int,
     private val offsetEnabled: Boolean,
-    private val accentColor: Int,
     private val bottomInsetPx: Int,
     private val isLandscape: Boolean,
     private val onSettingsChanged: (LyricDisplaySettings) -> Unit,
@@ -82,7 +79,7 @@ class LyricSettingsSheet(
                     0f, 0f,
                     0f, 0f
                 )
-                setColor(0xF41A1D24.toInt())
+                setColor(PopupColors.BACKGROUND)
             }
             isClickable = true
         }
@@ -104,10 +101,10 @@ class LyricSettingsSheet(
         )
 
         backButton = TextView(activity).apply {
-            text = "‹ 返回歌词显示"
+            text = "‹ 返回设置"
             typeface = assets.sfMedium
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(0xFF66A6FF.toInt())
+            setTextColor(PopupColors.ACTION)
             setPadding(dp(8), dp(6), dp(12), dp(6))
             visibility = View.GONE
             setOnClickListener {
@@ -122,7 +119,7 @@ class LyricSettingsSheet(
         pageTitleView = TextView(activity).apply {
             typeface = assets.sfSemibold
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
-            setTextColor(Color.WHITE)
+            setTextColor(PopupColors.PRIMARY)
             setPadding(dp(10), dp(4), dp(10), dp(12))
         }
         sheetContainer.addView(pageTitleView)
@@ -178,286 +175,340 @@ class LyricSettingsSheet(
         if (next == settings) return
         settings = next
         onSettingsChanged(next)
-        if (preserveScroll) {
-            val savedY = scrollView.scrollY
-            renderPage(resetScroll = false)
-            scrollView.post { scrollView.scrollTo(0, savedY) }
-        }
+        if (preserveScroll) refreshPage()
+    }
+
+    private fun refreshPage() {
+        val savedY = scrollView.scrollY
+        renderPage(resetScroll = false)
+        scrollView.post { scrollView.scrollTo(0, savedY) }
     }
 
     private fun renderPage(resetScroll: Boolean) {
         contentColumn.removeAllViews()
         backButton.visibility = if (currentPage == PAGE_MAIN) View.GONE else View.VISIBLE
         pageTitleView.text = when (currentPage) {
-            PAGE_STYLE -> "歌词样式"
-            PAGE_BACKGROUND -> "歌词背景"
-            PAGE_AI_TRANSLATE -> "AI 翻译"
-            else -> "歌词显示"
+            PAGE_STYLE -> "排版与字号"
+            PAGE_EFFECTS -> "动效与特效"
+            PAGE_BACKGROUND -> "封面与背景"
+            PAGE_INTERACTION -> "屏幕与交互"
+            PAGE_AI_TRANSLATE -> "AI 歌词翻译"
+            PAGE_PAN115 -> "115 网盘曲库"
+            PAGE_AUDIO_ANALYSIS -> "曲库音频分析"
+            else -> "设置"
         }
 
         when (currentPage) {
             PAGE_MAIN -> buildMainPage()
             PAGE_STYLE -> buildStylePage()
+            PAGE_EFFECTS -> buildEffectsPage()
             PAGE_BACKGROUND -> buildBackgroundPage()
+            PAGE_INTERACTION -> buildInteractionPage()
             PAGE_AI_TRANSLATE -> buildAiTranslatePage()
+            PAGE_PAN115 -> Pan115SettingsViews.mount(activity, contentColumn, assets)
+            PAGE_AUDIO_ANALYSIS -> buildAudioAnalysisPage()
         }
 
         if (resetScroll) {
+            scrollView.scrollTo(0, 0)
             scrollView.post { scrollView.scrollTo(0, 0) }
         }
     }
 
     private fun buildMainPage() {
-        val card1 = createCard()
-        addToggle(card1, "显示罗马音 / 注音", settings.showRoma) { checked ->
+        val lyrics = createCard()
+        addToggle(lyrics, "罗马音 / 注音", settings.showRoma) { checked ->
             updateSettings(preserveScroll = true) { it.copy(showRoma = checked) }
         }
         if (settings.showRoma) {
-            addToggle(card1, "注音显示在原文下方", settings.pronunciationBelow) { checked ->
+            addToggle(lyrics, "注音显示在原文下方", settings.pronunciationBelow, indented = true) { checked ->
                 updateSettings { it.copy(pronunciationBelow = checked) }
             }
         }
-        addToggle(card1, "显示翻译", settings.showTranslation) { checked ->
+        addToggle(lyrics, "歌词翻译", settings.showTranslation) { checked ->
             updateSettings { it.copy(showTranslation = checked) }
         }
-        addToggle(card1, "逐字上浮", settings.wordLift) { checked ->
-            updateSettings { it.copy(wordLift = checked) }
-        }
-        addToggle(card1, "屏幕常亮", settings.keepScreenOn) { checked ->
-            updateSettings { it.copy(keepScreenOn = checked) }
-        }
-        addToggle(card1, "全屏显示（隐藏状态栏）", settings.fullscreen) { checked ->
-            updateSettings { it.copy(fullscreen = checked) }
-        }
-        addToggle(card1, "彩虹歌词", settings.rainbow) { checked ->
-            updateSettings { it.copy(rainbow = checked) }
-        }
-        addToggle(card1, "HDR 歌词高亮", settings.hdr) { checked ->
-            updateSettings { it.copy(hdr = checked) }
-        }
-        addToggle(card1, "动态视频封面", settings.videoCover) { checked ->
-            updateSettings { it.copy(videoCover = checked) }
-        }
-        addToggle(card1, "延音动效", settings.sustainMotion) { checked ->
-            updateSettings { it.copy(sustainMotion = checked) }
-        }
-        addToggle(card1, "透视效果", settings.perspective) { checked ->
-            updateSettings { it.copy(perspective = checked) }
-        }
-        addArrow(card1, "歌词样式") { switchPage(PAGE_STYLE) }
-        addArrow(card1, "歌词背景") { switchPage(PAGE_BACKGROUND) }
-        addArrow(card1, "AI 翻译", showDivider = false) { switchPage(PAGE_AI_TRANSLATE) }
-        addCard(card1)
-
-        val card2 = createCard()
-        addSlider(
-            parent = card2,
-            title = "延音触发时长（毫秒）",
-            value = settings.sustainThresholdMs,
-            min = 300,
-            max = 3000,
-            step = 50
-        ) { v ->
-            updateSettings { it.copy(sustainThresholdMs = v) }
-        }
-        addToggle(card2, "显示背景人声", settings.showBackingVocals) { checked ->
+        addToggle(lyrics, "背景人声", settings.showBackingVocals, "显示和声与伴唱歌词") { checked ->
             updateSettings { it.copy(showBackingVocals = checked) }
         }
-        addToggle(card2, "暂停时仅高亮当前歌词", settings.pauseCurrentOnly) { checked ->
-            updateSettings { it.copy(pauseCurrentOnly = checked) }
-        }
-        addToggle(card2, "点击歌词跳转并播放", settings.clickSeek) { checked ->
-            updateSettings(preserveScroll = true) { it.copy(clickSeek = checked) }
-        }
-        if (settings.clickSeek) {
-            addToggle(card2, "逐字精确跳转", settings.wordSeek) { checked ->
-                updateSettings { it.copy(wordSeek = checked) }
-            }
-        }
-        addToggle(card2, "歌词触摸反馈", settings.touchFeedback) { checked ->
-            updateSettings { it.copy(touchFeedback = checked) }
-        }
         addSlider(
-            parent = card2,
-            title = "歌词偏移（毫秒）",
-            value = offsetMs,
-            min = -5000,
-            max = 5000,
-            step = 50,
+            lyrics, "歌词时间偏移", offsetMs, -5000, 5000, step = 50,
             enabled = offsetEnabled,
-            summary = if (offsetEnabled) "按歌曲独立保存。" else "请先播放有歌词的歌曲。",
-            showDivider = false
+            summary = if (offsetEnabled) "按当前歌曲独立保存" else "请先播放有歌词的歌曲",
+            valueFormatter = { if (it > 0) "+$it ms" else "$it ms" },
+            offsetControls = true
         ) { v ->
             offsetMs = v
             onOffsetChanged(v)
         }
-        addCard(card2)
+        addCard(lyrics, "歌词内容与同步")
 
-        val card3 = createCard()
-        val analysis = addActionRow(card3, "分析全部 BPM", 0xF0FFFFFF.toInt()) {
-            showAnalysisActions(gain = false)
+        val display = createCard()
+        val alignment = lyricAlignments[settings.lyricAlign.coerceIn(0, lyricAlignments.lastIndex)]
+        addArrow(display, "排版与字号", "$alignment · ${settings.primarySizeSp} sp") { switchPage(PAGE_STYLE) }
+        val effects = summarizeEnabled(
+            "已关闭",
+            settings.wordLift to "逐字上浮", settings.sustainMotion to "延音波动",
+            settings.rainbow to "彩虹", settings.hdr to "HDR", settings.perspective to "3D 透视"
+        )
+        addArrow(display, "动效与特效", effects) { switchPage(PAGE_EFFECTS) }
+        val background = when (settings.backgroundMode) {
+            0 -> "Apple Music 流光"
+            else -> backgroundStyles[settings.backgroundMode.coerceIn(0, backgroundStyles.lastIndex)]
         }
-        val gainRow = addActionRow(card3, "全库增益计算", 0xF0FFFFFF.toInt()) {
-            showAnalysisActions(gain = true)
+        addArrow(display, "封面与背景", background + if (settings.videoCover) " · 动态封面" else "") {
+            switchPage(PAGE_BACKGROUND)
         }
-        BpmAnalysis.observe(analysis) { message ->
-            val isGain = BpmAnalysis.isGain
-            analysis.text = if (message.isEmpty() || isGain) "分析全部 BPM" else "分析全部 BPM\n$message"
-            gainRow.text = if (message.isEmpty() || !isGain) "全库增益计算" else "全库增益计算\n$message"
+        val interaction = summarizeEnabled(
+            "默认",
+            settings.keepScreenOn to "屏幕常亮", settings.fullscreen to "隐藏状态栏",
+            settings.clickSeek to "点击跳播", settings.touchFeedback to "触摸反馈"
+        )
+        addArrow(display, "屏幕与交互", interaction) { switchPage(PAGE_INTERACTION) }
+        addCard(display, "显示与体验")
+
+        val library = createCard()
+        val aiSummary = when {
+            (aiConfig.baseUrl.isNotBlank() && aiConfig.model.isNotBlank()) || aiConfig.hasAnyEngine ->
+                if (aiConfig.autoTranslate) "已配置 · 自动翻译" else "已配置"
+            else -> "未配置"
         }
-        addActionRow(card3, "切换至 Neutron 原版歌词", 0xF0FFFFFF.toInt()) {
+        addArrow(library, "AI 歌词翻译", aiSummary) { switchPage(PAGE_AI_TRANSLATE) }
+        val pan115Summary = if (Pan115Runtime.loaded()?.client?.account() != null) "已登录" else "未登录"
+        addArrow(library, "115 网盘曲库", pan115Summary) { switchPage(PAGE_PAN115) }
+
+        val idleSummary = "BPM 节拍与响度增益"
+        val analysisSummary = addArrow(library, "曲库音频分析", idleSummary) { switchPage(PAGE_AUDIO_ANALYSIS) }
+        BpmAnalysis.observe(analysisSummary) { message ->
+            analysisSummary.text = message.ifEmpty { idleSummary }
+        }
+        addToggle(
+            library, "最近添加自动移出已听", RecentlyAddedPruner.isEnabled(activity),
+            "只要播放过，按返回键退出、划掉或重启重开后移出该歌单，不删原曲"
+        ) { enabled ->
+            RecentlyAddedPruner.setEnabled(activity, enabled)
+            val message = if (enabled) "已开启，下次重新打开 Neutron 时更新「最近添加」"
+                else "已关闭，不再自动移出「最近添加」中的已听歌曲"
+            Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        }
+        addCard(library, "智能与曲库")
+
+        val actions = createCard()
+        addActionRow(actions, "切换回 Neutron 原版歌词", subtitle = "临时查看播放器自带歌词") {
             onSwitchToOriginalNeutron()
         }
-        addActionRow(card3, "退出歌词返回播放器", 0xF0FFFFFF.toInt()) {
+        addActionRow(actions, "退出歌词页", subtitle = "返回播放器界面") {
             onExitLyrics()
         }
-        addActionRow(card3, "恢复默认设置", 0xFFFF6B6B.toInt(), showDivider = false) {
-            settings = onResetDefaults()
-            offsetMs = 0
-            onOffsetChanged(0)
-            renderPage(resetScroll = false)
-        }
-        addCard(card3)
-    }
-
-    private fun buildStylePage() {
-        val card = createCard()
-        addSlider(
-            parent = card,
-            title = "竖屏当前歌词位置（%）",
-            value = settings.portraitLyricPosition,
-            min = 5,
-            max = 60,
-            summary = "以歌词区顶部为起点，数值越小，当前歌词越靠上。"
-        ) { v ->
-            updateSettings { it.copy(portraitLyricPosition = v) }
-        }
-        addSlider(card, "横屏当前歌词位置（%）", settings.landscapeLyricPosition, 5, 60) { v ->
-            updateSettings { it.copy(landscapeLyricPosition = v) }
-        }
-        addSlider(
-            parent = card,
-            title = "封面行位置",
-            value = settings.headerTopDp,
-            min = 0,
-            max = 160,
-            summary = "数值越大，封面行越靠下，留给歌词的空间越少。"
-        ) { v ->
-            updateSettings { it.copy(headerTopDp = v) }
-        }
-        addSlider(card, "歌名字号", settings.titleSizeSp, 12, 36) { v ->
-            updateSettings { it.copy(titleSizeSp = v) }
-        }
-        addSlider(card, "专辑字号", settings.albumSizeSp, 10, 28) { v ->
-            updateSettings { it.copy(albumSizeSp = v) }
-        }
-        addSlider(card, "歌手字号", settings.artistSizeSp, 10, 28) { v ->
-            updateSettings { it.copy(artistSizeSp = v) }
-        }
-        addSegmentedChoice(
-            parent = card,
-            title = "歌词对齐",
-            options = listOf("左对齐", "居中", "右对齐"),
-            selectedIndex = settings.lyricAlign.coerceIn(0, 2)
-        ) { idx ->
-            updateSettings { it.copy(lyricAlign = idx) }
-        }
-        if (settings.perspective) {
-            addSlider(card, "透视角度", settings.perspectiveAngle, 0, 45) { v ->
-                updateSettings { it.copy(perspectiveAngle = v) }
+        addActionRow(actions, "恢复默认设置", COLOR_WARNING) {
+            showChoiceModal(
+                "恢复默认设置？", listOf("恢复默认", "取消"),
+                message = "将把歌词显示、排版、动效、背景及当前歌曲时间偏移恢复为默认值，不会清除 AI 接口配置、115 登录态与「最近添加」设置。"
+            ) { choice ->
+                if (choice == "恢复默认") {
+                    settings = onResetDefaults()
+                    offsetMs = 0
+                    onOffsetChanged(0)
+                    renderPage(resetScroll = true)
+                }
             }
         }
-        addSlider(card, "非当前行模糊（%）", settings.nonCurrentBlurPercent, 0, 100) { v ->
-            updateSettings { it.copy(nonCurrentBlurPercent = v) }
+        addCard(actions, "切换与重置")
+    }
+
+    private fun summarizeEnabled(fallback: String, vararg items: Pair<Boolean, String>): String =
+        items.filter { it.first }.take(2).joinToString(" · ") { it.second }.ifEmpty { fallback }
+
+    private fun buildStylePage() {
+        val typography = createCard()
+        addSegmentedChoice(typography, "歌词对齐", lyricAlignments, settings.lyricAlign) { v ->
+            updateSettings { it.copy(lyricAlign = v) }
         }
-        addSlider(card, "歌词缩放（%）", settings.fontScalePercent, 50, 150) { v ->
-            updateSettings { it.copy(fontScalePercent = v) }
-        }
-        addSlider(card, "歌词字号", settings.primarySizeSp, 16, 60) { v ->
+        addSlider(typography, "主歌词字号", settings.primarySizeSp, 16, 60, valueFormatter = ::formatSp) { v ->
             updateSettings { it.copy(primarySizeSp = v) }
         }
-        addSlider(card, "副行缩放（%）", settings.secondaryScalePercent, 50, 150) { v ->
-            updateSettings { it.copy(secondaryScalePercent = v) }
-        }
-        addSlider(card, "副行字号", settings.secondarySizeSp, 10, 36) { v ->
-            updateSettings { it.copy(secondarySizeSp = v) }
-        }
         addSlider(
-            parent = card,
-            title = "字重",
-            value = settings.fontWeight,
-            min = 100,
-            max = 900,
-            step = 100,
-            showDivider = settings.hdr
-        ) { v ->
-            updateSettings { it.copy(fontWeight = v) }
+            typography, "主歌词整体缩放", settings.fontScalePercent, 50, 150,
+            summary = "在基础字号上按比例缩放", valueFormatter = ::formatPercent
+        ) { v -> updateSettings { it.copy(fontScalePercent = v) } }
+        addSlider(
+            typography, "副行字号", settings.secondarySizeSp, 10, 36,
+            summary = "罗马音与翻译的基础字号", valueFormatter = ::formatSp
+        ) { v -> updateSettings { it.copy(secondarySizeSp = v) } }
+        addSlider(
+            typography, "副行缩放", settings.secondaryScalePercent, 50, 150,
+            summary = "在副行字号上按比例缩放", valueFormatter = ::formatPercent
+        ) { v -> updateSettings { it.copy(secondaryScalePercent = v) } }
+        addSlider(
+            typography, "歌词字重", settings.fontWeight, 100, 900, step = 100,
+            valueFormatter = { "$it（${fontWeightNames[(it / 100 - 1).coerceIn(0, fontWeightNames.lastIndex)]}）" }
+        ) { v -> updateSettings { it.copy(fontWeight = v) } }
+        addCard(typography, "歌词字号与对齐")
+
+        val position = createCard()
+        addSlider(
+            position, "竖屏当前行位置", settings.portraitLyricPosition, 5, 60,
+            summary = "距歌词区顶部比例，越小越靠上", valueFormatter = ::formatPercent
+        ) { v -> updateSettings { it.copy(portraitLyricPosition = v) } }
+        addSlider(
+            position, "横屏当前行位置", settings.landscapeLyricPosition, 5, 60,
+            summary = "横屏时当前句距顶部比例", valueFormatter = ::formatPercent
+        ) { v -> updateSettings { it.copy(landscapeLyricPosition = v) } }
+        addCard(position, "歌词位置")
+
+        val header = createCard()
+        addSlider(
+            header, "封面行顶部边距", settings.headerTopDp, 0, 160,
+            summary = "数值越大越靠下，歌词可用空间越小", valueFormatter = { "$it dp" }
+        ) { v -> updateSettings { it.copy(headerTopDp = v) } }
+        addSlider(header, "歌名字号", settings.titleSizeSp, 12, 36, valueFormatter = ::formatSp) { v ->
+            updateSettings { it.copy(titleSizeSp = v) }
+        }
+        addSlider(header, "歌手字号", settings.artistSizeSp, 10, 28, valueFormatter = ::formatSp) { v ->
+            updateSettings { it.copy(artistSizeSp = v) }
+        }
+        addSlider(header, "专辑字号", settings.albumSizeSp, 10, 28, valueFormatter = ::formatSp) { v ->
+            updateSettings { it.copy(albumSizeSp = v) }
+        }
+        addCard(header, "顶部曲目信息")
+    }
+
+    private fun buildEffectsPage() {
+        val motion = createCard()
+        addToggle(motion, "逐字上浮", settings.wordLift, "唱到当前字时轻微浮起") { checked ->
+            updateSettings { it.copy(wordLift = checked) }
+        }
+        addToggle(motion, "延音波动", settings.sustainMotion, "长音字词触发波动动效") { checked ->
+            updateSettings(preserveScroll = true) { it.copy(sustainMotion = checked) }
+        }
+        if (settings.sustainMotion) {
+            addSlider(
+                motion, "延音触发时长", settings.sustainThresholdMs, 300, 3000, step = 50,
+                indented = true, valueFormatter = { "$it ms" }
+            ) { v -> updateSettings { it.copy(sustainThresholdMs = v) } }
+        }
+        addCard(motion, "逐字与节奏动效")
+
+        val highlights = createCard()
+        addToggle(highlights, "彩虹歌词", settings.rainbow, "当前歌词启用彩色渐变高亮") { checked ->
+            updateSettings { it.copy(rainbow = checked) }
+        }
+        addToggle(highlights, "HDR 歌词高亮", settings.hdr, "提高当前句高亮峰值亮度") { checked ->
+            updateSettings(preserveScroll = true) { it.copy(hdr = checked) }
         }
         if (settings.hdr) {
             addSlider(
-                parent = card,
-                title = "HDR 高亮亮度（%）",
-                value = settings.hdrBrightnessPercent,
-                min = 150,
-                max = 250,
-                showDivider = false
-            ) { v ->
-                updateSettings { it.copy(hdrBrightnessPercent = v) }
-            }
+                highlights, "HDR 高亮亮度", settings.hdrBrightnessPercent, 150, 250,
+                indented = true, valueFormatter = ::formatPercent
+            ) { v -> updateSettings { it.copy(hdrBrightnessPercent = v) } }
         }
-        addCard(card)
+        addToggle(highlights, "3D 透视效果", settings.perspective, "滚动时呈现歌词景深倾斜") { checked ->
+            updateSettings(preserveScroll = true) { it.copy(perspective = checked) }
+        }
+        if (settings.perspective) {
+            addSlider(
+                highlights, "透视角度", settings.perspectiveAngle, 0, 45,
+                indented = true, valueFormatter = { "$it°" }
+            ) { v -> updateSettings { it.copy(perspectiveAngle = v) } }
+        }
+        addSlider(
+            highlights, "非当前行模糊", settings.nonCurrentBlurPercent, 0, 100,
+            valueFormatter = ::formatPercent
+        ) { v -> updateSettings { it.copy(nonCurrentBlurPercent = v) } }
+        addToggle(highlights, "暂停时仅高亮当前句", settings.pauseCurrentOnly, "暂停播放时弱化其余歌词") { checked ->
+            updateSettings { it.copy(pauseCurrentOnly = checked) }
+        }
+        addCard(highlights, "高亮与景深效果")
     }
 
     private fun buildBackgroundPage() {
-        val card = createCard()
-        val mode = settings.backgroundMode.coerceIn(0, 3)
-        addVerticalChoiceList(
-            parent = card,
-            title = "背景样式",
-            options = listOf("Apple Music 封面流光", "Beautiful Lyrics", "封面模糊", "封面渐变"),
-            selectedIndex = mode,
-            showDivider = mode == 0 || mode == 1
-        ) { idx ->
-            updateSettings(preserveScroll = true) { it.copy(backgroundMode = idx) }
+        val cover = createCard()
+        addToggle(cover, "动态视频封面", settings.videoCover, "有动态封面时自动播放，否则显示静态封面") { checked ->
+            updateSettings { it.copy(videoCover = checked) }
         }
+        addCard(cover, "专辑封面")
 
-        if (mode == 0) {
-            addToggle(card, "背景流动", settings.flowEnabled) { checked ->
-                updateSettings { it.copy(flowEnabled = checked) }
+        val background = createCard()
+        val mode = settings.backgroundMode.coerceIn(0, backgroundStyles.lastIndex)
+        addVerticalChoiceList(background, "背景样式", backgroundStyles, mode) { v ->
+            updateSettings(preserveScroll = true) { it.copy(backgroundMode = v) }
+        }
+        when (mode) {
+            0 -> {
+                addToggle(background, "背景流动", settings.flowEnabled) { checked ->
+                    updateSettings(preserveScroll = true) { it.copy(flowEnabled = checked) }
+                }
+                if (settings.flowEnabled) {
+                    addSlider(
+                        background, "流动速度", settings.appleFlowSpeed, 5, 60,
+                        summary = "数值越大流光移动越快", indented = true
+                    ) { v -> updateSettings { it.copy(appleFlowSpeed = v) } }
+                }
+                addSlider(background, "模糊程度", settings.appleFlowBlur, 30, 100, valueFormatter = ::formatPercent) { v ->
+                    updateSettings { it.copy(appleFlowBlur = v) }
+                }
             }
-            addSlider(card, "Apple Music 流光速度", settings.appleFlowSpeed, 5, 60) { v ->
-                updateSettings { it.copy(appleFlowSpeed = v) }
-            }
-            addSlider(
-                parent = card,
-                title = "Apple Music 流光模糊",
-                value = settings.appleFlowBlur,
-                min = 30,
-                max = 100,
-                showDivider = false
-            ) { v ->
-                updateSettings { it.copy(appleFlowBlur = v) }
-            }
-        } else if (mode == 1) {
-            addSlider(card, "Beautiful Lyrics 速度", settings.beautifulSpeed, 5, 60) { v ->
-                updateSettings { it.copy(beautifulSpeed = v) }
-            }
-            addSlider(card, "Beautiful Lyrics 模糊", settings.beautifulBlur, 0, 80) { v ->
-                updateSettings { it.copy(beautifulBlur = v) }
-            }
-            addSlider(
-                parent = card,
-                title = "Beautiful Lyrics 亮度",
-                value = settings.beautifulBrightness,
-                min = 30,
-                max = 120,
-                showDivider = false
-            ) { v ->
-                updateSettings { it.copy(beautifulBrightness = v) }
+            1 -> {
+                addSlider(background, "动画速度", settings.beautifulSpeed, 5, 60) { v ->
+                    updateSettings { it.copy(beautifulSpeed = v) }
+                }
+                addSlider(background, "模糊程度", settings.beautifulBlur, 0, 80, valueFormatter = ::formatPercent) { v ->
+                    updateSettings { it.copy(beautifulBlur = v) }
+                }
+                addSlider(background, "背景亮度", settings.beautifulBrightness, 30, 120, valueFormatter = ::formatPercent) { v ->
+                    updateSettings { it.copy(beautifulBrightness = v) }
+                }
             }
         }
-        addCard(card)
+        addCard(background, "动态背景")
     }
+
+    private fun buildInteractionPage() {
+        val screen = createCard()
+        addToggle(screen, "屏幕常亮", settings.keepScreenOn, "停留在歌词页时不自动息屏") { checked ->
+            updateSettings { it.copy(keepScreenOn = checked) }
+        }
+        addToggle(screen, "隐藏状态栏", settings.fullscreen, "全屏沉浸显示歌词界面") { checked ->
+            updateSettings { it.copy(fullscreen = checked) }
+        }
+        addCard(screen, "屏幕显示")
+
+        val controls = createCard()
+        addToggle(controls, "点击歌词跳转播放", settings.clickSeek, "点按任意歌词行立即定位播放") { checked ->
+            updateSettings(preserveScroll = true) { it.copy(clickSeek = checked) }
+        }
+        if (settings.clickSeek) {
+            addToggle(controls, "逐字精确跳转", settings.wordSeek, "按字级时间精准跳转", indented = true) { checked ->
+                updateSettings { it.copy(wordSeek = checked) }
+            }
+        }
+        addToggle(controls, "歌词触摸反馈", settings.touchFeedback, "点按歌词时提供触感与视觉反馈") { checked ->
+            updateSettings { it.copy(touchFeedback = checked) }
+        }
+        addCard(controls, "歌词操控")
+    }
+
+    private fun buildAudioAnalysisPage() {
+        val card = createCard()
+        addAnalysisAction(card, "全库 BPM 节拍分析", "批量检测歌曲节拍速度", gain = false)
+        addAnalysisAction(card, "全库响度增益计算", "批量计算音频响度增益，均衡切歌音量", gain = true)
+        addCard(card, "全库音频扫描")
+    }
+
+    private fun addAnalysisAction(card: LinearLayout, title: String, subtitle: String, gain: Boolean) {
+        val summary = addActionRow(card, title, PopupColors.ACTION, subtitle) { showAnalysisActions(gain) }
+        if (summary != null) {
+            BpmAnalysis.observe(summary) { message ->
+                summary.text = if (message.isNotEmpty() && BpmAnalysis.isGain == gain) message else subtitle
+            }
+        }
+    }
+
+    private fun formatSp(value: Int): String = "$value sp"
+
+    private fun formatPercent(value: Int): String = "$value%"
+
+    private fun formatTenths(value: Int): String = String.format(Locale.US, "%.1f", value / 10f)
 
     private fun createCard(): LinearLayout {
         return LinearLayout(activity).apply {
@@ -465,51 +516,72 @@ class LyricSettingsSheet(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(18f)
-                setColor(0xFF24262C.toInt())
+                setColor(0x12FFFFFF)
             }
         }
     }
 
-    private fun addCard(card: LinearLayout) {
+    private fun addSectionHeader(title: String, first: Boolean = false) {
+        contentColumn.addView(settingsSectionHeader(activity, assets, title, first))
+    }
+
+    private fun addCard(card: LinearLayout, title: String) {
+        addSectionHeader(title, first = contentColumn.childCount == 0)
         contentColumn.addView(
             card,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(14)
-            }
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
     }
 
-    private fun addDivider(parent: LinearLayout) {
-        val divider = View(activity).apply {
-            setBackgroundColor(0x18FFFFFF)
+    private fun addCardRow(card: LinearLayout, row: View) {
+        if (card.childCount > 0) {
+            val divider = View(activity).apply { setBackgroundColor(0x18FFFFFF) }
+            card.addView(
+                divider,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)).apply {
+                    marginStart = dp(18)
+                    marginEnd = dp(18)
+                }
+            )
         }
-        parent.addView(
-            divider,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)).apply {
-                marginStart = dp(18)
-                marginEnd = dp(18)
-            }
-        )
+        card.addView(row)
+    }
+
+    private fun rowPadding(indented: Boolean): Int = dp(18) + if (indented) dp(14) else 0
+
+    private fun rowLabel(label: String, color: Int = PopupColors.PRIMARY) = TextView(activity).apply {
+        text = label
+        typeface = assets.sfRegular
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+        setTextColor(color)
+    }
+
+    private fun summaryLabel(summary: String) = TextView(activity).apply {
+        text = summary
+        typeface = assets.sfRegular
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setTextColor(PopupColors.SECONDARY)
+        setPadding(0, dp(2), 0, 0)
     }
 
     private fun addToggle(
         parent: LinearLayout,
         title: String,
         initial: Boolean,
-        showDivider: Boolean = true,
+        subtitle: String? = null,
+        indented: Boolean = false,
         onToggle: (Boolean) -> Unit
     ) {
         var checked = initial
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(12))
+            setPaddingRelative(rowPadding(indented), dp(12), dp(18), dp(12))
         }
-        val titleTv = TextView(activity).apply {
-            text = title
-            typeface = assets.sfRegular
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            setTextColor(0xF2FFFFFF.toInt())
+        val labels = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(rowLabel(title))
+            if (subtitle != null) addView(summaryLabel(subtitle))
         }
 
         val trackW = dp(48)
@@ -541,7 +613,7 @@ class LyricSettingsSheet(
         }
 
         row.addView(
-            titleTv,
+            labels,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(12)
             }
@@ -560,73 +632,62 @@ class LyricSettingsSheet(
             onToggle(checked)
         }
 
-        parent.addView(row)
-        if (showDivider) addDivider(parent)
+        addCardRow(parent, row)
     }
 
     private fun addArrow(
         parent: LinearLayout,
         title: String,
-        summary: String? = null,
-        showDivider: Boolean = true,
+        summary: String,
+        indented: Boolean = false,
         onClick: () -> Unit
-    ) {
+    ): TextView {
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(14))
+            setPaddingRelative(rowPadding(indented), dp(14), dp(18), dp(14))
             setOnClickListener { onClick() }
         }
-        val col = LinearLayout(activity).apply {
+        val sumTv = summaryLabel(summary)
+        val labels = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
+            addView(rowLabel(title))
+            addView(sumTv)
         }
-        val titleTv = TextView(activity).apply {
-            text = title
-            typeface = assets.sfRegular
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            setTextColor(0xF2FFFFFF.toInt())
-        }
-        col.addView(titleTv)
-        if (!summary.isNullOrBlank()) {
-            val sumTv = TextView(activity).apply {
-                text = summary
-                typeface = assets.sfRegular
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(0x88FFFFFF.toInt())
-                setPadding(0, dp(2), 0, 0)
-            }
-            col.addView(sumTv)
-        }
-        val arrowTv = TextView(activity).apply {
+        val arrow = TextView(activity).apply {
             text = "›"
             typeface = assets.sfMedium
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setTextColor(0x78FFFFFF.toInt())
+            setTextColor(PopupColors.SECONDARY)
         }
-        row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(arrowTv)
-        parent.addView(row)
-        if (showDivider) addDivider(parent)
+        row.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(12)
+        })
+        row.addView(arrow)
+        addCardRow(parent, row)
+        return sumTv
     }
 
     private fun addActionRow(
         parent: LinearLayout,
         title: String,
-        textColor: Int,
-        showDivider: Boolean = true,
+        textColor: Int = PopupColors.ACTION,
+        subtitle: String? = null,
+        enabled: Boolean = true,
         onClick: () -> Unit
-    ): TextView {
-        val tv = TextView(activity).apply {
-            text = title
-            typeface = assets.sfMedium
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            setTextColor(textColor)
+    ): TextView? {
+        val summary = subtitle?.let(::summaryLabel)
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(14), dp(18), dp(14))
-            setOnClickListener { onClick() }
+            alpha = if (enabled) 1f else 0.45f
+            isEnabled = enabled
+            addView(rowLabel(title, textColor).apply { typeface = assets.sfMedium })
+            if (summary != null) addView(summary)
+            if (enabled) setOnClickListener { onClick() }
         }
-        parent.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        if (showDivider) addDivider(parent)
-        return tv
+        addCardRow(parent, row)
+        return summary
     }
 
     private fun addSlider(
@@ -638,65 +699,62 @@ class LyricSettingsSheet(
         step: Int = 1,
         enabled: Boolean = true,
         summary: String? = null,
-        showDivider: Boolean = true,
+        indented: Boolean = false,
+        valueFormatter: (Int) -> String = { it.toString() },
+        offsetControls: Boolean = false,
         onChange: (Int) -> Unit
     ) {
-        val clampedInit = value.coerceIn(min, max)
+        var current = value.coerceIn(min, max)
         val col = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(10))
+            setPaddingRelative(rowPadding(indented), dp(12), dp(18), dp(10))
+            isEnabled = enabled
             alpha = if (enabled) 1f else 0.45f
         }
         val header = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val titleTv = TextView(activity).apply {
-            text = title
-            typeface = assets.sfRegular
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(0xF2FFFFFF.toInt())
-        }
         val valueTv = TextView(activity).apply {
-            text = clampedInit.toString()
+            text = valueFormatter(current)
             typeface = assets.sfMedium
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(HalcyonPalette.withAlpha(accentColor.takeIf { it != 0 } ?: COLOR_ACTIVE_BLUE, 0.95f))
+            setTextColor(PopupColors.PRIMARY)
             fontFeatureSettings = "tnum"
         }
-        header.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(rowLabel(title), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
         header.addView(valueTv)
         col.addView(header)
+        if (summary != null) col.addView(summaryLabel(summary))
 
-        if (!summary.isNullOrBlank()) {
-            val sumTv = TextView(activity).apply {
-                text = summary
-                typeface = assets.sfRegular
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(0x88FFFFFF.toInt())
-                setPadding(0, dp(3), 0, dp(2))
+        val totalSteps = (max - min) / step
+        fun progressFor(v: Int): Int = ((v - min).toFloat() / step).roundToInt().coerceIn(0, totalSteps)
+
+        var resetButton: TextView? = null
+        fun report(next: Int) {
+            current = next
+            valueTv.text = valueFormatter(next)
+            resetButton?.apply {
+                isEnabled = enabled && next != 0
+                alpha = if (enabled && next == 0) 0.35f else 1f
             }
-            col.addView(sumTv)
+            onChange(next)
         }
 
-        val totalSteps = ((max - min) / step).coerceAtLeast(1)
         val seekBar = SeekBar(activity).apply {
             isEnabled = enabled
             this.max = totalSteps
-            progress = ((clampedInit - min).toFloat() / step).roundToInt().coerceIn(0, totalSteps)
+            progress = progressFor(current)
             progressTintList = ColorStateList.valueOf(COLOR_ACTIVE_BLUE)
             progressBackgroundTintList = ColorStateList.valueOf(0x38FFFFFF)
             thumbTintList = ColorStateList.valueOf(Color.WHITE)
             setPadding(dp(4), dp(8), dp(4), dp(4))
-            var lastReported = clampedInit
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val mapped = (min + p * step).coerceIn(min, max)
-                    valueTv.text = mapped.toString()
-                    if (fromUser && mapped != lastReported) {
-                        lastReported = mapped
-                        onChange(mapped)
-                    }
+                    val mapped = min + p * step
+                    if (fromUser && mapped != current) report(mapped)
                 }
 
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -704,8 +762,47 @@ class LyricSettingsSheet(
             })
         }
         col.addView(seekBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        parent.addView(col)
-        if (showDivider) addDivider(parent)
+        if (offsetControls) {
+            fun adjust(value: Int) {
+                val next = value.coerceIn(min, max)
+                seekBar.progress = progressFor(next)
+                report(next)
+            }
+            val minus = offsetPill("-50 ms", enabled) { adjust(current - step) }
+            val zero = offsetPill("归零", enabled && current != 0) { adjust(0) }.apply {
+                if (enabled && current == 0) alpha = 0.35f
+            }
+            val plus = offsetPill("+50 ms", enabled) { adjust(current + step) }
+            resetButton = zero
+            val controls = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, dp(4), 0, dp(2))
+            }
+            listOf(minus, zero, plus).forEachIndexed { index, button ->
+                controls.addView(button, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { if (index != 0) marginStart = dp(8) })
+            }
+            col.addView(controls)
+        }
+        addCardRow(parent, col)
+    }
+
+    private fun offsetPill(label: String, enabled: Boolean, onClick: () -> Unit) = TextView(activity).apply {
+        text = label
+        typeface = assets.sfMedium
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setTextColor(PopupColors.PRIMARY)
+        gravity = Gravity.CENTER
+        minHeight = dp(32)
+        setPadding(dp(12), dp(4), dp(12), dp(4))
+        background = GradientDrawable().apply {
+            cornerRadius = dpF(14f)
+            setColor(0x1FFFFFFF)
+        }
+        isEnabled = enabled
+        setOnClickListener { if (isEnabled) onClick() }
     }
 
     private fun addSegmentedChoice(
@@ -713,7 +810,6 @@ class LyricSettingsSheet(
         title: String,
         options: List<String>,
         selectedIndex: Int,
-        showDivider: Boolean = true,
         onSelected: (Int) -> Unit
     ) {
         var current = selectedIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0))
@@ -725,7 +821,7 @@ class LyricSettingsSheet(
             text = title
             typeface = assets.sfRegular
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(0xF2FFFFFF.toInt())
+            setTextColor(PopupColors.ACTION)
             setPadding(0, 0, 0, dp(10))
         }
         col.addView(titleTv)
@@ -739,7 +835,7 @@ class LyricSettingsSheet(
             for (i in pillViews.indices) {
                 val active = i == current
                 val tv = pillViews[i]
-                tv.setTextColor(if (active) Color.WHITE else 0xAAFFFFFF.toInt())
+                tv.setTextColor(if (active) Color.WHITE else PopupColors.ACTION)
                 tv.typeface = if (active) assets.sfSemibold else assets.sfRegular
                 (tv.background as? GradientDrawable)?.setColor(if (active) COLOR_ACTIVE_BLUE else 0x20FFFFFF)
             }
@@ -772,8 +868,7 @@ class LyricSettingsSheet(
         }
         refreshPills()
         col.addView(row)
-        parent.addView(col)
-        if (showDivider) addDivider(parent)
+        addCardRow(parent, col)
     }
 
     private fun addVerticalChoiceList(
@@ -781,7 +876,6 @@ class LyricSettingsSheet(
         title: String,
         options: List<String>,
         selectedIndex: Int,
-        showDivider: Boolean = true,
         onSelected: (Int) -> Unit
     ) {
         var current = selectedIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0))
@@ -793,7 +887,7 @@ class LyricSettingsSheet(
             text = title
             typeface = assets.sfRegular
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(0xF2FFFFFF.toInt())
+            setTextColor(PopupColors.ACTION)
             setPadding(0, 0, 0, dp(8))
         }
         col.addView(titleTv)
@@ -830,7 +924,7 @@ class LyricSettingsSheet(
                 text = label
                 typeface = assets.sfMedium
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                setTextColor(0xF0FFFFFF.toInt())
+                setTextColor(PopupColors.ACTION)
             }
             val radioTv = TextView(activity).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -846,8 +940,7 @@ class LyricSettingsSheet(
             )
         }
         refresh()
-        parent.addView(col)
-        if (showDivider) addDivider(parent)
+        addCardRow(parent, col)
     }
 
     private fun updateAiConfig(refreshPage: Boolean = true, transform: (AiTranslationConfig) -> AiTranslationConfig) {
@@ -855,16 +948,12 @@ class LyricSettingsSheet(
         if (next == aiConfig) return
         aiConfig = next
         aiConfigStore.save(next)
-        if (refreshPage) {
-            val savedY = scrollView.scrollY
-            renderPage(resetScroll = false)
-            scrollView.post { scrollView.scrollTo(0, savedY) }
-        }
+        if (refreshPage) refreshPage()
     }
 
     private fun maskApiKey(key: String): String {
         val t = key.trim()
-        if (t.isEmpty()) return "未配置"
+        if (t.isEmpty()) return "未填写"
         if (t.length <= 8) return "****"
         return "${t.take(5)}****${t.takeLast(4)}"
     }
@@ -873,7 +962,7 @@ class LyricSettingsSheet(
         val card1 = createCard()
         addArrow(
             parent = card1,
-            title = "Base URL",
+            title = "接口地址（Base URL）",
             summary = aiConfig.baseUrl.ifBlank { LyricAiTranslator.DEFAULT_OPENAI_BASE_URL }
         ) {
             showEditModal(
@@ -887,7 +976,7 @@ class LyricSettingsSheet(
         }
         addArrow(
             parent = card1,
-            title = "API Key",
+            title = "API 密钥（API Key）",
             summary = maskApiKey(aiConfig.apiKey)
         ) {
             showEditModal(
@@ -915,8 +1004,8 @@ class LyricSettingsSheet(
         addActionRow(
             parent = card1,
             title = "拉取可用模型列表",
-            textColor = 0xFF66A6FF.toInt(),
-            showDivider = false
+            textColor = PopupColors.ACTION,
+            subtitle = "从当前接口自动获取可选模型"
         ) {
             if (aiConfig.baseUrl.isBlank()) {
                 Toast.makeText(activity, "请先填写 Base URL", Toast.LENGTH_SHORT).show()
@@ -943,7 +1032,7 @@ class LyricSettingsSheet(
                 }
             }
         }
-        addCard(card1)
+        addCard(card1, "模型接口")
 
         val card2 = createCard()
         val langPresets = listOf("简体中文", "繁體中文", "English", "日本語", "한국어", "自定义...")
@@ -971,10 +1060,11 @@ class LyricSettingsSheet(
         addArrow(
             parent = card2,
             title = "翻译风格提示词",
-            summary = aiConfig.stylePrompt.replace('\n', ' ').take(42)
+            summary = if (aiConfig.stylePrompt == LyricAiTranslator.DEFAULT_STYLE_PROMPT) "默认风格"
+                else aiConfig.stylePrompt.replace('\n', ' ').take(42)
         ) {
             showEditModal(
-                title = "翻译风格提示词（Lyricon 协议风格）",
+                title = "翻译风格提示词",
                 initialValue = aiConfig.stylePrompt,
                 hint = "留空则使用默认歌词风格",
                 multiline = true,
@@ -985,84 +1075,85 @@ class LyricSettingsSheet(
                 }
             }
         }
-        addToggle(card2, "自动忽略纯中文歌曲", aiConfig.ignoreChinese) { checked ->
+        addToggle(card2, "自动跳过纯中文歌曲", aiConfig.ignoreChinese, "歌词主要为中文时不触发翻译") { checked ->
             updateAiConfig(refreshPage = false) { it.copy(ignoreChinese = checked) }
         }
-        addToggle(card2, "切歌自动 AI 翻译", aiConfig.autoTranslate) { checked ->
+        addToggle(card2, "切歌时自动翻译", aiConfig.autoTranslate, "播放新曲目时自动请求翻译") { checked ->
             updateAiConfig(refreshPage = false) { it.copy(autoTranslate = checked) }
         }
         addSlider(
             parent = card2,
-            title = "Temperature（×10，默认 7 = 0.7）",
+            title = "译文自由度（Temperature）",
             value = (aiConfig.temperature * 10f).roundToInt(),
             min = 0,
             max = 20,
-            step = 1
+            summary = "越低越直译稳定，越高越灵活（默认 0.7）",
+            valueFormatter = ::formatTenths
         ) { v ->
             updateAiConfig(refreshPage = false) { it.copy(temperature = v / 10f) }
         }
         addSlider(
             parent = card2,
-            title = "Top P（×10，默认 10 = 1.0）",
+            title = "采样范围（Top P）",
             value = (aiConfig.topP * 10f).roundToInt(),
             min = 0,
             max = 10,
-            step = 1,
-            showDivider = false
+            summary = "控制候选词范围，一般保持 1.0",
+            valueFormatter = ::formatTenths
         ) { v ->
             updateAiConfig(refreshPage = false) { it.copy(topP = v / 10f) }
         }
-        addCard(card2)
+        addCard(card2, "翻译偏好")
 
         val card3 = createCard()
-        addToggle(card3, "Google 翻译兜底（10s 超时/失败时启用）", aiConfig.googleFallback) { checked ->
-            updateAiConfig(refreshPage = false) { it.copy(googleFallback = checked) }
+        addToggle(card3, "Google 翻译备用", aiConfig.googleFallback, "AI 超过 10 秒无响应或失败时启用") { checked ->
+            updateAiConfig(refreshPage = true) { it.copy(googleFallback = checked) }
         }
-        addArrow(
-            parent = card3,
-            title = "Google 翻译地址",
-            summary = aiConfig.googleBaseUrl
-        ) {
-            showEditModal(
-                title = "Google 翻译地址",
-                initialValue = aiConfig.googleBaseUrl,
-                hint = LyricAiTranslator.DEFAULT_GOOGLE_URL,
-                defaultResetValue = LyricAiTranslator.DEFAULT_GOOGLE_URL
-            ) { v ->
-                updateAiConfig { it.copy(googleBaseUrl = v.trim().ifBlank { LyricAiTranslator.DEFAULT_GOOGLE_URL }) }
+        if (aiConfig.googleFallback) {
+            val defaultUrl = LyricAiTranslator.DEFAULT_GOOGLE_URL
+            addArrow(card3, "Google 翻译接口地址", aiConfig.googleBaseUrl, indented = true) {
+                showEditModal(
+                    "Google 翻译接口地址", aiConfig.googleBaseUrl, defaultUrl, defaultResetValue = defaultUrl
+                ) { v ->
+                    updateAiConfig { it.copy(googleBaseUrl = v.trim().ifBlank { defaultUrl }) }
+                }
             }
         }
-        addToggle(card3, "Bing 翻译兜底（国内直连备用）", aiConfig.bingFallback) { checked ->
-            updateAiConfig(refreshPage = false) { it.copy(bingFallback = checked) }
+        addToggle(card3, "Bing 翻译备用", aiConfig.bingFallback, "国内网络直连备用") { checked ->
+            updateAiConfig(refreshPage = true) { it.copy(bingFallback = checked) }
         }
-        addArrow(
-            parent = card3,
-            title = "Bing 翻译地址",
-            summary = aiConfig.bingBaseUrl,
-            showDivider = false
-        ) {
-            showEditModal(
-                title = "Bing 翻译地址",
-                initialValue = aiConfig.bingBaseUrl,
-                hint = LyricAiTranslator.DEFAULT_BING_URL,
-                defaultResetValue = LyricAiTranslator.DEFAULT_BING_URL
-            ) { v ->
-                updateAiConfig { it.copy(bingBaseUrl = v.trim().ifBlank { LyricAiTranslator.DEFAULT_BING_URL }) }
+        if (aiConfig.bingFallback) {
+            val defaultUrl = LyricAiTranslator.DEFAULT_BING_URL
+            addArrow(card3, "Bing 翻译接口地址", aiConfig.bingBaseUrl, indented = true) {
+                showEditModal(
+                    "Bing 翻译接口地址", aiConfig.bingBaseUrl, defaultUrl, defaultResetValue = defaultUrl
+                ) { v ->
+                    updateAiConfig { it.copy(bingBaseUrl = v.trim().ifBlank { defaultUrl }) }
+                }
             }
         }
-        addCard(card3)
+        addCard(card3, "备用翻译引擎")
 
         val cacheCount = LyricAiTranslator.getCacheCount(activity)
         val card4 = createCard()
-        addActionRow(card4, "立即 AI 翻译当前歌曲", 0xF0FFFFFF.toInt()) {
+        addActionRow(card4, "立即翻译当前歌曲", subtitle = "忽略缓存，重新翻译当前歌词") {
             onTriggerAiTranslate()
         }
-        addActionRow(card4, "清空 AI 翻译缓存（当前 $cacheCount 条）", 0xFFFF6B6B.toInt(), showDivider = false) {
-            LyricAiTranslator.clearCache(activity)
-            Toast.makeText(activity, "已清空 AI 翻译缓存", Toast.LENGTH_SHORT).show()
-            renderPage(resetScroll = false)
+        addActionRow(
+            card4, "清空翻译缓存", COLOR_WARNING, "当前已缓存 $cacheCount 首", enabled = cacheCount > 0
+        ) {
+            showChoiceModal(
+                "清空翻译缓存？", listOf("清空", "取消"),
+                message = "将删除已缓存的 $cacheCount 首 AI 歌词翻译，后续播放时需重新翻译。"
+            ) { choice ->
+                if (choice == "清空") {
+                    LyricAiTranslator.clearCache(activity)
+                    Toast.makeText(activity, "已清空 AI 翻译缓存", Toast.LENGTH_SHORT).show()
+                    refreshPage()
+                }
+            }
         }
-        addCard(card4)
+        addCard(card4, "执行与缓存")
     }
 
     private fun dismissModal() {
@@ -1093,7 +1184,7 @@ class LyricSettingsSheet(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(18f)
-                setColor(0xFA1E222A.toInt())
+                setColor(PopupColors.BACKGROUND)
                 setStroke(dp(1), 0x24FFFFFF)
             }
         }
@@ -1101,7 +1192,7 @@ class LyricSettingsSheet(
             text = title
             typeface = assets.sfSemibold
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            setTextColor(Color.WHITE)
+            setTextColor(PopupColors.PRIMARY)
             setPadding(0, 0, 0, dp(12))
         }
         card.addView(titleTv)
@@ -1109,8 +1200,8 @@ class LyricSettingsSheet(
         val editText = EditText(activity).apply {
             setText(initialValue)
             this.hint = hint
-            setTextColor(Color.WHITE)
-            setHintTextColor(0x66FFFFFF)
+            setTextColor(PopupColors.PRIMARY)
+            setHintTextColor(PopupColors.SECONDARY)
             typeface = assets.sfRegular
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -1146,7 +1237,7 @@ class LyricSettingsSheet(
                 text = "恢复默认"
                 typeface = assets.sfMedium
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTextColor(0x99FFFFFF.toInt())
+                setTextColor(PopupColors.SECONDARY)
                 setPadding(dp(8), dp(8), dp(12), dp(8))
                 setOnClickListener { editText.setText(defaultResetValue) }
             }
@@ -1156,7 +1247,7 @@ class LyricSettingsSheet(
             text = "取消"
             typeface = assets.sfMedium
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            setTextColor(0xAAFFFFFF.toInt())
+            setTextColor(PopupColors.ACTION)
             setPadding(dp(14), dp(8), dp(14), dp(8))
             setOnClickListener { dismissModal() }
         }
@@ -1164,7 +1255,7 @@ class LyricSettingsSheet(
             text = "保存"
             typeface = assets.sfSemibold
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            setTextColor(Color.WHITE)
+            setTextColor(PopupColors.PRIMARY)
             setPadding(dp(18), dp(8), dp(18), dp(8))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -1230,7 +1321,7 @@ class LyricSettingsSheet(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(18f)
-                setColor(0xFA1E222A.toInt())
+                setColor(PopupColors.BACKGROUND)
                 setStroke(dp(1), 0x24FFFFFF)
             }
         }
@@ -1238,7 +1329,7 @@ class LyricSettingsSheet(
             text = title
             typeface = assets.sfSemibold
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            setTextColor(Color.WHITE)
+            setTextColor(PopupColors.PRIMARY)
             setPadding(dp(6), 0, dp(6), dp(10))
         }
         card.addView(titleTv)
@@ -1249,7 +1340,7 @@ class LyricSettingsSheet(
                 text = message
                 typeface = assets.sfRegular
                 textSize = 14f
-                setTextColor(0xBBFFFFFF.toInt())
+                setTextColor(PopupColors.SECONDARY)
                 setLineSpacing(dpF(3f), 1f)
                 setPadding(dp(6), 0, dp(6), dp(10))
             })
@@ -1260,7 +1351,7 @@ class LyricSettingsSheet(
                 text = if (active) "✓  $opt" else opt
                 typeface = if (active) assets.sfSemibold else assets.sfRegular
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(if (active) 0xFF66A6FF.toInt() else 0xF0FFFFFF.toInt())
+                setTextColor(if (active) PopupColors.PRIMARY else PopupColors.ACTION)
                 setPadding(dp(12), dp(11), dp(12), dp(11))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -1298,9 +1389,40 @@ class LyricSettingsSheet(
     companion object {
         private const val PAGE_MAIN = "main"
         private const val PAGE_STYLE = "style"
+        private const val PAGE_EFFECTS = "effects"
         private const val PAGE_BACKGROUND = "background"
+        private const val PAGE_INTERACTION = "interaction"
         const val PAGE_AI_TRANSLATE = "ai_translate"
+        const val PAGE_PAN115 = "pan115"
+        private const val PAGE_AUDIO_ANALYSIS = "audio_analysis"
         private const val COLOR_ACTIVE_BLUE = 0xFF267FF3.toInt()
         private const val COLOR_INACTIVE_TRACK = 0xFF515151.toInt()
+        private const val COLOR_WARNING = 0xFFFF6B6B.toInt()
+        private val lyricAlignments = listOf("左对齐", "居中", "右对齐")
+        private val backgroundStyles = listOf("Apple Music 封面流光", "Beautiful Lyrics", "封面模糊", "封面渐变")
+        private val fontWeightNames = listOf("极细", "特细", "细体", "常规", "中等", "半粗", "粗体", "特粗", "黑体")
+    }
+}
+
+internal fun settingsSectionHeader(
+    activity: Activity,
+    assets: HalcyonModuleAssets,
+    title: String,
+    first: Boolean
+): TextView {
+    val density = activity.resources.displayMetrics.density
+    fun dp(value: Int) = (value * density + 0.5f).toInt()
+    return TextView(activity).apply {
+        text = title
+        typeface = assets.sfSemibold
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextColor(0x99FFFFFF.toInt())
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = if (first) dp(4) else dp(14)
+            bottomMargin = dp(6)
+            marginStart = dp(14)
+        }
     }
 }

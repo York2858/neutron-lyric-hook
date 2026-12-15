@@ -6,6 +6,7 @@ import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
@@ -81,8 +82,14 @@ class LyricWordLineView(context: Context) : View(context) {
         color = Color.WHITE
         letterSpacing = 0f
     }
+    private val maskShader = LinearGradient(
+        0f, 0f, 1f, 0f,
+        Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP
+    )
+    private val maskMatrix = Matrix()
     private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        shader = maskShader
     }
     private val haloPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         letterSpacing = 0f
@@ -364,7 +371,7 @@ class LyricWordLineView(context: Context) : View(context) {
                     out.add(buildRenderUnit(ch.toString(), sb, se, sustainEnd))
                 }
             } else if (hasExplicitWords && txt.any { it.isLatinLetter() } && txt.any { it.isWhitespace() }) {
-                val segs = Regex("\\S+\\s*").findAll(txt).map { it.value }.toList()
+                val segs = LATIN_WORD_SEG_REGEX.findAll(txt).map { it.value }.toList()
                 if (segs.size < 2) {
                     out.add(buildRenderUnit(txt, w.beginMs, w.endMs, sustainEnd))
                 } else {
@@ -646,10 +653,9 @@ class LyricWordLineView(context: Context) : View(context) {
                     val clearFrac = edge.coerceIn(0f, 1f)
                     val maskStartX = ux0 + solidFrac * uw
                     val maskEndX = ux0 + max(solidFrac + 0.0005f, clearFrac) * uw
-                    maskPaint.shader = LinearGradient(
-                        maskStartX, 0f, maskEndX, 0f,
-                        Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP
-                    )
+                    maskMatrix.setScale((maskEndX - maskStartX).coerceAtLeast(0.0005f), 1f)
+                    maskMatrix.postTranslate(maskStartX, 0f)
+                    maskShader.setLocalMatrix(maskMatrix)
                 }
                 val glowStrength = sustainEnvelope.coerceIn(0f, if (hdrHighlightEnabled) 2.2f else 1.5f)
 
@@ -773,7 +779,8 @@ class LyricWordLineView(context: Context) : View(context) {
                         cx += cw
                     }
                 }
-                if (progress > 0f && progress < 1f) maskPaint.shader = null
+                // maskShader stays attached to maskPaint: its local matrix is refreshed for every
+                // partially-revealed unit above, and fully revealed units never use maskPaint.
             }
         }
     }
@@ -841,6 +848,7 @@ class LyricWordLineView(context: Context) : View(context) {
     companion object {
         private const val DEFAULT_KARAOKE_DIM_ALPHA = 0.36f
         private const val DEFAULT_KARAOKE_FEATHER = 0.15f
+        private val LATIN_WORD_SEG_REGEX = Regex("\\S+\\s*")
 
         private val RAINBOW_FILL = Color.HSVToColor(floatArrayOf(150f, 0.88f, 1f))
         private val RAINBOW_COLORS = intArrayOf(

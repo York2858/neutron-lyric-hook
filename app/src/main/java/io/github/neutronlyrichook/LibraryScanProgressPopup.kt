@@ -17,7 +17,6 @@ internal class LibraryScanProgressPopup(
     private val hostView: View,
     assets: HalcyonModuleAssets,
     initialProgress: PlaybackStateStore.LibraryScanProgress,
-    palette: HalcyonPalette,
     onDismiss: () -> Unit
 ) {
     private val context = hostView.context
@@ -66,13 +65,15 @@ internal class LibraryScanProgressPopup(
         inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
         setOnDismissListener(onDismiss)
     }
-    private var currentPalette: HalcyonPalette? = null
     var displayedProgress = initialProgress
         private set
 
     init {
         renderProgress(initialProgress)
-        applyPalette(palette)
+        surface.setColor(PopupColors.BACKGROUND)
+        status.setTextColor(PopupColors.PRIMARY)
+        counts.setTextColor(PopupColors.SECONDARY)
+        bar.progressBackgroundTintList = ColorStateList.valueOf(0x38FFFFFF)
     }
 
     fun show() {
@@ -103,7 +104,7 @@ internal class LibraryScanProgressPopup(
         }
         progressValue.importantForAccessibility =
             if (showCount) View.IMPORTANT_FOR_ACCESSIBILITY_YES else View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        progressValue.setTextColor(tint)
+        progressValue.setTextColor(PopupColors.ACTION)
         bar.progressTintList = ColorStateList.valueOf(tint)
         bar.indeterminateTintList = ColorStateList.valueOf(tint)
         bar.isIndeterminate = value == null || (progress.singleSource && !progress.finished)
@@ -129,17 +130,5 @@ internal class LibraryScanProgressPopup(
             fileCount?.takeUnless { progress.singleSource }?.let { "已扫描 $it" }
         ).joinToString("\n")
         counts.visibility = if (counts.text.isEmpty()) View.GONE else View.VISIBLE
-    }
-
-    fun applyPalette(palette: HalcyonPalette) {
-        if (currentPalette == palette) return
-        currentPalette = palette
-        surface.colors = intArrayOf(palette.middle, palette.bottom)
-        surface.orientation = GradientDrawable.Orientation.TOP_BOTTOM
-        surface.setStroke(dp(1), HalcyonPalette.withAlpha(palette.accent, 0.42f))
-        status.setTextColor(palette.onBackground)
-        counts.setTextColor(HalcyonPalette.withAlpha(palette.onBackground, 0.85f))
-        bar.progressBackgroundTintList =
-            ColorStateList.valueOf(HalcyonPalette.withAlpha(palette.onBackground, 0.22f))
     }
 }

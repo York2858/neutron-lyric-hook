@@ -87,15 +87,102 @@ class HookEntry : IXposedHookLoadPackage {
         external fun nativeInstall(): Boolean
 
         @JvmStatic
+        private external fun nativeSetPan115Sources(sourceIds: IntArray)
+
+        @JvmStatic
+        private external fun nativeHashPath(path: ByteArray): Long
+
+        @JvmStatic
+        private external fun nativeExecHostSqlBatch(statements: Array<ByteArray>): Boolean
+
+        internal fun setPan115Sources(sourceIds: IntArray) {
+            if (nativeLoaded) runCatching { nativeSetPan115Sources(sourceIds) }
+        }
+
+        internal fun hashNeutronPath(path: String): Long =
+            if (nativeHooked) runCatching { nativeHashPath(path.toByteArray()) }.getOrDefault(0L) else 0L
+
+        internal fun execHostSqlBatch(statements: List<String>): Boolean =
+            nativeHooked && runCatching { nativeExecHostSqlBatch(statements.map { it.toByteArray() }.toTypedArray()) }
+                .getOrDefault(false)
+
+        @JvmStatic
         private external fun nativeRequestLibraryUpdate(sourceIds: IntArray, incremental: Boolean): Boolean
 
         @JvmStatic
         private external fun nativeReloadMetadata(source: Int, guid: Long, path: ByteArray, size: Long, modified: Long): Boolean
 
+        @JvmStatic
+        private external fun nativeRefreshSourceMetadata(
+            source: Int,
+            roots: Array<ByteArray>,
+            prevGuids: LongArray,
+            prevSizes: LongArray,
+            prevModifieds: LongArray,
+            prevWholeSecOnly: Boolean,
+            skipGuids: LongArray,
+            outCounts: IntArray
+        ): LongArray?
+
+        @Volatile
+        private var activeMetadataProgressListener: ((Int, Int, Int) -> Unit)? = null
+
+        @JvmStatic
+        fun onNativeMetadataRefreshProgress(checked: Int, updated: Int, failed: Int) {
+            activeMetadataProgressListener?.invoke(checked, updated, failed)
+        }
+
         internal fun reloadMetadata(source: Long, guid: Long, path: String, stamp: TrackStamp): Boolean =
             nativeHooked && runCatching {
                 nativeReloadMetadata(source.toInt(), guid, path.toByteArray(), stamp.size, stamp.modified)
             }.getOrDefault(false)
+
+        internal class NativeSourceRefreshResult(
+            val checked: Int,
+            val updated: Int,
+            val failed: Int,
+            val cacheChanged: Boolean,
+            val packedStamps: LongArray
+        )
+
+        internal fun refreshSourceMetadata(
+            source: Long,
+            roots: List<String>,
+            prevGuids: LongArray,
+            prevSizes: LongArray,
+            prevModifieds: LongArray,
+            prevWholeSecOnly: Boolean,
+            skipGuids: LongArray,
+            onProgress: (checked: Int, updated: Int, failed: Int) -> Unit
+        ): NativeSourceRefreshResult? {
+            if (!nativeHooked || roots.isEmpty()) return null
+            val outCounts = IntArray(4)
+            val rootBytes = Array(roots.size) { roots[it].toByteArray(Charsets.UTF_8) }
+            activeMetadataProgressListener = onProgress
+            return try {
+                val packed = runCatching {
+                    nativeRefreshSourceMetadata(
+                        source.toInt(),
+                        rootBytes,
+                        prevGuids,
+                        prevSizes,
+                        prevModifieds,
+                        prevWholeSecOnly,
+                        skipGuids,
+                        outCounts
+                    )
+                }.getOrNull() ?: return null
+                NativeSourceRefreshResult(
+                    checked = outCounts[0],
+                    updated = outCounts[1],
+                    failed = outCounts[2],
+                    cacheChanged = outCounts[3] != 0,
+                    packedStamps = packed
+                )
+            } finally {
+                activeMetadataProgressListener = null
+            }
+        }
 
         @JvmStatic
         private external fun nativeAnalysis(guid: Long, path: ByteArray?, mode: Int, album: Long, genre: Int, directory: Long): Int
@@ -109,6 +196,18 @@ class HookEntry : IXposedHookLoadPackage {
         @JvmStatic
         private external fun nativeGainMode(): Int
 
+        @JvmStatic
+        private external fun nativeReloadHostLibrary(): Boolean
+
+        @JvmStatic
+        private external fun nativeSetLoopbackNetworkAnalysis(mode: Int, enable: Boolean): Boolean
+
+        fun reloadHostLibrary(): Boolean =
+            nativeHooked && runCatching { nativeReloadHostLibrary() }.getOrDefault(false)
+
+        fun setLoopbackNetworkAnalysis(mode: Int, enable: Boolean): Boolean =
+            nativeHooked && runCatching { nativeSetLoopbackNetworkAnalysis(mode, enable) }.getOrDefault(false)
+
         internal fun gainMode(): Int =
             if (!nativeHooked) -1 else runCatching { nativeGainMode() }.getOrDefault(-1)
 
@@ -120,7 +219,7 @@ class HookEntry : IXposedHookLoadPackage {
 
         internal fun analysisRemaining(mode: AnalysisMode, track: AnalysisTrack? = null): Int =
             if (!nativeHooked) -1 else runCatching {
-                nativeAnalysis(track?.guid ?: 0L, track?.file?.path?.toByteArray(Charsets.UTF_8),
+                nativeAnalysis(track?.guid ?: 0L, track?.path?.toByteArray(Charsets.UTF_8),
                     mode.code, track?.album ?: 0L, track?.genre ?: 0, track?.directory ?: 0L)
             }.getOrDefault(-1)
 
@@ -454,7 +553,8 @@ class HookEntry : IXposedHookLoadPackage {
                         val session = param.thisObject as? MediaSession ?: return
                         val meta = param.args[0] as? MediaMetadata ?: return
                         PlaybackStateStore.mediaSession.onMediaSessionObserved(session)
-                        val rated = PlaybackStateStore.mediaSession.decorateMediaMetadataWithHeart(meta)
+                        val display = PlaybackStateStore.mediaSession.decoratePan115Metadata(meta)
+                        val rated = PlaybackStateStore.mediaSession.decorateMediaMetadataWithHeart(display)
                         param.args[0] = PlaybackStateStore.mediaSession.retainPublishedLyrics(session, rated)
                     }
 
@@ -575,6 +675,22 @@ class HookEntry : IXposedHookLoadPackage {
         }
     }
 
+    private fun findDeclaredMethodUpward(
+        start: Class<*>,
+        name: String,
+        vararg parameterTypes: Class<*>
+    ): Method {
+        var declaringClass: Class<*>? = start
+        while (declaringClass != null) {
+            try {
+                return declaringClass.getDeclaredMethod(name, *parameterTypes)
+            } catch (_: NoSuchMethodException) {
+                declaringClass = declaringClass.superclass
+            }
+        }
+        throw NoSuchMethodException("${start.name}.$name")
+    }
+
     private fun hookService(cl: ClassLoader) {
         val serviceCls = XposedHelpers.findClassIfExists("com.neutroncode.mp.NeutronMPService", cl) ?: run {
             XposedBridge.log("$TAG: NeutronMPService not found")
@@ -586,14 +702,27 @@ class HookEntry : IXposedHookLoadPackage {
                 val service = param.thisObject
                 ensureNativeHookInstalled(service as? Context)
                 PlaybackStateStore.attachService(service)
+                (service as? Context)?.let { Pan115Runtime.ensureStarted(it.applicationContext) }
             }
         })
 
         XposedHelpers.findAndHookMethod(serviceCls, "onDestroy", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 PlaybackStateStore.detachService(param.thisObject)
+                Pan115Runtime.onServiceDestroy()
             }
         })
+
+        runCatching {
+            val method = findDeclaredMethodUpward(serviceCls, "onTaskRemoved", Intent::class.java)
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (serviceCls.isInstance(param.thisObject)) RecentlyAddedPruner.onServiceTaskRemoved()
+                }
+            })
+        }.onFailure {
+            XposedBridge.log("$TAG: onTaskRemoved hook failed: ${it.javaClass.simpleName}")
+        }
 
         XposedHelpers.findAndHookMethod(
             serviceCls,
@@ -750,6 +879,34 @@ class HookEntry : IXposedHookLoadPackage {
             return controllers.getOrPut(activity) { LyricOverlayController(activity) }
         }
 
+        runCatching {
+            val method = findDeclaredMethodUpward(coreCls, "onCreate", Bundle::class.java)
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!coreCls.isInstance(param.thisObject) || param.hasThrowable()) return
+                    val activity = param.thisObject as Activity
+                    RecentlyAddedPruner.onCoreActivityCreated(
+                        activity.applicationContext,
+                        param.args.firstOrNull() != null
+                    )
+                }
+            })
+        }.onFailure {
+            XposedBridge.log("$TAG: onCreate hook failed: ${it.javaClass.simpleName}")
+        }
+
+        runCatching {
+            val method = findDeclaredMethodUpward(coreCls, "moveTaskToBack", Boolean::class.javaPrimitiveType!!)
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!coreCls.isInstance(param.thisObject) || param.hasThrowable()) return
+                    if (param.result == true) RecentlyAddedPruner.onCoreActivityMovedToBack()
+                }
+            })
+        }.onFailure {
+            XposedBridge.log("$TAG: moveTaskToBack hook failed: ${it.javaClass.simpleName}")
+        }
+
         val initRenderMethod = coreCls.declaredMethods.firstOrNull {
             (it.name == "f0" || it.name == "g0") &&
                 it.parameterCount == 0 &&
@@ -776,6 +933,9 @@ class HookEntry : IXposedHookLoadPackage {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val activity = param.thisObject as Activity
                 ensureNativeHookInstalled(activity)
+                Pan115Runtime.ensureStarted(activity.applicationContext)
+                Pan115LyricoBridge.onHostResume(activity.applicationContext)
+                RecentlyAddedPruner.onCoreActivityResumed(activity.applicationContext)
                 getOrCreateController(activity).onResume()
             }
         })
@@ -790,6 +950,7 @@ class HookEntry : IXposedHookLoadPackage {
         XposedHelpers.findAndHookMethod(coreCls, "onDestroy", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val activity = param.thisObject as Activity
+                RecentlyAddedPruner.onCoreActivityDestroyed(activity.isFinishing, activity.isChangingConfigurations)
                 controllers.remove(activity)?.onDestroy()
             }
         })

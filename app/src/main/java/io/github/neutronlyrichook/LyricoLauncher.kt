@@ -47,7 +47,8 @@ object LyricoLauncher {
 
     private data class ResolvedAudio(
         val uri: Uri,
-        val mime: String
+        val mime: String?,
+        val path: String?
     )
 
     fun openAlbumPage(context: Context, snapshot: PlaybackSnapshot) {
@@ -90,6 +91,14 @@ object LyricoLauncher {
     }
 
     fun openSongTags(context: Context, snapshot: PlaybackSnapshot) {
+        openSongEditor(context, snapshot, forLyricsSearch = false)
+    }
+
+    fun openLyricsSearchEditor(context: Context, snapshot: PlaybackSnapshot) {
+        openSongEditor(context, snapshot, forLyricsSearch = true)
+    }
+
+    private fun openSongEditor(context: Context, snapshot: PlaybackSnapshot, forLyricsSearch: Boolean) {
         if (!launchingSongTags.compareAndSet(false, true)) return
         val appCtx = context.applicationContext ?: context
         val guid = snapshot.guid
@@ -101,27 +110,46 @@ object LyricoLauncher {
         ioExecutor.execute {
             try {
                 val trackPath = TrackCatalog.findAudioFilePathByGuid(appCtx, guid)
+                if (isRemoteTrackPath(trackPath)) {
+                    Pan115LyricoBridge.openForTrack(context, snapshot) { openIntent ->
+                        startResolvedLyrico(context, openIntent)
+                    }
+                    return@execute
+                }
                 val resolved = resolveAudioUri(appCtx, trackPath, title, artist, album, durationMs)
                 if (resolved == null) {
-                    XposedBridge.log("$TAG: openSongTags failed to resolve audio URI for guid=$guid path=$trackPath title=$title")
+                    XposedBridge.log("$TAG: openSongEditor failed to resolve audio URI for guid=$guid path=$trackPath title=$title")
                     showToast(context, "未找到当前歌曲的本地音乐文件")
                     return@execute
                 }
 
+                val mime = normalizeAudioMime(appCtx, resolved.uri, resolved.mime, mimeFromPath(trackPath))
                 val openIntent = Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(resolved.uri, resolved.mime)
+                    .setDataAndType(resolved.uri, mime)
                     .apply {
                         clipData = ClipData.newRawUri(title.ifBlank { "audio" }, resolved.uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
+                val activity = resolveLyricoActivity(appCtx, openIntent)
+                val fileBeforeEdit = if (forLyricsSearch) {
+                    val currentPaths = buildPathVariants(trackPath)
+                    resolved.path?.takeIf { path ->
+                        currentPaths.isEmpty() || buildPathVariants(path).any(currentPaths::contains)
+                    }?.let(PlaybackStateStore::readExternalLyricsFile)
+                } else null
 
                 mainHandler.post {
-                    if (!startResolvedLyrico(context, openIntent)) {
+                    if (forLyricsSearch) {
+                        Toast.makeText(appCtx, "在 Lyrico 中搜索歌词并保存，返回即可显示", Toast.LENGTH_LONG).show()
+                    }
+                    if (!startResolvedLyrico(context, openIntent, activity)) {
                         showToast(context, "未找到支持所选音乐文件的 Lyrico，请先安装")
+                    } else if (forLyricsSearch) {
+                        PlaybackStateStore.markLyricsForRefreshAfterExternalEdit(guid, snapshot.title, fileBeforeEdit)
                     }
                 }
             } catch (t: Throwable) {
-                XposedBridge.log("$TAG: openSongTags exception: ${t.message}")
+                XposedBridge.log("$TAG: openSongEditor exception: ${t.message}")
                 showToast(context, "打开 Lyrico 失败")
             } finally {
                 launchingSongTags.set(false)
@@ -129,8 +157,11 @@ object LyricoLauncher {
         }
     }
 
-    private fun startResolvedLyrico(context: Context, baseIntent: Intent): Boolean {
-        val activity = resolveLyricoActivity(context, baseIntent)
+    private fun startResolvedLyrico(
+        context: Context,
+        baseIntent: Intent,
+        activity: ActivityInfo? = resolveLyricoActivity(context, baseIntent)
+    ): Boolean {
         if (activity != null) {
             val explicit = Intent(baseIntent).setComponent(ComponentName(activity.packageName, activity.name))
             try {
@@ -185,24 +216,19 @@ object LyricoLauncher {
         album: String,
         durationMs: Long
     ): ResolvedAudio? {
-        val extMime = mimeFromPath(trackPath)
         val pathVariants = buildPathVariants(trackPath)
 
         // 1. Exact MediaStore DATA lookup
         for (candidatePath in pathVariants) {
-            queryMediaStoreByPath(context, candidatePath)?.let { (uri, dbMime) ->
-                if (isUriReadable(context, uri)) {
-                    return ResolvedAudio(uri, normalizeAudioMime(context, uri, dbMime, extMime))
-                }
+            queryMediaStoreByPath(context, candidatePath)?.let { audio ->
+                if (isUriReadable(context, audio.uri)) return audio
             }
         }
 
         // 2. Fallback MediaStore lookup by title + metadata scoring
         if (title.isNotBlank()) {
-            queryMediaStoreByTitle(context, title, artist, album, durationMs, trackPath)?.let { (uri, dbMime) ->
-                if (isUriReadable(context, uri)) {
-                    return ResolvedAudio(uri, normalizeAudioMime(context, uri, dbMime, extMime))
-                }
+            queryMediaStoreByTitle(context, title, artist, album, durationMs, trackPath)?.let { audio ->
+                if (isUriReadable(context, audio.uri)) return audio
             }
         }
 
@@ -211,7 +237,7 @@ object LyricoLauncher {
         if (existingFile != null) {
             val scanned = scanFileToContentUri(context, existingFile.absolutePath)
             if (scanned != null && isUriReadable(context, scanned)) {
-                return ResolvedAudio(scanned, normalizeAudioMime(context, scanned, null, extMime))
+                return ResolvedAudio(scanned, null, existingFile.absolutePath)
             }
         }
 
@@ -219,7 +245,7 @@ object LyricoLauncher {
     }
 
     @Suppress("DEPRECATION")
-    private fun queryMediaStoreByPath(context: Context, path: String): Pair<Uri, String?>? {
+    private fun queryMediaStoreByPath(context: Context, path: String): ResolvedAudio? {
         val cols = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.MIME_TYPE)
         return try {
             context.contentResolver.query(
@@ -232,7 +258,7 @@ object LyricoLauncher {
                 if (c.moveToFirst()) {
                     val id = c.getLong(0)
                     val mime = c.getString(1)
-                    ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id) to mime
+                    ResolvedAudio(ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id), mime, path)
                 } else {
                     null
                 }
@@ -250,7 +276,7 @@ object LyricoLauncher {
         album: String,
         durationMs: Long,
         trackPath: String?
-    ): Pair<Uri, String?>? {
+    ): ResolvedAudio? {
         val cols = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
@@ -265,8 +291,7 @@ object LyricoLauncher {
         val normArtist = artist.trim().lowercase()
         val normAlbum = album.trim().lowercase()
 
-        var bestUri: Uri? = null
-        var bestMime: String? = null
+        var bestAudio: ResolvedAudio? = null
         var bestScore = Int.MIN_VALUE
 
         try {
@@ -284,11 +309,11 @@ object LyricoLauncher {
                     val rowAlbum = c.getString(3).orEmpty().trim().lowercase()
                     val rowDur = c.getLong(4)
                     val rowMime = c.getString(5)
-                    val rowPath = c.getString(6).orEmpty()
+                    val rowPath = c.getString(6)?.takeIf { it.isNotBlank() }
 
                     var score = 0
                     if (rowTitle == normTitle) score += 20
-                    if (expectedFileName.isNotEmpty() && File(rowPath).name.lowercase() == expectedFileName) {
+                    if (rowPath != null && expectedFileName.isNotEmpty() && File(rowPath).name.lowercase() == expectedFileName) {
                         score += 60
                     }
                     if (normArtist.isNotEmpty() && rowArtist.isNotEmpty()) {
@@ -310,8 +335,8 @@ object LyricoLauncher {
 
                     if (score > bestScore) {
                         bestScore = score
-                        bestUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                        bestMime = rowMime
+                        val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                        bestAudio = ResolvedAudio(uri, rowMime, rowPath)
                     }
                 }
             }
@@ -319,8 +344,7 @@ object LyricoLauncher {
             return null
         }
 
-        val resolved = bestUri ?: return null
-        return if (bestScore > 0) resolved to bestMime else null
+        return bestAudio.takeIf { bestScore > 0 }
     }
 
     private fun scanFileToContentUri(context: Context, absPath: String): Uri? {

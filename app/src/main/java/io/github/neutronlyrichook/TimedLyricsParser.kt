@@ -137,7 +137,8 @@ internal object TimedLyricsParser {
         val backgroundEndMs: Long = -1L,
         val hasExplicitRole: Boolean = false,
         val translation: String? = null,
-        val pronunciation: String? = null
+        val pronunciation: String? = null,
+        val pronunciationWords: List<LyricWordSpan> = emptyList()
     )
 
     fun parseLyricText(rawText: String, source: String): ParsedLyrics {
@@ -481,7 +482,8 @@ internal object TimedLyricsParser {
         val hasKanaCompanion = group.any { isKanaPronunciationLine(it.text) }
         val cjkEntries = group.filter { CJK_CHAR_REGEX.containsMatchIn(it.text) && it.text.isNotBlank() }
         val primary = when {
-            multiWordEntries.isNotEmpty() -> multiWordEntries.first()
+            multiWordEntries.isNotEmpty() ->
+                multiWordEntries.firstOrNull { CJK_CHAR_REGEX.containsMatchIn(it.text) } ?: multiWordEntries.first()
             hasKanaCompanion && cjkEntries.isNotEmpty() -> cjkEntries.first()
             cjkEntries.size >= 2 -> cjkEntries.firstOrNull { JAPANESE_KANA_REGEX.containsMatchIn(it.text) } ?: cjkEntries.first()
             else -> group.firstOrNull { it.text.isNotBlank() } ?: group.first()
@@ -518,6 +520,11 @@ internal object TimedLyricsParser {
             group.mapNotNull { it.endTimeMs.takeIf { end -> end > primary.timeMs } }.maxOrNull()
         ).maxOrNull() ?: primary.endTimeMs
 
+        val pronWords = primary.pronunciationWords.ifEmpty {
+            pronEntry?.words?.takeIf {
+                it.size > 1 || (it.size == 1 && it[0].endMs > it[0].beginMs)
+            }.orEmpty()
+        }
         out.add(
             LyricLine(
                 timeMs = primary.timeMs,
@@ -526,6 +533,7 @@ internal object TimedLyricsParser {
                 endTimeMs = resolvedEnd,
                 words = primary.words,
                 pronunciation = primary.pronunciation ?: pronEntry?.text?.trim(),
+                pronunciationWords = pronWords,
                 backgroundText = primary.backgroundText ?: bgCandidate?.backgroundText,
                 backgroundWords = primary.backgroundWords.ifEmpty { bgCandidate?.backgroundWords.orEmpty() },
                 backgroundStartMs = primary.backgroundStartMs.takeIf { it >= 0L } ?: bgCandidate?.backgroundStartMs ?: -1L,
@@ -543,6 +551,7 @@ internal object TimedLyricsParser {
         endTimeMs = endTimeMs,
         words = words,
         pronunciation = pronunciation,
+        pronunciationWords = pronunciationWords,
         backgroundText = backgroundText,
         backgroundWords = backgroundWords,
         backgroundStartMs = backgroundStartMs,
@@ -777,7 +786,17 @@ internal object TimedLyricsParser {
             if (plain.isEmpty() || PLACEHOLDER_SLASH_REGEX.matches(plain)) continue
             val visRole = if (invRole == null) tracker.extractVisibleRole(plain) else null
             val (agent, _) = tracker.resolve(invRole, visRole, false)
-            val roma = romaList.getOrNull(curIdx)?.filter { it.isNotBlank() }?.joinToString(" ")?.takeIf { it.isNotBlank() }
+            val romaRow = romaList.getOrNull(curIdx)
+            val romaWords = if (romaRow != null && romaRow.size == words.size && words.size > 1) {
+                buildKrcPronunciationWords(words, romaRow)
+            } else {
+                emptyList()
+            }
+            val roma = if (romaWords.isNotEmpty()) {
+                romaWords.joinToString("") { it.text }.trim().takeIf { it.isNotBlank() }
+            } else {
+                romaRow?.filter { it.isNotBlank() }?.joinToString(" ")?.takeIf { it.isNotBlank() }
+            }
             val trans = transList.getOrNull(curIdx)?.takeIf { it.isNotBlank() }
             val lineEnd = max(lineStart + lineDur, words.last().endMs)
             out.add(
@@ -788,6 +807,7 @@ internal object TimedLyricsParser {
                     endTimeMs = lineEnd,
                     words = if (words.size > 1) words else emptyList(),
                     pronunciation = roma,
+                    pronunciationWords = romaWords,
                     hasExplicitWordTiming = words.size > 1,
                     agent = agent
                 )
@@ -796,6 +816,26 @@ internal object TimedLyricsParser {
         if (out.isEmpty()) return null
         val sorted = enforceDuetSoloGuard(out.sortedBy { it.timeMs })
         return ParsedLyrics(fillMissingEndTimes(sorted), synced = true, source = if (source == "LRC") "KRC" else source)
+    }
+
+    internal fun buildKrcPronunciationWords(
+        words: List<LyricWordSpan>,
+        romaRow: List<String>
+    ): List<LyricWordSpan> {
+        if (romaRow.size != words.size || words.size <= 1) return emptyList()
+        val rawSpans = ArrayList<LyricWordSpan>(words.size)
+        for (idx in words.indices) {
+            val token = romaRow[idx].trim()
+            if (token.isEmpty()) continue
+            val w = words[idx]
+            rawSpans.add(LyricWordSpan(w.beginMs, w.endMs, token))
+        }
+        if (rawSpans.size <= 1) return emptyList()
+        return rawSpans.mapIndexed { idx, span ->
+            val needSpace = idx < rawSpans.lastIndex &&
+                span.text.last().let { it.code < 128 && !it.isWhitespace() }
+            if (needSpace) span.copy(text = span.text + " ") else span
+        }
     }
 
     private fun parseLyricify(content: String, source: String): ParsedLyrics? {

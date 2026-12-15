@@ -9,7 +9,10 @@ import android.os.Looper
 import android.os.SystemClock
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
+import java.io.File
 import java.lang.ref.WeakReference
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
@@ -18,6 +21,22 @@ import java.util.concurrent.atomic.AtomicLong
 
 object PlaybackStateStore {
     private const val TAG = "NeutronLyricHook"
+    private const val EXTERNAL_LYRICS_EDIT_TTL_MS = 10 * 60 * 1000L
+    private const val EXTERNAL_LYRICS_REOPEN_SEEK_DELAY_MS = 500L
+
+    internal data class ExternalLyricsFile(val path: String, val size: Long, val modifiedAtMs: Long)
+
+    private data class ExternalLyricsEdit(
+        val guid: Long,
+        val title: String,
+        val launchedAtMs: Long,
+        val fileBeforeEdit: ExternalLyricsFile?,
+        val requestId: Long
+    ) {
+        fun matches(current: PlaybackSnapshot): Boolean =
+            guid == current.guid && (guid != 0L || title == current.title)
+    }
+
     interface Listener {
         fun onSnapshotChanged(snapshot: PlaybackSnapshot)
         fun onLyricsScreenStateChanged(open: Boolean)
@@ -31,8 +50,11 @@ object PlaybackStateStore {
     private val queueExecutor = Executors.newSingleThreadExecutor()
     private val libraryExecutor = Executors.newSingleThreadExecutor()
     private val aiTranslateExecutor = Executors.newSingleThreadExecutor()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val snapshotLock = Any()
+    private var pendingExternalLyricsEdit: ExternalLyricsEdit? = null
+    private var externalLyricsEditRequestId = 0L
+    private var lyricResolveGen = 0L
     private val modeConfirmation = PlaybackModeConfirmation()
     private var modeService: WeakReference<Any>? = null
     private val modeRefreshQueued = AtomicBoolean()
@@ -50,9 +72,21 @@ object PlaybackStateStore {
             }
         }
     }
-    internal val mediaSession = PlaybackMediaSession(mainHandler) {
-        (serviceRef?.get() as? Context)?.applicationContext
+    internal val mediaSession by lazy {
+        PlaybackMediaSession(mainHandler) { (serviceRef?.get() as? Context)?.applicationContext }
     }
+    @Volatile var lastHostReloadRequestedAtMs = 0L
+        private set
+    private var hostReloadImmediate = false
+    private val reloadHostLibrary = Runnable {
+        val immediate = hostReloadImmediate
+        hostReloadImmediate = false
+        if ((immediate || !BpmAnalysis.deferHostReload()) && HookEntry.reloadHostLibrary()) {
+            lastHostReloadRequestedAtMs = SystemClock.elapsedRealtime()
+        }
+    }
+    private data class HostTrackFields(val guid: Long, val title: String, val artist: String, val album: String)
+    @Volatile private var pan115HostTrack: HostTrackFields? = null
     private val historyLock = Any()
     private val sessionHistory = ArrayDeque<QueueTrackItem>()
 
@@ -85,12 +119,6 @@ object PlaybackStateStore {
 
     @Volatile
     private var cachedMediaIdMap: Map<String, String> = emptyMap()
-
-    @Volatile
-    private var lastResolvedGuid: Long = Long.MIN_VALUE
-
-    @Volatile
-    private var lastResolvedTitle: String = ""
 
     @Volatile
     private var localProviderTitle: String = ""
@@ -239,7 +267,21 @@ object PlaybackStateStore {
     ) {
         serviceRef = WeakReference(service)
         val isPlaying = (state and 1) == 1
-        val trackChanged = guid != snapshot.guid || title != snapshot.title
+        if (isPlaying && guid != 0L) {
+            (service as? android.content.Context)?.let { RecentlyAddedPruner.onTrackPlayed(it, guid) }
+        }
+        val runtime = Pan115Runtime.loaded()
+        val hasPan115Path = isPan115SourcePath(title) || isPan115SourcePath(artist) || isPan115SourcePath(album)
+        val cached = runtime?.cachedMetadata(guid, hasPan115Path)
+        val isPan115 = hasPan115Path || cached != null || runtime?.isPan115Track(guid) == true
+        pan115HostTrack = if (isPan115) HostTrackFields(guid, title, artist, album) else null
+        val safeTitle = if (isPan115) pan115PlaybackField(title, cached?.title, cached?.enrichState, isTitle = true)
+            else if (isRemoteTrackPath(title)) pan115DisplayName(title) else title
+        val safeArtist = if (isPan115) pan115PlaybackField(artist, cached?.artist, cached?.enrichState)
+            else artist.takeUnless(::isRemoteTrackPath).orEmpty()
+        val safeAlbum = if (isPan115) pan115PlaybackField(album, cached?.album, cached?.enrichState)
+            else album.takeUnless(::isRemoteTrackPath).orEmpty()
+        val trackChanged = guid != snapshot.guid || (guid == 0L && safeTitle != snapshot.title)
         val resolvedArt = albumArt ?: if (trackChanged) {
             runCatching { XposedHelpers.callMethod(service, "q2") as? Bitmap }.getOrNull()
         } else {
@@ -279,24 +321,31 @@ object PlaybackStateStore {
                 }
             }
         }
-        val updated = previous.copy(
-            guid = guid,
-            title = title,
-            artist = artist,
-            album = album,
-            positionMs = posMs.coerceAtLeast(0L),
-            durationMs = durationMs.coerceAtLeast(0L),
-            isPlaying = isPlaying,
-            rating = liveRating.coerceIn(0, 5),
-            positionUpdatedRealtimeMs = SystemClock.elapsedRealtime(),
-            albumArt = resolvedArt,
-            lyrics = if (trackChanged) ParsedLyrics.EMPTY else snapshot.lyrics
-        )
         if (trackChanged && (previous.guid != 0L || previous.title.isNotBlank())) {
             recordSessionHistory(previous)
         }
-        publishSnapshot(updated)
-        if (trackChanged || updated.isFavorited != previous.isFavorited) {
+        var resolveLyrics = false
+        publishSnapshot { current ->
+            val changed = guid != current.guid || (guid == 0L && safeTitle != current.title)
+            val metaChanged = safeTitle != current.title || safeArtist != current.artist
+            resolveLyrics = changed || (metaChanged && (!isPan115 || !current.lyrics.hasPan115LocalLyrics()))
+            if (resolveLyrics) lyricResolveGen++
+            current.copy(
+                guid = guid,
+                title = safeTitle,
+                artist = safeArtist,
+                album = safeAlbum,
+                positionMs = posMs.coerceAtLeast(0L),
+                durationMs = cached?.durationMs?.takeIf { it > 0L && (cached.enrichState == PAN115_PARSED_TAGS_OK || durationMs <= 0L) }
+                    ?: durationMs.coerceAtLeast(0L),
+                isPlaying = isPlaying,
+                rating = liveRating.coerceIn(0, 5),
+                positionUpdatedRealtimeMs = SystemClock.elapsedRealtime(),
+                albumArt = resolvedArt,
+                lyrics = if (changed || (metaChanged && !isPan115)) ParsedLyrics.EMPTY else current.lyrics
+            )
+        }
+        if (trackChanged || (liveRating >= 5) != previous.isFavorited) {
             mediaSession.syncMediaSessionFavoriteRating(force = trackChanged)
         }
 
@@ -308,11 +357,10 @@ object PlaybackStateStore {
             }
         }
 
-        if (trackChanged || (guid != 0L && guid != lastResolvedGuid) || title != lastResolvedTitle) {
-            lastResolvedGuid = guid
-            lastResolvedTitle = title
-            loadLyricsAsync(guid, title, artist)
+        if (isPan115 && (trackChanged || safeTitle != previous.title || safeArtist != previous.artist || safeAlbum != previous.album)) {
+            mediaSession.syncPan115Metadata(snapshot)
         }
+        if (resolveLyrics) loadLyricsAsync(guid, safeTitle, safeArtist)
     }
 
     private fun recordSessionHistory(prev: PlaybackSnapshot) {
@@ -345,27 +393,29 @@ object PlaybackStateStore {
 
     fun onProgress(posMs: Long, remMs: Long) {
         val dur = (posMs + remMs).coerceAtLeast(0L)
-        val updated = snapshot.copy(
-            positionMs = posMs.coerceAtLeast(0L),
-            durationMs = if (dur > 0L) dur else snapshot.durationMs,
-            positionUpdatedRealtimeMs = SystemClock.elapsedRealtime()
-        )
-        publishSnapshot(updated)
+        publishSnapshot { current ->
+            current.copy(
+                positionMs = posMs.coerceAtLeast(0L),
+                durationMs = if (dur > 0L) dur else current.durationMs,
+                positionUpdatedRealtimeMs = SystemClock.elapsedRealtime()
+            )
+        }
     }
 
     fun onAlbumArtUpdated(bitmap: Bitmap?) {
-        val updated = snapshot.copy(albumArt = bitmap)
-        publishSnapshot(updated)
+        publishSnapshot { it.copy(albumArt = bitmap) }
     }
 
     fun onRatingUpdated(service: Any, guid: Long, rating: Int) {
         serviceRef = WeakReference(service)
-        val current = snapshot
-        if (current.guid != 0L && current.guid != guid) return
         val normalized = rating.coerceIn(0, 5)
-        if (current.rating == normalized) return
-        val updated = current.copy(rating = normalized)
-        publishSnapshot(updated)
+        val changed = publishSnapshot { current ->
+            if ((current.guid != 0L && current.guid != guid) || current.rating == normalized) {
+                return@publishSnapshot null
+            }
+            current.copy(rating = normalized)
+        }
+        if (!changed) return
         mediaSession.syncMediaSessionFavoriteRating()
     }
 
@@ -374,8 +424,7 @@ object PlaybackStateStore {
         val current = snapshot
         val normalized = rating.coerceIn(0, 5)
         if (current.rating != normalized) {
-            val updated = current.copy(rating = normalized)
-            publishSnapshot(updated)
+            publishSnapshot { it.copy(rating = normalized) }
         }
         mediaSession.syncMediaSessionFavoriteRating()
         AudioTagWriter.writeRatingAsync(service as? Context, current.guid, normalized, current.title)
@@ -389,11 +438,11 @@ object PlaybackStateStore {
             localProviderTitle = keyTitle
             localProviderLyrics = parsed
 
-            val current = snapshot
-            val matchesCurrent = current.title.equals(keyTitle, ignoreCase = true) ||
-                current.title.contains(keyTitle, ignoreCase = true) ||
-                keyTitle.contains(current.title, ignoreCase = true)
-            if (matchesCurrent && current.title.isNotBlank()) {
+            publishSnapshot { current ->
+                val matchesCurrent = current.title.equals(keyTitle, ignoreCase = true) ||
+                    current.title.contains(keyTitle, ignoreCase = true) ||
+                    keyTitle.contains(current.title, ignoreCase = true)
+                if (!matchesCurrent || current.title.isBlank()) return@publishSnapshot null
                 val curLyrics = current.lyrics
                 val curPlaceholder = LyricResolver.isPlaceholderLyrics(curLyrics)
                 val lpPlaceholder = LyricResolver.isPlaceholderLyrics(parsed)
@@ -403,23 +452,143 @@ object PlaybackStateStore {
                             ((!curLyrics.hasDuet || parsed.hasDuet) &&
                                 ((!curLyrics.hasWordTiming && parsed.hasWordTiming) ||
                                     (!curLyrics.hasDuet && parsed.hasDuet)))))
-                if (shouldUpgrade) {
-                    val upgraded = parsed.copy(
-                        qualityLabel = curLyrics.qualityLabel,
-                        isLossless = curLyrics.isLossless
-                    )
-                    val updated = current.copy(lyrics = upgraded)
-                    publishSnapshot(updated)
-                }
+                if (!shouldUpgrade) return@publishSnapshot null
+                val upgraded = parsed.copy(
+                    qualityLabel = curLyrics.qualityLabel,
+                    qualityDetail = curLyrics.qualityDetail,
+                    isLossless = curLyrics.isLossless,
+                    audioPath = curLyrics.audioPath
+                )
+                current.copy(lyrics = upgraded)
             }
         }
     }
 
+    internal fun readExternalLyricsFile(path: String): ExternalLyricsFile? {
+        return try {
+            val attributes = Files.readAttributes(File(path).toPath(), BasicFileAttributes::class.java)
+            if (!attributes.isRegularFile) {
+                XposedBridge.log("$TAG: external lyrics edit target is not a regular file: $path")
+                return null
+            }
+            ExternalLyricsFile(path, attributes.size(), attributes.lastModifiedTime().toMillis())
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: external lyrics edit could not stat $path: ${t.message}")
+            null
+        }
+    }
+
+    internal fun markLyricsForRefreshAfterExternalEdit(guid: Long, title: String, fileBeforeEdit: ExternalLyricsFile?) {
+        synchronized(snapshotLock) {
+            pendingExternalLyricsEdit = ExternalLyricsEdit(
+                guid, title, SystemClock.elapsedRealtime(), fileBeforeEdit, ++externalLyricsEditRequestId
+            )
+        }
+    }
+
+    fun refreshLyricsAfterExternalEditIfNeeded() {
+        Pan115LyricoBridge.onHostResume((serviceRef?.get() as? Context)?.applicationContext)
+        val (edit, current, generation) = synchronized(snapshotLock) {
+            val edit = pendingExternalLyricsEdit ?: return
+            if (SystemClock.elapsedRealtime() - edit.launchedAtMs >= EXTERNAL_LYRICS_EDIT_TTL_MS) {
+                pendingExternalLyricsEdit = null
+                return
+            }
+            val current = snapshot
+            if (!edit.matches(current)) return
+            pendingExternalLyricsEdit = null
+            val generation = if (LyricResolver.isPlaceholderLyrics(current.lyrics)) ++lyricResolveGen else null
+            Triple(edit, current, generation)
+        }
+        edit.fileBeforeEdit?.let { before ->
+            lyricExecutor.execute {
+                val after = readExternalLyricsFile(before.path) ?: return@execute
+                if (after != before) mainHandler.post { reopenTrackAfterExternalLyricsEdit(edit) }
+            }
+        }
+        if (generation != null) {
+            resolveLyricsAsync(current.guid, current.title, current.artist, generation, onlyIfMissing = true)
+        }
+    }
+
+    private fun snapshotForExternalLyricsEdit(edit: ExternalLyricsEdit): PlaybackSnapshot? = synchronized(snapshotLock) {
+        snapshot.takeIf { edit.requestId == externalLyricsEditRequestId && edit.matches(it) }
+    }
+
+    private fun reopenTrackAfterExternalLyricsEdit(edit: ExternalLyricsEdit) {
+        try {
+            val current = snapshotForExternalLyricsEdit(edit) ?: return
+            val service = serviceRef?.get()
+            val mpClass = service?.let { findNeutronMPClass(it.javaClass.classLoader) }
+            if (service == null || mpClass == null) {
+                XposedBridge.log("$TAG: external lyrics edit could not reopen guid=${edit.guid}: playback service unavailable")
+                return
+            }
+            val mediaId = mediaIdForExternalLyricsReopen(current)
+            if (mediaId == null) {
+                XposedBridge.log("$TAG: external lyrics edit could not reopen guid=${edit.guid}: playable media ID unavailable")
+                return
+            }
+
+            val beforeReopen = snapshotForExternalLyricsEdit(edit) ?: return
+            if (serviceRef?.get() !== service) return
+            XposedHelpers.callStaticMethod(mpClass, "APPMlibTreeLeaf", mediaId, "play")
+            XposedBridge.log("$TAG: external lyrics edit reopened guid=${edit.guid} mediaId=$mediaId")
+            mainHandler.postDelayed({
+                try {
+                    if (serviceRef?.get() !== service || snapshotForExternalLyricsEdit(edit) == null) return@postDelayed
+                    seekTo(beforeReopen.positionMs)
+                    if (!beforeReopen.isPlaying && serviceRef?.get() === service && snapshotForExternalLyricsEdit(edit) != null) {
+                        // Send an explicit pause because the replay state may still be catching up.
+                        XposedHelpers.callStaticMethod(service.javaClass, "E", service, 0)
+                    }
+                } catch (t: Throwable) {
+                    XposedBridge.log("$TAG: external lyrics edit could not restore playback for guid=${edit.guid}: ${t.message}")
+                }
+            }, EXTERNAL_LYRICS_REOPEN_SEEK_DELAY_MS)
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: external lyrics edit could not reopen guid=${edit.guid}: ${t.message}")
+        }
+    }
+
+    private fun mediaIdForExternalLyricsReopen(current: PlaybackSnapshot): String? {
+        HookEntry.getLiveActiveContainer()?.let { (containerGuid, containerType, _) ->
+            TrackCatalog.buildTrackMediaId(containerGuid, containerType, current.guid, 0L)?.let { return it }
+        }
+        mediaSession.currentTrackMediaId(current)?.takeIf { it.isPlayableMediaIdFor(current.guid) }?.let { return it }
+        if (current.guid == 0L) return null
+        return cachedMediaIdMap[current.title.lowercase()]?.takeIf { it.isPlayableMediaIdFor(current.guid) }
+            ?: TrackCatalog.trackDetailCache[current.guid]?.mediaId?.takeIf { it.isPlayableMediaIdFor(current.guid) }
+    }
+
+    private fun String.isPlayableMediaIdFor(guid: Long): Boolean {
+        val mediaGuid = NeutronLibraryBrowser.EGUID_REGEX.find(this)?.groupValues?.get(1)?.toLongOrNull()
+        return mediaGuid != null && mediaGuid != 0L && (guid == 0L || guid == mediaGuid) &&
+            NeutronLibraryBrowser.PGUID_REGEX.containsMatchIn(this) && NeutronLibraryBrowser.PTYPE_REGEX.containsMatchIn(this)
+    }
+
     private fun loadLyricsAsync(guid: Long, title: String, artist: String) {
-        val context = (serviceRef?.get() as? android.content.Context)?.applicationContext
-            ?: serviceRef?.get() as? android.content.Context
+        val generation = synchronized(snapshotLock) {
+            if (snapshot.guid != guid || snapshot.title != title || snapshot.artist != artist) return
+            ++lyricResolveGen
+        }
+        resolveLyricsAsync(guid, title, artist, generation)
+    }
+
+    private fun resolveLyricsAsync(
+        guid: Long,
+        title: String,
+        artist: String,
+        generation: Long,
+        onlyIfMissing: Boolean = false
+    ) {
+        val context = (serviceRef?.get() as? Context)?.let { it.applicationContext ?: it }
         lyricExecutor.execute {
-            var resolved = LyricResolver.resolve(context, guid, title, artist)
+            if (synchronized(snapshotLock) { generation != lyricResolveGen }) return@execute
+            var resolved = runCatching { LyricResolver.resolve(context, guid, title, artist) }.getOrElse {
+                XposedBridge.log("$TAG: resolve lyrics failed for guid=$guid: ${it.message}")
+                return@execute
+            }
             val cachedLp = localProviderLyrics
             val lpMatches = cachedLp != null && title.isNotBlank() && (
                 title.equals(localProviderTitle, ignoreCase = true) ||
@@ -438,26 +607,28 @@ object PlaybackStateStore {
                 if (shouldUseCachedLp) {
                     resolved = cachedLp.copy(
                         qualityLabel = resolved.qualityLabel,
-                        isLossless = resolved.isLossless
+                        qualityDetail = resolved.qualityDetail,
+                        isLossless = resolved.isLossless,
+                        audioPath = resolved.audioPath
                     )
                 }
             }
-            val current = snapshot
-            if (current.guid == guid && current.title == title) {
-                var finalResolved = resolved
-                if (context != null && finalResolved.lines.isNotEmpty()) {
-                    LyricAiTranslator.applyCachedIfAvailable(context, title, artist, finalResolved)?.let {
-                        finalResolved = it
-                    }
-                }
-                val updated = current.copy(lyrics = finalResolved)
-                publishSnapshot(updated)
+            val finalResolved = if (context != null && resolved.lines.isNotEmpty()) {
+                LyricAiTranslator.applyCachedIfAvailable(context, title, artist, resolved) ?: resolved
+            } else {
+                resolved
+            }
+            val published = publishSnapshot { current ->
+                if (generation != lyricResolveGen || current.guid != guid || current.title != title ||
+                    (onlyIfMissing && !LyricResolver.isPlaceholderLyrics(current.lyrics))
+                ) return@publishSnapshot null
+                current.copy(lyrics = finalResolved)
+            }
 
-                if (context != null && finalResolved.lines.isNotEmpty() && !finalResolved.hasAiTranslation) {
-                    val aiCfg = AiTranslationConfigStore(context).load()
-                    if (aiCfg.autoTranslate && aiCfg.hasAnyEngine) {
-                        triggerAiTranslation(context, forceRefresh = false, onStatus = null)
-                    }
+            if (published && context != null && finalResolved.lines.isNotEmpty() && !finalResolved.hasAiTranslation) {
+                val aiCfg = AiTranslationConfigStore(context).load()
+                if (aiCfg.autoTranslate && aiCfg.hasAnyEngine && snapshot.lyrics === finalResolved) {
+                    triggerAiTranslation(context, forceRefresh = false, onStatus = null)
                 }
             }
         }
@@ -482,7 +653,7 @@ object PlaybackStateStore {
         onStatus: ((String) -> Unit)? = null
     ) {
         val appCtx = context.applicationContext ?: context
-        val snap = snapshot
+        val (snap, generation) = synchronized(snapshotLock) { snapshot to lyricResolveGen }
         val baseLyrics = snap.lyrics
         if (baseLyrics.lines.isEmpty()) {
             onStatus?.let { cb -> mainHandler.post { cb("当前歌曲暂无歌词") } }
@@ -508,30 +679,28 @@ object PlaybackStateStore {
                     cancelFlag = cancelFlag,
                     onPartial = { partialItems ->
                         if (cancelFlag.get()) return@translateLyrics
-                        val cur = snapshot
-                        if (cur.guid == snap.guid && cur.title == snap.title) {
-                            val updatedLyrics = LyricAiTranslator.applyTranslations(
-                                lyrics = baseLyrics,
-                                items = partialItems,
-                                clearExistingFirst = forceRefresh,
-                                markAi = true
-                            )
-                            val next = cur.copy(lyrics = updatedLyrics)
-                            publishSnapshot(next)
+                        val updatedLyrics = LyricAiTranslator.applyTranslations(
+                            lyrics = baseLyrics,
+                            items = partialItems,
+                            clearExistingFirst = forceRefresh,
+                            markAi = true
+                        )
+                        publishSnapshot { current ->
+                            if (generation != lyricResolveGen) return@publishSnapshot null
+                            current.copy(lyrics = updatedLyrics)
                         }
                     }
                 )
                 if (!cancelFlag.get() && res.items.isNotEmpty()) {
-                    val cur = snapshot
-                    if (cur.guid == snap.guid && cur.title == snap.title) {
-                        val updatedLyrics = LyricAiTranslator.applyTranslations(
-                            lyrics = baseLyrics,
-                            items = res.items,
-                            clearExistingFirst = forceRefresh,
-                            markAi = true
-                        )
-                        val next = cur.copy(lyrics = updatedLyrics)
-                        publishSnapshot(next)
+                    val updatedLyrics = LyricAiTranslator.applyTranslations(
+                        lyrics = baseLyrics,
+                        items = res.items,
+                        clearExistingFirst = forceRefresh,
+                        markAi = true
+                    )
+                    publishSnapshot { current ->
+                        if (generation != lyricResolveGen) return@publishSnapshot null
+                        current.copy(lyrics = updatedLyrics)
                     }
                 }
                 val msg = when {
@@ -558,19 +727,15 @@ object PlaybackStateStore {
         }
     }
 
-    // Track, progress and artwork callbacks can run while the main thread commits a mode change.
-    private fun publishSnapshot(next: PlaybackSnapshot) {
+    // Apply concurrent playback and lyric updates to the latest snapshot.
+    private inline fun publishSnapshot(update: (PlaybackSnapshot) -> PlaybackSnapshot?): Boolean {
         val updated = synchronized(snapshotLock) {
-            val current = snapshot
-            val merged = if (next.shuffleEnabled == current.shuffleEnabled && next.repeatMode == current.repeatMode) {
-                next
-            } else {
-                next.copy(shuffleEnabled = current.shuffleEnabled, repeatMode = current.repeatMode)
-            }
-            snapshot = merged
-            merged
+            val next = update(snapshot) ?: return false
+            snapshot = next
+            next
         }
         notifyListeners(updated)
+        return true
     }
 
     private fun publishModes(shuffle: Boolean = snapshot.shuffleEnabled, repeat: RepeatMode = snapshot.repeatMode) {
@@ -598,11 +763,12 @@ object PlaybackStateStore {
         }
         try {
             XposedHelpers.callMethod(service, "W3", 31, 0, clamped)
-            val updated = snapshot.copy(
-                positionMs = clamped,
-                positionUpdatedRealtimeMs = SystemClock.elapsedRealtime()
-            )
-            publishSnapshot(updated)
+            publishSnapshot { current ->
+                current.copy(
+                    positionMs = clamped,
+                    positionUpdatedRealtimeMs = SystemClock.elapsedRealtime()
+                )
+            }
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: seekTo failed: ${t.message}")
         }
@@ -662,8 +828,7 @@ object PlaybackStateStore {
             }
             try {
                 XposedHelpers.callMethod(service, "U3", 33, targetRating)
-                val updated = current.copy(rating = targetRating)
-                publishSnapshot(updated)
+                publishSnapshot { it.copy(rating = targetRating) }
                 mediaSession.syncMediaSessionFavoriteRating(force = true)
             } catch (t: Throwable) {
                 mediaSession.cancelFavoriteAnnouncement()
@@ -955,18 +1120,21 @@ object PlaybackStateStore {
                     checkingTags = checking, checkedFiles = result.checked, updatedTags = result.updated,
                     failedTags = result.failed, incomplete = result.incomplete
                 )
+                var libraryChanged = !progress.incremental
                 val result = try {
                     MetadataRefresh.refresh(context, sources, progress.incremental) { partial ->
                         mainHandler.post { publishLibraryScanProgress(withTags(partial, true)) }
+                    }.also { res ->
+                        libraryChanged = !progress.incremental || withTags(res, false).hasChanges
                     }
                 } finally {
-                    LibrarySnapshot.endScan()
+                    LibrarySnapshot.endScan(forceRefresh = libraryChanged)
                 }
                 val finished = withTags(result, false)
-                resetBrowsePath = !progress.incremental || finished.hasChanges
+                resetBrowsePath = libraryChanged
                 mainHandler.post {
                     publishLibraryScanProgress(finished)
-                    onLibraryDatabaseUpdated()
+                    if (libraryChanged) onLibraryDatabaseUpdated()
                     mainHandler.postDelayed(clearLibraryScanProgress, 3_000L)
                 }
             }
@@ -990,6 +1158,66 @@ object PlaybackStateStore {
             mainHandler.removeCallbacks(invalidateLibrary)
             mainHandler.postDelayed(invalidateLibrary, 250L)
         }
+    }
+
+    fun notifyExternalLibraryChanged(reloadHost: Boolean = true, immediate: Boolean = true) {
+        LibrarySnapshot.invalidate()
+        mainHandler.post {
+            resetBrowsePath = true
+            if (reloadHost && (immediate || !hostReloadImmediate)) {
+                mainHandler.removeCallbacks(reloadHostLibrary)
+                hostReloadImmediate = immediate
+                mainHandler.postDelayed(reloadHostLibrary, if (immediate) 150L else 1500L)
+            }
+            onLibraryDatabaseUpdated()
+            serviceRef?.get()?.let { service ->
+                runCatching { XposedHelpers.callMethod(service, "j3", "DB_UPDATED", "") }
+            }
+        }
+    }
+
+    internal fun isCurrentPan115Track(guid: Long): Boolean =
+        pan115HostTrack?.guid == guid || Pan115Runtime.loaded()?.isPan115Track(guid) == true
+
+    internal fun matchesPan115HostFields(guid: Long, title: String, artist: String, album: String): Boolean {
+        val host = pan115HostTrack ?: return false
+        return host.guid == guid && title.isNotBlank() && host.title == title &&
+            (artist.isBlank() || host.artist == artist) && (album.isBlank() || host.album == album)
+    }
+
+    internal fun onPan115TrackEnriched(guid: Long, meta: Pan115CachedMeta, coverFile: File?) {
+        mainHandler.post {
+            val previous = snapshot
+            var updated: PlaybackSnapshot? = null
+            var lyricsChanged = false
+            publishSnapshot { current ->
+                val next = applyPan115PlaybackMetadata(current, guid, meta) ?: return@publishSnapshot null
+                lyricsChanged = (next.title != current.title || next.artist != current.artist) &&
+                    !current.lyrics.hasPan115LocalLyrics()
+                if (lyricsChanged) lyricResolveGen++
+                updated = next
+                next.takeUnless { it == current }
+            }
+            val next = updated ?: return@post
+            if (next != previous) mediaSession.syncPan115Metadata(previous)
+            if (lyricsChanged) loadLyricsAsync(guid, next.title, next.artist)
+            if (coverFile != null && next.albumArt == null) {
+                libraryExecutor.execute {
+                    val bitmap = QueueCoverRepository.decodeSampledFile(coverFile.absolutePath, 512) ?: return@execute
+                    mainHandler.post {
+                        val prior = snapshot
+                        if (publishSnapshot { current ->
+                            current.takeIf { it.guid == guid && it.albumArt == null }?.copy(albumArt = bitmap)
+                        }) mediaSession.syncPan115Metadata(prior)
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshPan115Lyrics(guid: Long) {
+        val current = snapshot
+        if (guid == current.guid && guid != 0L) loadLyricsAsync(guid, current.title, current.artist)
     }
 
     private fun syncNativeShuffleInternal(
@@ -1060,10 +1288,15 @@ object PlaybackStateStore {
     }
 
     fun toggleShuffle() {
+        setShuffleEnabled(!snapshot.shuffleEnabled)
+    }
+
+    fun setShuffleEnabled(enabled: Boolean) {
         val block = Runnable {
             val service = serviceRef?.get() ?: return@Runnable
+            if (snapshot.shuffleEnabled == enabled) return@Runnable
             savedOrderRequest.incrementAndGet()
-            setShuffleMode(service, !snapshot.shuffleEnabled, remember = true)
+            setShuffleMode(service, enabled, remember = true)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) block.run() else mainHandler.post(block)
     }
@@ -1253,6 +1486,89 @@ object PlaybackStateStore {
         }
     }
 
+    internal fun browseContainerTrackGuids(
+        context: Context?,
+        browsePath: String,
+        maxDepth: Int = 6,
+        maxCalls: Int = 64
+    ): List<Long> {
+        if (browsePath.isBlank()) return emptyList()
+        val service = serviceRef?.get()
+        val ctx = context?.applicationContext ?: (service as? Context)?.applicationContext ?: (service as? Context)
+        val mpCls = findNeutronMPClass(service?.javaClass?.classLoader ?: ctx?.classLoader) ?: return emptyList()
+        return runCatching {
+            libraryExecutor.submit<List<Long>> {
+                val collected = LinkedHashSet<Long>()
+                val visited = HashSet<String>()
+                val queue = ArrayDeque<Pair<String, Int>>()
+                queue.add(browsePath to 0)
+                visited.add(browsePath)
+                var calls = 0
+                while (queue.isNotEmpty() && calls < maxCalls) {
+                    val (path, depth) = queue.removeFirst()
+                    calls++
+                    val children = NeutronLibraryBrowser.browseMlibPath(mpCls, ctx, path, 0L)
+                    for (child in children) {
+                        if (!child.isGroup) {
+                            if (child.guid != 0L) collected.add(child.guid)
+                        } else if (depth < maxDepth && child.browsePath.isNotBlank() && visited.add(child.browsePath)) {
+                            queue.add(child.browsePath to (depth + 1))
+                        }
+                    }
+                }
+                collected.toList()
+            }.get(15, java.util.concurrent.TimeUnit.SECONDS)
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 在“歌单”标签中定位正在播放歌曲所在的层级。
+     * 在 [libraryExecutor] 上串行执行，调用方负责在主线程应用结果。
+     */
+    internal fun locatePlaylistTrackAsync(
+        targetGuid: Long,
+        cachedRootItems: List<LibraryBrowseItem>?,
+        isCancelled: () -> Boolean,
+        onResolved: (PlaylistLocateResult) -> Unit
+    ) {
+        val service = serviceRef?.get()
+        val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
+        val mpCls = findNeutronMPClass(service?.javaClass?.classLoader)
+        libraryExecutor.execute {
+            if (isCancelled() || mpCls == null || targetGuid == 0L) {
+                onResolved(PlaylistLocateResult(false, emptyList(), null))
+                return@execute
+            }
+            val live = runCatching { HookEntry.getLiveActiveContainer() }.getOrNull()
+            val liveType = live?.second?.takeIf { it > 0 } ?: activeContainerType
+            val liveGuid = live?.takeIf { it.second > 0 }?.first?.takeIf { it != 0L }
+                ?: activeContainerGuid
+            val started = SystemClock.elapsedRealtime()
+            val result = runCatching {
+                NeutronLibraryBrowser.resolvePlaylistTrackChain(
+                    mpCls = mpCls,
+                    context = ctx,
+                    targetGuid = targetGuid,
+                    liveActiveType = liveType,
+                    liveActiveGuid = liveGuid,
+                    cachedRootItems = if (resetBrowsePath) null else cachedRootItems,
+                    isCancelled = isCancelled
+                )
+            }.getOrElse {
+                XposedBridge.log("$TAG: playlist locate failed for $targetGuid: ${it.message}")
+                PlaylistLocateResult(false, emptyList(), null)
+            }
+            if (!isCancelled()) {
+                XposedBridge.log(
+                    "$TAG: playlist locate target=$targetGuid live=$liveType/$liveGuid " +
+                        "found=${result.found} levels=${result.levels.size} " +
+                        "took=${SystemClock.elapsedRealtime() - started}ms"
+                )
+            }
+            onResolved(result)
+        }
+    }
+
     private fun BrowsePlayOrderPlan.matchesContainer(pType: Int, pGuid: Long): Boolean =
         BrowseQueueOrderPlanner.containersMatch(pType, pGuid, containerType, containerGuid)
 
@@ -1281,6 +1597,8 @@ object PlaybackStateStore {
             }
         }
     }
+
+    internal fun libraryPlayRequestId(): Long = savedOrderRequest.get()
 
     fun playLibraryTrack(item: LibraryBrowseItem, orderPlan: BrowsePlayOrderPlan? = null) {
         val service = serviceRef?.get() ?: return
@@ -1553,6 +1871,39 @@ object PlaybackStateStore {
                 QueueRepository.persistPlaylistTrackOrder(ctx, effType, effGuid, persistGuids)
             }
             XposedBridge.log("$TAG: reorderActiveQueueTrack from=$fromGuid to=$toGuid after=$placeAfter moved=$moved")
+        }
+    }
+
+    fun moveTrackToPlayNext(guid: Long, onResult: (Boolean) -> Unit) {
+        if (guid == 0L) {
+            mainHandler.post { onResult(false) }
+            return
+        }
+        val service = serviceRef?.get()
+        val ctx = (service as? Context)?.applicationContext ?: (service as? Context)
+        queueExecutor.execute {
+            val before = HookEntry.getLiveActiveQueue()
+            if (before == null || before.currentGuid == 0L || before.currentGuid == guid || guid !in before.guids) {
+                mainHandler.post { onResult(false) }
+                return@execute
+            }
+            val moved = HookEntry.moveLiveActiveQueueTrack(guid, before.currentGuid, true)
+            val after = if (moved) HookEntry.getLiveActiveQueue() else null
+            if (moved && after != null) {
+                if (ctx != null) {
+                    val file = BrowseQueueOrderFile(ctx)
+                    val saved = file.load()
+                    if (saved?.restorePlan(after) != null) file.save(saved.copy(guids = after.guids))
+                }
+                if (after.isShuffled) {
+                    synchronized(shuffleLock) {
+                        lockedShuffleContainerKey = "${after.pType}:${after.pGuid}"
+                        lockedShuffleGuids = after.guids.toMutableList()
+                    }
+                }
+                notifyQueueInvalidated()
+            }
+            mainHandler.post { onResult(moved) }
         }
     }
 

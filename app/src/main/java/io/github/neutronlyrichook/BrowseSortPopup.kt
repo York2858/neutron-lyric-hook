@@ -48,7 +48,7 @@ internal object BrowseSortPopup {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(12f)
-                setColor(0xD4000000.toInt())
+                setColor(PopupColors.BACKGROUND)
             }
         }
         val listCol = LinearLayout(activity).apply {
@@ -56,12 +56,12 @@ internal object BrowseSortPopup {
         }
 
         val rows = ArrayList<LinearLayout>(entries.size)
-        val labelViews = ArrayList<TextView>(entries.size)
+        val labelViews = ArrayList<Pair<TextView, Boolean>>(entries.size)
         val dividers = ArrayList<View>(entries.size)
         val divH = (activity.resources.displayMetrics.density * 0.5f).roundToInt().coerceAtLeast(1)
 
         fun addDivider() {
-            val div = View(activity).apply { setBackgroundColor(0x28FFFFFF) }
+            val div = View(activity).apply { setBackgroundColor(PopupColors.DIVIDER) }
             listCol.addView(div, LinearLayout.LayoutParams(1, divH))
             dividers.add(div)
         }
@@ -76,22 +76,24 @@ internal object BrowseSortPopup {
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(12), dp(16), dp(12))
+                val vPad = if (dim) dp(9) else dp(12)
+                setPadding(dp(16), vPad, dp(16), vPad)
                 isClickable = clickable
                 if (clickable) setOnClickListener { onClick() }
             }
             val labelTv = TextView(activity).apply {
                 text = label
                 typeface = if (selected) assets.sfSemibold else assets.sfRegular
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dim) 13f else 15f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dim) 12.5f else 15f)
                 setTextColor(
                     when {
-                        selected -> 0xFFFFFFFF.toInt()
-                        dim -> 0x8CFFFFFF.toInt()
-                        else -> 0xFF8FC7FF.toInt()
+                        selected -> PopupColors.PRIMARY
+                        dim -> PopupColors.SECONDARY
+                        else -> PopupColors.ACTION
                     }
                 )
-                maxLines = 1
+                maxLines = if (dim) 2 else 1
+                if (dim) setLineSpacing(dpF(2f), 1f)
                 ellipsize = TextUtils.TruncateAt.END
                 includeFontPadding = false
             }
@@ -104,7 +106,7 @@ internal object BrowseSortPopup {
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
             rows.add(row)
-            labelViews.add(labelTv)
+            labelViews.add(labelTv to dim)
         }
 
         entries.forEach { entry ->
@@ -149,7 +151,8 @@ internal object BrowseSortPopup {
             View.MeasureSpec.makeMeasureSpec((rootW - dp(48)).coerceAtLeast(dp(150)), View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec((rootH * 0.52f).toInt().coerceAtLeast(dp(180)), View.MeasureSpec.AT_MOST)
         )
-        val compactW = card.measuredWidth.coerceIn(dp(168), dp(240))
+        val maxPopupW = minOf(dp(280), (rootW - dp(32)).coerceAtLeast(dp(180)))
+        val compactW = card.measuredWidth.coerceIn(dp(180), maxPopupW)
 
         cardLp.width = compactW
         (scroll.layoutParams as LinearLayout.LayoutParams).width = ViewGroup.LayoutParams.MATCH_PARENT
@@ -157,9 +160,9 @@ internal object BrowseSortPopup {
         for (r in rows) {
             r.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        for (tv in labelViews) {
+        for ((tv, isDim) in labelViews) {
             tv.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(18)
+                marginEnd = if (isDim) 0 else dp(18)
             }
         }
         for (div in dividers) {

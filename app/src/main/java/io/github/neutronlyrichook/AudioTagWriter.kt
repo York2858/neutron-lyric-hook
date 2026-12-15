@@ -87,6 +87,7 @@ object AudioTagWriter {
                     XposedBridge.log("$TAG: tag write skipped, no path for guid=$guid ($trackTitle)")
                     return@execute
                 }
+                if (isRemoteTrackPath(path)) return@execute
                 val file = File(path)
                 if (!file.isFile || !file.canRead()) {
                     XposedBridge.log("$TAG: tag write skipped, unreadable: $path")

@@ -22,7 +22,7 @@ internal object TtmlLyricsParser {
             val builder = factory.newDocumentBuilder()
             val document = builder.parse(ByteArrayInputStream(clean.toByteArray(StandardCharsets.UTF_8)))
             val translationMap = parseTtmlMetadataMap(document, "translations")
-            val transliterationMap = parseTtmlMetadataMap(document, "transliterations")
+            val transliterationMap = parseTtmlTransliterationMap(document)
             val agentTypes = parseTtmlAgentTypes(document)
             val body = findFirstElement(document.documentElement, "body") ?: return ParsedLyrics.EMPTY
 
@@ -69,7 +69,9 @@ internal object TtmlLyricsParser {
                     ?: parseTtmlTimestamp(attr(p, "dur"))?.let { pStart + it }
 
                 var translation = extractInlineRoleText(p, "x-translation")
-                var romanization = extractInlineRoleText(p, "x-roman")
+                val inlineRoman = extractInlineRoleTimed(p, "x-roman", pStart, pEndCand)
+                var romanization = inlineRoman?.first
+                var romanWords: List<LyricWordSpan> = inlineRoman?.second.orEmpty()
                 var bgText: String? = null
                 var bgWords: List<LyricWordSpan> = emptyList()
                 var bgTrans: String? = null
@@ -124,7 +126,15 @@ internal object TtmlLyricsParser {
                     translation = translationMap[pKey]
                 }
                 if (romanization.isNullOrBlank() && !pKey.isNullOrBlank()) {
-                    romanization = transliterationMap[pKey]
+                    transliterationMap[pKey]?.let { entry ->
+                        romanization = entry.text
+                        romanWords = entry.words
+                    }
+                } else if (romanWords.isEmpty() && !pKey.isNullOrBlank()) {
+                    transliterationMap[pKey]?.takeIf { it.words.isNotEmpty() }?.let { entry ->
+                        romanWords = entry.words
+                        if (entry.text.isNotBlank()) romanization = entry.text
+                    }
                 }
 
                 val words = extractTtmlWords(p, pStart, pEndCand)
@@ -147,6 +157,7 @@ internal object TtmlLyricsParser {
                         endTimeMs = resolvedEnd,
                         words = words,
                         pronunciation = romanization,
+                        pronunciationWords = romanWords,
                         backgroundText = bgText,
                         backgroundWords = bgWords,
                         backgroundTranslation = bgTrans,
@@ -271,6 +282,7 @@ internal object TtmlLyricsParser {
                 }
                 return
             }
+            if (hasTtmlRole(node, "x-bg")) return
             val children = node.childNodes
             val hasElementChildren = (0 until children.length).any { children.item(it) is Element }
             val selfBegin = parseTtmlTimestamp(attr(node, "begin")) ?: inheritedBegin
@@ -314,6 +326,99 @@ internal object TtmlLyricsParser {
             normalized.add(LyricWordSpan(b, max(e, b + 1L), cur.text))
         }
         return normalized
+    }
+
+    private data class TtmlTransliteration(val text: String, val words: List<LyricWordSpan>)
+
+    private fun parseTtmlTransliterationMap(doc: org.w3c.dom.Document): Map<String, TtmlTransliteration> {
+        val root = doc.documentElement ?: return emptyMap()
+        val groups = ArrayList<Element>()
+        collectElements(root, "transliterations", groups)
+        if (groups.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, TtmlTransliteration>()
+        val texts = ArrayList<Element>()
+        for (g in groups) {
+            texts.clear()
+            collectElements(g, "text", texts)
+            for (t in texts) {
+                val key = attr(t, "for") ?: continue
+                val cloned = t.cloneNode(true) as? Element ?: continue
+                stripRoleSpans(cloned, "x-bg")
+                stripRoleSpans(cloned, "x-translation")
+                val words = if (hasExplicitTimedSpans(cloned)) {
+                    val start = findFirstTimedSpanBegin(cloned) ?: 0L
+                    extractTtmlWords(cloned, start, null)
+                } else {
+                    emptyList()
+                }
+                val value = if (words.isNotEmpty()) {
+                    words.joinToString("") { it.text }.trim()
+                } else {
+                    (attr(t, "text") ?: extractPlainText(cloned)).trim()
+                }
+                if (value.isNotEmpty()) {
+                    val prev = map[key]
+                    if (prev == null || (prev.words.isEmpty() && words.isNotEmpty())) {
+                        map[key] = TtmlTransliteration(value, words)
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    private fun stripRoleSpans(root: Element, role: String) {
+        val spans = ArrayList<Element>()
+        collectElements(root, "span", spans)
+        for (sp in spans) {
+            if (sp !== root && hasTtmlRole(sp, role)) {
+                sp.parentNode?.removeChild(sp)
+            }
+        }
+    }
+
+    private fun hasExplicitTimedSpans(el: Element): Boolean {
+        val spans = ArrayList<Element>()
+        collectElements(el, "span", spans)
+        var timedCount = 0
+        for (sp in spans) {
+            if (sp === el || hasTtmlRole(sp, "x-bg") || hasTtmlRole(sp, "x-translation")) continue
+            if (parseTtmlTimestamp(attr(sp, "begin")) != null) {
+                timedCount++
+                if (timedCount >= 2) return true
+                if (parseTtmlTimestamp(attr(sp, "end")) != null || parseTtmlTimestamp(attr(sp, "dur")) != null) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun extractInlineRoleTimed(
+        p: Element,
+        role: String,
+        lineStart: Long,
+        lineEnd: Long?
+    ): Pair<String, List<LyricWordSpan>>? {
+        val children = p.childNodes
+        for (i in 0 until children.length) {
+            val el = children.item(i) as? Element ?: continue
+            if (hasTtmlRole(el, role)) {
+                val words = if (hasExplicitTimedSpans(el)) {
+                    val start = findFirstTimedSpanBegin(el) ?: lineStart
+                    extractTtmlWords(el, start, lineEnd)
+                } else {
+                    emptyList()
+                }
+                val text = if (words.isNotEmpty()) {
+                    words.joinToString("") { it.text }.trim()
+                } else {
+                    extractPlainText(el)
+                }
+                if (text.isNotEmpty()) return text to words
+            }
+        }
+        return null
     }
 
     private fun parseTtmlMetadataMap(doc: org.w3c.dom.Document, groupTag: String): Map<String, String> {
