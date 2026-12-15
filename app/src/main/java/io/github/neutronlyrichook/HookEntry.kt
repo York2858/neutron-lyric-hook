@@ -202,6 +202,39 @@ class HookEntry : IXposedHookLoadPackage {
         @JvmStatic
         private external fun nativeSetLoopbackNetworkAnalysis(mode: Int, enable: Boolean): Boolean
 
+        @JvmStatic
+        private external fun nativeSupportsParallelAnalysis(): Boolean
+
+        @JvmStatic
+        private external fun nativeCancelParallelAnalysis()
+
+        @JvmStatic
+        private external fun nativeAnalyzeTrackParallel(
+            guid: Long, path: ByteArray, mode: Int, album: Long, genre: Int, directory: Long,
+            allowNetwork: Boolean, outStatus: IntArray
+        ): DoubleArray?
+
+        fun supportsParallelAnalysis(): Boolean =
+            nativeHooked && runCatching { nativeSupportsParallelAnalysis() }.getOrDefault(false)
+
+        fun cancelParallelAnalysis() {
+            if (nativeHooked) runCatching { nativeCancelParallelAnalysis() }
+        }
+
+        internal fun analyzeTrackParallel(
+            mode: AnalysisMode, track: AnalysisTrack, allowNetwork: Boolean
+        ): ParallelAnalysisOutcome {
+            if (!nativeHooked) return ParallelAnalysisOutcome(-1, null)
+            val status = intArrayOf(-1)
+            return runCatching {
+                val raw = nativeAnalyzeTrackParallel(
+                    track.guid, track.path.toByteArray(Charsets.UTF_8), mode.code, track.album,
+                    track.genre, track.directory, allowNetwork, status
+                )
+                ParallelAnalysisOutcome(status[0], raw)
+            }.getOrElse { ParallelAnalysisOutcome(-1, null) }
+        }
+
         fun reloadHostLibrary(): Boolean =
             nativeHooked && runCatching { nativeReloadHostLibrary() }.getOrDefault(false)
 

@@ -9,7 +9,14 @@ import android.util.Log
 import android.view.View
 import android.widget.Toast
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.Phaser
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 internal enum class AnalysisMode(val code: Int, val label: String) {
     BPM(0, "BPM"),
@@ -104,10 +111,62 @@ internal data class GainMeasurement(val tags: AnalysisTags, val blocks: DoubleAr
     }
 }
 
-/** One job at a time. Each file needs a fresh, successful save from Neutron's worker. */
+internal data class ParallelAnalysisOutcome(val status: Int, val raw: DoubleArray?)
+
+internal class ParallelAnalysisControl(private val cancel: () -> Unit) {
+    private enum class Halt { CANCELLED, MODE_CHANGED, CLOUD_DISCONNECTED }
+
+    private val halt = AtomicReference<Halt?>()
+    val halted: Boolean get() = halt.get() != null
+    val fatalError: String? get() = if (halt.get() == Halt.MODE_CHANGED)
+        "中子增益设置已改变，请重新开始" else null
+    val interrupted: String get() = if (halt.get() == Halt.CLOUD_DISCONNECTED)
+        " · 115 会话或流式代理已断开" else ""
+
+    fun handleStatus(status: Int): Boolean {
+        when (status) {
+            1 -> if (halt.compareAndSet(null, Halt.CANCELLED)) cancel()
+            -2 -> if (halt.getAndSet(Halt.MODE_CHANGED) != Halt.MODE_CHANGED) cancel()
+            else -> return false
+        }
+        return true
+    }
+
+    fun interruptCloud() {
+        if (halt.compareAndSet(null, Halt.CLOUD_DISCONNECTED)) cancel()
+    }
+}
+
+internal class ParallelAlbumResults<T : Any> {
+    private val results = ConcurrentHashMap<Long, Pair<GainMeasurement, T?>>()
+
+    fun record(id: Long, measurement: GainMeasurement, file: T?) {
+        results[id] = measurement to file
+    }
+
+    fun finish(mode: AnalysisMode, ids: List<Long>): Pair<Pair<Double, Double>?, List<T>> {
+        // Restore catalog order so R128 floating-point accumulation matches the serial path.
+        val ordered = ids.mapNotNull(results::get)
+        val gain = if (ordered.size == ids.size) GainMeasurement.album(mode, ordered.map { it.first }) else null
+        return gain to ordered.mapNotNull { it.second }
+    }
+}
+
+/** One batch at a time. Each file needs a fresh, successful save from Neutron. */
 internal object BpmAnalysis {
     private val main by lazy { Handler(Looper.getMainLooper()) }
     private val executor = Executors.newSingleThreadExecutor()
+    private val localConcurrency = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+    private val localAnalysisPool by lazy {
+        Executors.newFixedThreadPool(localConcurrency) { task ->
+            Thread(task, "Neutron audio analysis").apply { isDaemon = true }
+        }
+    }
+    private val tagWritePool by lazy {
+        Executors.newFixedThreadPool(2) { task ->
+            Thread(task, "Neutron analysis tags").apply { isDaemon = true }
+        }
+    }
     @Volatile private var running = false
     private val hostReloadLock = Any()
     private var hostReloadDeferred = false
@@ -144,7 +203,10 @@ internal object BpmAnalysis {
     }
 
     fun stopAdding() {
-        if (running) stop = true
+        if (running) {
+            stop = true
+            HookEntry.cancelParallelAnalysis()
+        }
     }
 
     fun gainLabel(): String = when (HookEntry.gainMode()) {
@@ -219,6 +281,16 @@ internal object BpmAnalysis {
         return if (alternate != null && alternate != guid) listOf(guid, alternate) else listOf(guid)
     }
 
+    private fun preferences(context: Context) =
+        context.getSharedPreferences("neutron_audio_analysis", Context.MODE_PRIVATE)
+
+    fun skipsExistingResults(context: Context): Boolean =
+        preferences(context).getBoolean("skip_existing_results", false)
+
+    fun setSkipExistingResults(context: Context, enabled: Boolean) {
+        preferences(context).edit().putBoolean("skip_existing_results", enabled).apply()
+    }
+
     fun startForContainer(context: Context, item: LibraryBrowseItem, gain: Boolean = false) {
         if (item.containerType == 5 && item.containerGuid != 0L && gain) {
             start(context, null, gain = true, album = item.containerGuid)
@@ -255,6 +327,7 @@ internal object BpmAnalysis {
             Toast.makeText(app, gainLabel(), Toast.LENGTH_LONG).show()
             return
         }
+        val skipExisting = guid == null && skipsExistingResults(app)
         isGain = gain
         synchronized(hostReloadLock) { running = true }
         stop = false
@@ -272,7 +345,7 @@ internal object BpmAnalysis {
                 val runtime = Pan115Runtime.loaded() ?: runCatching { Pan115Runtime.get(app) }.getOrNull()
                 val streaming = runtime != null && (runtime.hasSources() ||
                     (guid != null && runtime.isPan115Track(guid))) && runtime.ensureStreaming()
-                BpmCatalog.open(app).use { analyze(app, it, guid, mode, album, scope, runtime, streaming) }
+                BpmCatalog.open(app).use { analyze(app, it, guid, mode, album, scope, runtime, streaming, skipExisting) }
             } catch (e: Exception) {
                 Log.w("NeutronLyricHook", "Analysis failed", e)
                 "${mode.label} 分析中断，请检查曲库和播放器状态"
@@ -508,6 +581,22 @@ internal object BpmAnalysis {
         return counts
     }
 
+    private fun existingResults(db: SQLiteDatabase, mode: AnalysisMode, ids: Collection<Long>): Set<Long> = buildSet {
+        val (table, column) = if (mode == AnalysisMode.BPM) "plist_music_bpm" to "bpm"
+            else "plist_music_dsp" to "ngain"
+        for (batch in ids.chunked(500)) {
+            val params = batch.joinToString(",") { "?" }
+            db.rawQuery(
+                "SELECT guid, $column FROM $table WHERE guid IN ($params) AND $column > 0",
+                batch.map(Long::toString).toTypedArray()
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (mode.tags(cursor.getFloat(1)) != null) add(cursor.getLong(0))
+                }
+            }
+        }
+    }
+
     private fun tracks(db: SQLiteDatabase, ids: List<Long>): Map<Long, AnalysisTrack> = buildMap {
         val params = ids.joinToString(",") { "?" }
         db.rawQuery("""
@@ -552,6 +641,203 @@ internal object BpmAnalysis {
         }
     }
 
+    private fun analyzeParallel(
+        db: SQLiteDatabase,
+        mode: AnalysisMode,
+        plan: ScopedAnalysisPlan,
+        existing: Set<Long>,
+        total: Int,
+        scopePrefix: String,
+        skippedExisting: String,
+        runtime: Pan115Runtime.State?,
+        cloudCount: Int,
+        cloudProblem: String?
+    ): String {
+        val cloudEnabled = cloudCount > 0 && cloudProblem == null
+        val analysisSlots = Semaphore(localConcurrency * 2)
+        val cloudSemaphore = Semaphore(1)
+        val tagSlots = Semaphore(8)
+        val tagTasks = Phaser(1)
+        val processed = AtomicInteger()
+        val saved = AtomicInteger()
+        val cloudSaved = AtomicInteger()
+        val written = AtomicInteger()
+        val albums = AtomicInteger()
+        val lastProgress = AtomicLong(-300L)
+        val control = ParallelAnalysisControl(HookEntry::cancelParallelAnalysis)
+        var cloudFailures = 0 // Accessed with the cloud permit held.
+
+        fun shouldStop() = stop || control.halted
+
+        fun progress() {
+            processed.incrementAndGet()
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastProgress.get()
+            if (now - prev >= 300L && lastProgress.compareAndSet(prev, now)) {
+                main.post {
+                    val count = processed.get()
+                    publish("$scopePrefix${mode.label}  $count / $total  ·  ${count * 100 / total}%")
+                }
+            }
+        }
+
+        fun writeTag(file: Pending, album: Pair<Double, Double>?, onComplete: (Boolean) -> Unit = {}) {
+            tagSlots.acquireUninterruptibly()
+            if (shouldStop()) {
+                tagSlots.release()
+                return
+            }
+            tagTasks.register()
+            try {
+                tagWritePool.execute {
+                    var success = false
+                    try {
+                        success = file.write(album) == null
+                        if (success) written.incrementAndGet()
+                    } finally {
+                        try {
+                            onComplete(success)
+                        } finally {
+                            tagSlots.release()
+                            tagTasks.arriveAndDeregister()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                tagSlots.release()
+                tagTasks.arriveAndDeregister()
+                throw e
+            }
+        }
+
+        try {
+            groups@ for ((albumId, ids) in plan.groups) {
+                if (shouldStop()) break
+                val wholeAlbum = albumId != 0L
+                val results = if (wholeAlbum) ParallelAlbumResults<Pending>() else null
+                for (batch in ids.filterNot { it in existing }.chunked(64)) {
+                    if (shouldStop()) break@groups
+                    val byGuid = tracks(db, batch)
+                    val tasks = mutableListOf<Future<*>>()
+                    try {
+                        for (id in batch.sortedBy { byGuid[it]?.isRemote == true }) {
+                            if (shouldStop()) break
+                            val track = byGuid[id]
+                            if (track == null || (wholeAlbum && track.album != albumId) ||
+                                (track.isRemote && !cloudEnabled)
+                            ) {
+                                progress()
+                                continue
+                            }
+                            analysisSlots.acquireUninterruptibly()
+                            if (shouldStop()) {
+                                analysisSlots.release()
+                                break
+                            }
+                            try {
+                                tasks.add(localAnalysisPool.submit {
+                                    if (track.isRemote) cloudSemaphore.acquireUninterruptibly()
+                                    try {
+                                        if (shouldStop()) return@submit
+                                        val file = track.file
+                                        val source = file?.let {
+                                            try {
+                                                AnalysisSource(it)
+                                            } catch (e: Exception) {
+                                                Log.w("NeutronLyricHook", "Could not fingerprint analysis input", e)
+                                                null
+                                            }
+                                        }
+                                        if (shouldStop()) return@submit
+                                        val outcome = HookEntry.analyzeTrackParallel(mode, track, track.isRemote)
+                                        if (control.handleStatus(outcome.status)) return@submit
+                                        progress()
+                                        val raw = outcome.raw?.takeIf { outcome.status == 0 }
+                                        val measurement = raw?.let { GainMeasurement.read(mode, it) }
+                                        val tags = if (mode == AnalysisMode.BPM) {
+                                            raw?.firstOrNull()?.let { mode.tags(it.toFloat()) }
+                                        } else measurement?.tags
+                                        if (tags == null) {
+                                            if (track.isRemote && ++cloudFailures >= 3 &&
+                                                runtime?.isStreamingReady() != true
+                                            ) control.interruptCloud()
+                                            return@submit
+                                        }
+                                        saved.incrementAndGet()
+                                        if (track.isRemote) {
+                                            cloudSaved.incrementAndGet()
+                                            cloudFailures = 0
+                                        }
+                                        val pending = file?.let { Pending(it, source, tags) }
+                                        if (results != null) {
+                                            results.record(id, checkNotNull(measurement), pending)
+                                        } else if (pending != null && !shouldStop()) {
+                                            writeTag(pending, null)
+                                        }
+                                    } finally {
+                                        if (track.isRemote) cloudSemaphore.release()
+                                        analysisSlots.release()
+                                    }
+                                })
+                            } catch (e: Exception) {
+                                analysisSlots.release()
+                                throw e
+                            }
+                        }
+                    } finally {
+                        var failure: Exception? = null
+                        for (task in tasks) {
+                            // Drain every submitted task even when a sibling fails.
+                            var complete = false
+                            while (!complete) {
+                                try {
+                                    task.get()
+                                    complete = true
+                                } catch (e: InterruptedException) {
+                                    failure = failure ?: e
+                                    control.handleStatus(1)
+                                } catch (e: java.util.concurrent.ExecutionException) {
+                                    failure = failure ?: e
+                                    control.handleStatus(1)
+                                    complete = true
+                                }
+                            }
+                        }
+                        failure?.let { throw it }
+                    }
+                }
+                if (shouldStop()) break
+                if (results != null) {
+                    val (gain, files) = results.finish(mode, ids)
+                    val remaining = AtomicInteger(files.size)
+                    val successes = AtomicInteger()
+                    for (file in files) {
+                        if (shouldStop()) break
+                        writeTag(file, gain) { success ->
+                            if (success) successes.incrementAndGet()
+                            if (remaining.decrementAndGet() == 0 && gain != null &&
+                                successes.get() == files.size
+                            ) albums.incrementAndGet()
+                        }
+                    }
+                }
+            }
+        } finally {
+            tagTasks.arriveAndAwaitAdvance()
+            if (cloudSaved.get() > 0) deferHostReload()
+        }
+
+        control.fatalError?.let { return it }
+        val label = if (shouldStop()) "已停止" else "已完成"
+        val extra = if (albums.get() > 0) " · 写入 ${albums.get()} 张专辑的增益标签" else ""
+        val skipped = if (plan.remoteCount > 0) " · 跳过 ${plan.remoteCount} 首不支持的远端曲目" else ""
+        val cloud = if (cloudCount > 0) " · 115 曲目仅存本地曲库 ${cloudSaved.get()} 首" else ""
+        val unavailable = if (cloudProblem != null) " · 跳过 $cloudCount 首 115 曲目，$cloudProblem" else ""
+        return "$scopePrefix${mode.label} $label · 处理 ${processed.get()}/$total 首，" +
+            "曲库 ${saved.get()} 首，本地文件 ${written.get()} 首" +
+            "$cloud$extra$skippedExisting$skipped$unavailable${control.interrupted}"
+    }
+
     private fun analyze(
         app: Context,
         db: SQLiteDatabase,
@@ -560,7 +846,8 @@ internal object BpmAnalysis {
         album: Long?,
         scope: AnalysisContainerScope?,
         runtime: Pan115Runtime.State?,
-        streaming: Boolean
+        streaming: Boolean,
+        skipExisting: Boolean
     ): String {
         val refs = when {
             scope != null -> resolveContainerTrackRefs(app, db, scope)
@@ -580,22 +867,32 @@ internal object BpmAnalysis {
         val albumCounts = if (mode == AnalysisMode.BPM || guid != null) emptyMap()
             else queryLibraryAlbumCounts(db, refs.map { it.album })
         val plan = planScopedGroups(mode, refs, albumCounts)
-        val total = plan.groups.values.sumOf { it.size }
+        val plannedIds = plan.groups.values.flatten()
         val scopePrefix = scope?.title?.takeIf { it.isNotBlank() }?.let { "「$it」" }.orEmpty()
-        if (total == 0) {
+        if (plannedIds.isEmpty()) {
             return if (plan.remoteCount > 0) "${scopePrefix}没有可分析的曲目，当前远端来源不受支持"
                 else "${scopePrefix}没有找到可分析的歌曲"
         }
-        val cloudCount = refs.asSequence().filter { it.guid != 0L && isPan115SourcePath(it.dirPath) }
+        val existing = if (skipExisting) existingResults(db, mode, plannedIds) else emptySet()
+        val skippedExisting = if (existing.isNotEmpty()) " · 跳过 ${existing.size} 首已有结果的曲目" else ""
+        val total = plannedIds.size - existing.size
+        if (total == 0) return "$scopePrefix${mode.label} 已完成$skippedExisting"
+        val cloudCount = refs.asSequence().filter {
+            it.guid != 0L && it.guid !in existing && isPan115SourcePath(it.dirPath)
+        }
             .distinctBy { it.guid }.count()
+        val parallel = guid == null && total > 1 && HookEntry.supportsParallelAnalysis()
         val cloudProblem = when {
             cloudCount == 0 -> null
             runtime?.client?.account() == null -> "请先登录 115 后再分析云端曲目"
             !streaming -> "115 流式代理未就绪，请重试"
-            !HookEntry.setLoopbackNetworkAnalysis(mode.code, true) -> "当前中子版本的 115 流式分析接口不可用"
+            !parallel && !HookEntry.setLoopbackNetworkAnalysis(mode.code, true) -> "当前中子版本的 115 流式分析接口不可用"
             else -> null
         }
-        if (cloudCount == total && cloudProblem != null) return cloudProblem
+        if (cloudCount == total && cloudProblem != null) return "$cloudProblem$skippedExisting"
+        if (parallel) return analyzeParallel(
+            db, mode, plan, existing, total, scopePrefix, skippedExisting, runtime, cloudCount, cloudProblem
+        )
         val cloudEnabled = cloudCount > 0 && cloudProblem == null
         var processed = 0
         var saved = 0
@@ -611,7 +908,7 @@ internal object BpmAnalysis {
                 val wholeAlbum = albumId != 0L
                 val measurements = mutableListOf<GainMeasurement>()
                 val pendingFiles = mutableListOf<Pending>()
-                for (batch in ids.chunked(64)) {
+                for (batch in ids.filterNot { it in existing }.chunked(64)) {
                     if (stop) break@groups
                     val tracks = tracks(db, batch)
                     for (id in batch) {
@@ -690,7 +987,7 @@ internal object BpmAnalysis {
                     }
                 }
                 if (wholeAlbum) {
-                    // Incomplete albums can still receive track-level tags.
+                    // Recalculate album gain only when every track was measured in this run.
                     val result = if (measurements.size == ids.size) GainMeasurement.album(mode, measurements) else null
                     var complete = result != null && pendingFiles.isNotEmpty()
                     for (file in pendingFiles) {
@@ -711,6 +1008,6 @@ internal object BpmAnalysis {
         val cloud = if (cloudCount > 0) " · 115 曲目仅存本地曲库 $cloudSaved 首" else ""
         val unavailable = if (cloudProblem != null) " · 跳过 $cloudCount 首 115 曲目，$cloudProblem" else ""
         return "$scopePrefix${mode.label} $label · 处理 $processed/$total 首，曲库 $saved 首，本地文件 $written 首" +
-            "$cloud$extra$skipped$unavailable$interrupted"
+            "$cloud$extra$skippedExisting$skipped$unavailable$interrupted"
     }
 }

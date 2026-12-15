@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -243,21 +244,22 @@ using FinishFn = void (*)(uint8_t*, const uint8_t*);
 FinishFn g_finish32 = nullptr;
 FinishFn g_finish64 = nullptr;
 
-// The host's float and double normalizers both publish min/max as floats
-// after processing the last block. Copy only the statistics, before teardown.
-void captureMetrics(const uint8_t* analyzer, const uint8_t* context) {
-    auto job = *reinterpret_cast<const int64_t* const*>(context + 8);
-    if (!job) return;
-    std::lock_guard<std::mutex> guard(g_analysis_mutex);
-    if (!g_analysis_mode || !g_analysis_guid || *job != g_analysis_guid) return;
+struct ParallelMetricsSlot {
+    int64_t guid = 0;
+    int mode = -1;
+    std::vector<double> metrics;
+};
+thread_local ParallelMetricsSlot* g_tls_metrics = nullptr;
+
+void collectMetrics(const uint8_t* analyzer, int mode, std::vector<double>& metrics) {
     const auto base = g_lib_base.load(std::memory_order_acquire);
     if (!base) return;
     auto engine = *reinterpret_cast<uint8_t* const*>(base + 0x194bde0);
     if (!engine) return;
     const float lo = *reinterpret_cast<const float*>(analyzer + 0x28);
     const float hi = *reinterpret_cast<const float*>(analyzer + 0x2c);
-    g_metrics = {0, std::max(std::abs(lo), std::abs(hi)), *reinterpret_cast<float*>(engine + 0x990)};
-    if (g_analysis_mode != 2) return;
+    metrics = {0, std::max(std::abs(lo), std::abs(hi)), *reinterpret_cast<float*>(engine + 0x990)};
+    if (mode != 2) return;
     // Same non-histogram block list used by the player's integrated
     // loudness routine. An album needs one relative gate across all tracks.
     auto state = *reinterpret_cast<const uint8_t* const*>(analyzer + 0x48);
@@ -267,12 +269,25 @@ void captureMetrics(const uint8_t* analyzer, const uint8_t* context) {
     struct Block { double energy; const Block* next; };
     auto block = *reinterpret_cast<const Block* const*>(data + 0x148);
     for (; block; block = block->next) {
-        if (g_metrics.size() > 1000000 || !std::isfinite(block->energy) || block->energy <= 0) {
-            g_metrics.resize(3);
+        if (metrics.size() > 1000000 || !std::isfinite(block->energy) || block->energy <= 0) {
+            metrics.resize(3);
             break;
         }
-        g_metrics.push_back(block->energy);
+        metrics.push_back(block->energy);
     }
+}
+
+// Copy the float extrema and optional R128 blocks before host analyzer teardown.
+void captureMetrics(const uint8_t* analyzer, const uint8_t* context) {
+    auto job = *reinterpret_cast<const int64_t* const*>(context + 8);
+    if (auto slot = g_tls_metrics) {
+        if (job && *job == slot->guid && slot->mode > 0) collectMetrics(analyzer, slot->mode, slot->metrics);
+        return;
+    }
+    if (!job) return;
+    std::lock_guard<std::mutex> guard(g_analysis_mutex);
+    if (!g_analysis_mode || !g_analysis_guid || *job != g_analysis_guid) return;
+    collectMetrics(analyzer, g_analysis_mode, g_metrics);
 }
 
 void finish32(uint8_t* analyzer, const uint8_t* context) {
@@ -2058,6 +2073,287 @@ Java_io_github_neutronlyrichook_HookEntry_nativeTakeAnalysis(JNIEnv* env, jclass
 
 static int gainMode(const uint8_t* engine) {
     return engine[0x98d] ? 2 : (engine[0x98c] ? 1 : 0);
+}
+
+namespace {
+struct alignas(16) ShadowCancelEvent {
+    uint8_t padding[0x30]{};
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    uint8_t active = 1;
+
+    ~ShadowCancelEvent() { pthread_mutex_destroy(&mutex); }
+
+    void cancel() {
+        pthread_mutex_lock(&mutex);
+        active = 0;
+        pthread_mutex_unlock(&mutex);
+    }
+};
+static_assert(offsetof(ShadowCancelEvent, mutex) == 0x30);
+static_assert(offsetof(ShadowCancelEvent, active) == 0x58);
+
+struct alignas(16) ShadowWorker {
+    uint8_t before_event[0x48]{};
+    ShadowCancelEvent* cancel_event;
+    uint8_t before_progress[0x10]{};
+    int64_t progress[4]{};
+    std::atomic<uint32_t> spinlock{0};
+    uint8_t before_flags[0x6c]{};
+    std::atomic<uint32_t> allow_network{0};
+    std::atomic<uint32_t> cancel_is_delete{1};
+};
+static_assert(sizeof(ShadowWorker) == 0x100);
+static_assert(offsetof(ShadowWorker, cancel_event) == 0x48);
+static_assert(offsetof(ShadowWorker, progress) == 0x60);
+static_assert(offsetof(ShadowWorker, spinlock) == 0x80);
+static_assert(offsetof(ShadowWorker, allow_network) == 0xf0);
+static_assert(offsetof(ShadowWorker, cancel_is_delete) == 0xf4);
+
+// The host allocates 0xa78 bytes. Align the instance separately since aligning
+// the type to 16 would round its size up to 0xa80.
+struct ShadowJob {
+    int64_t guid;
+    uint8_t before_flags[0xa68]{};
+    uint8_t ngain = 0;
+    uint8_t dcoff = 0;
+};
+static_assert(sizeof(ShadowJob) == 0xa78);
+static_assert(offsetof(ShadowJob, guid) == 0);
+static_assert(offsetof(ShadowJob, ngain) == 0xa70);
+static_assert(offsetof(ShadowJob, dcoff) == 0xa71);
+
+struct alignas(8) GainCallbackCtx {
+    uintptr_t vtable;
+    const ShadowJob* job;
+    uint8_t r128;
+    float out_gain = 1.0f;
+    float out_dc = 0.0f;
+};
+static_assert(offsetof(GainCallbackCtx, vtable) == 0);
+static_assert(offsetof(GainCallbackCtx, job) == 8);
+static_assert(offsetof(GainCallbackCtx, r128) == 0x10);
+static_assert(offsetof(GainCallbackCtx, out_gain) == 0x14);
+static_assert(offsetof(GainCallbackCtx, out_dc) == 0x18);
+
+struct alignas(8) BpmCallbackCtx {
+    uintptr_t vtable;
+    const ShadowJob* job;
+    int32_t out_bpm = 0;
+};
+static_assert(offsetof(BpmCallbackCtx, vtable) == 0);
+static_assert(offsetof(BpmCallbackCtx, job) == 8);
+static_assert(offsetof(BpmCallbackCtx, out_bpm) == 0x10);
+
+bool supportsParallelAnalysis(uintptr_t base, const OffsetSet* offsets) {
+    if (!base || !offsets || !g_orig_save_dsp || !g_orig_save_bpm || !g_finish32 || !g_finish64) {
+        return false;
+    }
+    static std::atomic<int> cached{-1};
+    const int result = cached.load(std::memory_order_acquire);
+    if (result >= 0) return result == 1;
+    static constexpr struct { uintptr_t offset; uint32_t code[4]; } checks[] = {
+        {0x2c0d18, {0xa9ba6ffcu, 0xa90167fau, 0xa9025ff8u, 0xa90357f6u}},
+        {0x2c0d78, {0x9103c313u, 0xb9400268u, 0x885ffe69u, 0x350000c9u}},
+        {0x2c1464, {0xf9402be8u, 0xf9402516u, 0x9100c2c0u, 0xf9000be0u}},
+        {0x2c1718, {0xf9402be8u, 0x9103d108u, 0xb9400109u, 0x885ffd0au}},
+        {0x2c1c68, {0xb8438ec8u, 0x7100011fu, 0xaa1303e0u, 0xaa1503e4u}},
+        {0x2c3b90, {0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xaa0103f4u}},
+        {0x2c3d60, {0xa9bd57f6u, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu}},
+        {0x3335a8, {0x3100043fu, 0x540001c0u, 0xf954400au, 0x2a0103e9u}},
+        {0x111ec0, {0xd10143ffu, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u}},
+        {0x352850, {0xa9bc5ff8u, 0xa90157f6u, 0xa9024ff4u, 0xa9037bfdu}},
+    };
+    const bool supported = supportsBpm(base, offsets) &&
+        std::all_of(std::begin(checks), std::end(checks), [base](const auto& check) {
+            return !std::memcmp(reinterpret_cast<const void*>(base + check.offset),
+                                check.code, sizeof(check.code));
+        }) &&
+        *reinterpret_cast<const uintptr_t*>(base + 0x18d3da0) == base + 0x2c3b90 &&
+        *reinterpret_cast<const uintptr_t*>(base + 0x18d3dc8) == base + 0x2c3d60;
+    cached.store(supported, std::memory_order_release);
+    return supported;
+}
+
+struct EqPresetRef {
+    void* ptr = nullptr;
+    ~EqPresetRef() noexcept {}
+};
+
+[[gnu::noinline]] bool lookupEqPresetLocked(uintptr_t base, uint8_t* engine, int preset,
+                                           uint8_t (&eq_data)[0xa38]) {
+    using Lookup = EqPresetRef (*)(void*, int);
+    EqPresetRef holder = reinterpret_cast<Lookup>(base + 0x3335a8)(engine, preset);
+    if (!holder.ptr) return false;
+    const auto data = *reinterpret_cast<const uint8_t* const*>(holder.ptr);
+    if (data) std::memcpy(eq_data, data + 0x30, sizeof(eq_data));
+    // 0x2c2090 loads the returned pointer into x0 before calling 0x111ec0.
+    reinterpret_cast<void (*)(void*)>(base + 0x111ec0)(holder.ptr);
+    return data != nullptr;
+}
+
+std::mutex g_parallel_cancel_mutex;
+std::unordered_set<ShadowCancelEvent*> g_active_shadow_events;
+std::atomic<uint64_t> g_parallel_cancel_gen{0};
+std::mutex g_db_commit_mutex;
+
+class ShadowEventRegistration {
+public:
+    ShadowEventRegistration(ShadowCancelEvent& event, uint64_t generation) : event_(event) {
+        std::lock_guard<std::mutex> lock(g_parallel_cancel_mutex);
+        registered_ = g_parallel_cancel_gen.load(std::memory_order_acquire) == generation;
+        if (registered_) g_active_shadow_events.insert(&event_);
+        else event_.cancel();
+    }
+
+    ~ShadowEventRegistration() {
+        if (!registered_) return;
+        std::lock_guard<std::mutex> lock(g_parallel_cancel_mutex);
+        g_active_shadow_events.erase(&event_);
+    }
+
+    bool registered() const { return registered_; }
+
+private:
+    ShadowCancelEvent& event_;
+    bool registered_;
+};
+
+class ParallelMetricsBinding {
+public:
+    explicit ParallelMetricsBinding(ParallelMetricsSlot& slot) { g_tls_metrics = &slot; }
+    ~ParallelMetricsBinding() { g_tls_metrics = nullptr; }
+};
+
+int analyzeTrackParallel(uintptr_t base, const OffsetSet* offsets, uint64_t start_gen,
+                         int64_t guid, const std::vector<char>& path, int mode, int64_t album,
+                         int genre, int64_t directory, bool allow_network, ParallelMetricsSlot& slot) {
+    const auto cancelled = [start_gen] {
+        return g_parallel_cancel_gen.load(std::memory_order_acquire) != start_gen;
+    };
+    alignas(16) uint8_t eq_data[0xa38];
+    bool has_eq = false;
+    alignas(16) ShadowJob job{};
+    job.guid = guid;
+    {
+        NeutronMutexGuard lock(base, offsets);
+        if (!lock.locked()) return -1;
+        auto engine = *reinterpret_cast<uint8_t* const*>(base + offsets->engine_ptr_off);
+        auto db = *reinterpret_cast<void* const*>(base + 0x194bf08);
+        if (!engine || !db) return -1;
+        if (cancelled()) return 1;
+        if (mode) {
+            if (mode != gainMode(engine)) return -2;
+            job.ngain = 1;
+            job.dcoff = engine[0x98e];
+            struct Binding { int type; int64_t guid; int preset; } binding{0, 0, -1};
+            using Resolve = bool (*)(void*, int64_t, uint64_t, int64_t, Binding*);
+            if (reinterpret_cast<Resolve>(base + 0x1d1f40)(
+                    db, album, static_cast<uint32_t>(genre), directory, &binding) && binding.preset >= 0) {
+                has_eq = lookupEqPresetLocked(base, engine, binding.preset, eq_data);
+            }
+        }
+    }
+
+    GainCallbackCtx gain{base + 0x18d3d90, &job, static_cast<uint8_t>(mode == 2)};
+    BpmCallbackCtx bpm{base + 0x18d3db8, &job};
+    int reason = 0;
+    bool ok;
+    {
+        ShadowCancelEvent event;
+        ShadowEventRegistration registration(event, start_gen);
+        if (!registration.registered()) return 1;
+        ShadowWorker worker{};
+        worker.cancel_event = &event;
+        worker.allow_network.store(allow_network ? 1 : 0, std::memory_order_relaxed);
+        const char* empty = *reinterpret_cast<const char* const*>(base + 0x193dde8) + 24;
+        const char* name = empty;
+        using AssignBytes = void* (*)(const char**, const char*, size_t);
+        using AssignString = void* (*)(const char**, const char* const*);
+        reinterpret_cast<AssignBytes>(base + 0x12f4344)(&name, path.data(), path.size());
+        const int64_t region[3]{};
+        using Decode = bool (*)(ShadowWorker*, const char* const*, const int64_t*,
+                                const uint8_t*, void*, int*);
+        {
+            ParallelMetricsBinding binding(slot);
+            ok = reinterpret_cast<Decode>(base + 0x2c0d18)(
+                &worker, &name, region, has_eq ? eq_data : nullptr,
+                mode ? static_cast<void*>(&gain) : static_cast<void*>(&bpm), &reason);
+        }
+        reinterpret_cast<AssignString>(base + 0x12f4b5c)(&name, &empty);
+    }
+    if (reason == 4 || reason == 1 || cancelled()) return 1;
+    if (reason == 2) return -4;
+    if (!ok) return -1;
+    if (mode) {
+        if (!(gain.out_gain > 0) || !std::isfinite(gain.out_gain) || slot.metrics.size() < 3) return -1;
+    } else if (bpm.out_bpm <= 0 || bpm.out_bpm > 65535) {
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> commit(g_db_commit_mutex);
+    NeutronMutexGuard lock(base, offsets);
+    if (!lock.locked()) return -1;
+    if (cancelled()) return 1;
+    auto engine = *reinterpret_cast<uint8_t* const*>(base + offsets->engine_ptr_off);
+    auto db = *reinterpret_cast<void* const*>(base + 0x194bf08);
+    if (!engine || !db) return -1;
+    using Notify = void (*)(void*, int64_t, int, int, int);
+    auto notify = reinterpret_cast<Notify>(base + 0x352850);
+    if (mode) {
+        if (mode != gainMode(engine)) return -2;
+        if (!g_orig_save_dsp(db, guid, gain.out_gain, gain.out_dc, mode == 2)) return -1;
+        notify(engine, guid, 1, 1, 0);
+        slot.metrics[0] = gain.out_gain;
+    } else {
+        if (!g_orig_save_bpm(db, guid, bpm.out_bpm)) return -1;
+        notify(engine, guid, 0, 1, bpm.out_bpm);
+        slot.metrics = {static_cast<double>(bpm.out_bpm)};
+    }
+    return 0;
+}
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeSupportsParallelAnalysis(JNIEnv*, jclass) {
+    const auto base = g_lib_base.load(std::memory_order_acquire);
+    return base && supportsParallelAnalysis(base, g_matched_offsets) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeCancelParallelAnalysis(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_parallel_cancel_mutex);
+    g_parallel_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
+    for (auto event : g_active_shadow_events) event->cancel();
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeAnalyzeTrackParallel(
+        JNIEnv* env, jclass, jlong guid, jbyteArray path, jint mode, jlong album,
+        jint genre, jlong directory, jboolean allow_network, jintArray out_status) {
+    const auto start_gen = g_parallel_cancel_gen.load(std::memory_order_acquire);
+    if (!out_status || env->GetArrayLength(out_status) < 1) return nullptr;
+    jint status = -1;
+    env->SetIntArrayRegion(out_status, 0, 1, &status);
+    const auto base = g_lib_base.load(std::memory_order_acquire);
+    if (!base || !guid || !path || mode < 0 || mode > 2) return nullptr;
+    const auto offsets = g_matched_offsets;
+    if (!supportsParallelAnalysis(base, offsets)) return nullptr;
+    const auto size = env->GetArrayLength(path);
+    if (size <= 0 || size >= 4096) return nullptr;
+    std::vector<char> utf8(size);
+    env->GetByteArrayRegion(path, 0, size, reinterpret_cast<jbyte*>(utf8.data()));
+    if (env->ExceptionCheck() || std::memchr(utf8.data(), 0, size)) return nullptr;
+    const std::string_view name(utf8.data(), utf8.size());
+    const bool loopback = name.find("http://127.0.0.1:") == 0 && name.find("/p115/") != name.npos;
+    ParallelMetricsSlot slot{guid, mode, {}};
+    status = analyzeTrackParallel(base, offsets, start_gen, guid, utf8, mode, album, genre,
+                                  directory, allow_network == JNI_TRUE && loopback, slot);
+    env->SetIntArrayRegion(out_status, 0, 1, &status);
+    if (status != 0) return nullptr;
+    const auto length = static_cast<jsize>(slot.metrics.size());
+    auto result = env->NewDoubleArray(length);
+    if (result) env->SetDoubleArrayRegion(result, 0, length, slot.metrics.data());
+    return result;
 }
 
 extern "C" JNIEXPORT jint JNICALL

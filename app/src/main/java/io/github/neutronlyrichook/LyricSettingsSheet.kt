@@ -492,6 +492,10 @@ class LyricSettingsSheet(
         val card = createCard()
         addAnalysisAction(card, "全库 BPM 节拍分析", "批量检测歌曲节拍速度", gain = false)
         addAnalysisAction(card, "全库响度增益计算", "批量计算音频响度增益，均衡切歌音量", gain = true)
+        addToggle(
+            card, "批量分析跳过已有结果", BpmAnalysis.skipsExistingResults(activity),
+            "按中子曲库中的 BPM 或增益结果跳过曲目，适用于全库、专辑和歌单"
+        ) { enabled -> BpmAnalysis.setSkipExistingResults(activity, enabled) }
         addCard(card, "全库音频扫描")
     }
 
@@ -1293,10 +1297,11 @@ class LyricSettingsSheet(
             return
         }
         val action = if (gain) "增益计算" else "分析 BPM"
-        val detail = if (gain) "按中子设置（${BpmAnalysis.gainLabel()}）重新计算，按专辑写入曲目与专辑的增益、峰值和参考响度，保留 BPM。"
-            else "重新分析每首歌的 BPM，覆盖 BPM 标签，保留音量标签。"
+        val detail = if (gain) "按中子设置（${BpmAnalysis.gainLabel()}）计算曲目增益，整张专辑取得本批结果时同时写入专辑增益。"
+            else "分析并更新曲目的 BPM 标签。"
+        val skip = if (BpmAnalysis.skipsExistingResults(activity)) "\n\n本次将跳过中子曲库中已有对应结果的曲目。" else ""
         showChoiceModal("写入全库歌曲文件？", listOf(action, "取消"),
-            message = "$detail\n\n结果将写入中子曲库和本地歌曲文件。支持 M4A、MP3、FLAC 等格式，建议先备份。") {
+            message = "$detail$skip\n\n结果将写入中子曲库和本地歌曲文件。支持 M4A、MP3、FLAC 等格式，建议先备份。") {
             if (it == action) BpmAnalysis.start(activity, null, gain)
         }
     }
