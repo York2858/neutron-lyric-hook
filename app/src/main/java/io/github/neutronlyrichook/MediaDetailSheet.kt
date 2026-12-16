@@ -1681,7 +1681,7 @@ internal class MediaDetailSheet(
             add(AppleSheetAction("ic_am_sheet_play", "立即播放") {
                 playTracksOrdered(pool, index)
             })
-            add(AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放") {
+            add(AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放", viewId = R.id.action_queue_play_later) {
                 PlaybackStateStore.addToActiveQueue(activity, playLater = true) { listOf(track.guid) }
             })
             if (isCurrent) {
@@ -1774,7 +1774,10 @@ internal class MediaDetailSheet(
             add(AppleSheetAction("ic_am_sheet_shuffle", "随机播放") {
                 playTracksShuffled(data.tracks)
             })
-            add(AppleSheetAction("ic_am_sheet_playnext", "加入队列") {
+            add(AppleSheetAction("ic_am_sheet_playnext", "整张专辑加入稍后播放", viewId = R.id.action_queue_play_album_later) {
+                PlaybackStateStore.addToActiveQueue(activity, playLater = true) { data.tracks.map { it.guid } }
+            })
+            add(AppleSheetAction("ic_am_sheet_playnext", "加入队列", viewId = R.id.action_queue_append_album) {
                 PlaybackStateStore.addToActiveQueue(activity, playLater = false) { data.tracks.map { it.guid } }
             })
             if (data.artistName.isNotBlank()) {
@@ -1819,6 +1822,10 @@ internal class MediaDetailSheet(
     }
 
     private fun showArtistAlbumMoreMenu(album: DetailAlbumSummary, artistName: String) {
+        val loadAlbumGuids = {
+            MediaDetailRepository.loadAlbumDetail(activity, album.albumGuid, album.albumName, artistName)
+                ?.tracks.orEmpty().map { it.guid }
+        }
         val actions = ArrayList<AppleSheetAction>(6).apply {
             add(AppleSheetAction("ic_am_sheet_play", "播放此专辑") {
                 loadAndPlayAlbum(album.albumGuid, album.albumName, artistName, shuffle = false)
@@ -1826,11 +1833,11 @@ internal class MediaDetailSheet(
             add(AppleSheetAction("ic_am_sheet_shuffle", "随机播放此专辑") {
                 loadAndPlayAlbum(album.albumGuid, album.albumName, artistName, shuffle = true)
             })
-            add(AppleSheetAction("ic_am_sheet_playnext", "加入队列") {
-                PlaybackStateStore.addToActiveQueue(activity, playLater = false) {
-                    MediaDetailRepository.loadAlbumDetail(activity, album.albumGuid, album.albumName, artistName)
-                        ?.tracks.orEmpty().map { it.guid }
-                }
+            add(AppleSheetAction("ic_am_sheet_playnext", "整张专辑加入稍后播放", viewId = R.id.action_queue_play_album_later) {
+                PlaybackStateStore.addToActiveQueue(activity, playLater = true, loadGuids = loadAlbumGuids)
+            })
+            add(AppleSheetAction("ic_am_sheet_playnext", "加入队列", viewId = R.id.action_queue_append_album) {
+                PlaybackStateStore.addToActiveQueue(activity, playLater = false, loadGuids = loadAlbumGuids)
             })
             add(AppleSheetAction("ic_am_sheet_album", "查看专辑详情") {
                 pushRoute(MediaDetailRoute.Album(album.albumGuid, album.albumName, artistName, album.coverTrackGuid))

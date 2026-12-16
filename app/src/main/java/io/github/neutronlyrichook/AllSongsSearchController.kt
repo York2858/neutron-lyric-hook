@@ -432,7 +432,7 @@ internal class AllSongsSearchController(
         val bpmDetail = if (cloud) cloudDesc else "写入中子曲库和歌曲 BPM 标签"
         val gainDetail = if (cloud) cloudDesc else "写入曲库及文件"
         val actions = buildList {
-            add(AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放") {
+            add(AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放", viewId = R.id.action_queue_play_later) {
                 PlaybackStateStore.addToActiveQueue(activity, playLater = true) { listOf(track.guid) }
             })
             add(AppleSheetAction("ic_am_sheet_bpm", "分析 BPM", bpmDetail) {

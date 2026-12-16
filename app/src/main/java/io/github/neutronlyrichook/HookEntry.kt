@@ -749,7 +749,10 @@ class HookEntry : IXposedHookLoadPackage {
                 val service = param.thisObject
                 ensureNativeHookInstalled(service as? Context)
                 PlaybackStateStore.attachService(service)
-                (service as? Context)?.let { Pan115Runtime.ensureStarted(it.applicationContext) }
+                (service as? Context)?.let {
+                    Pan115Runtime.ensureStarted(it.applicationContext)
+                    QueueTestBridge.install(it.applicationContext)
+                }
             }
         })
 

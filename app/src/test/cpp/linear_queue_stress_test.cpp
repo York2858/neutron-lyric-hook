@@ -129,10 +129,51 @@ void testQueueInsertion() {
     laterPlaylist = 0;
 }
 
+void testQueueSourceRestoration() {
+    TestQueue queue(6, 3);
+    auto* groups = reinterpret_cast<ListNode*>(queue.playlist() + 0x70);
+    auto* first = subgroupTracks(groups->next);
+    auto* second = subgroupTracks(groups->prev);
+    TestTrack later{{}, 4};
+    TestTrack albumTrack{{}, 8};
+    ListNode laterNode{nullptr, nullptr, &later};
+    ListNode albumNode{nullptr, nullptr, &albumTrack};
+    insertAfter(second->next, &laterNode);
+    insertAfter(&laterNode, &albumNode);
+
+    ListNode shuffle{}, pool{};
+    shuffle.next = shuffle.prev = &shuffle;
+    pool.next = pool.prev = &pool;
+    ListNode originalShuffle{nullptr, nullptr, second->next->value};
+    ListNode laterShuffle{nullptr, nullptr, &later};
+    ListNode albumPool{nullptr, nullptr, &albumTrack};
+    insertBefore(&shuffle, &originalShuffle);
+    insertBefore(&shuffle, &laterShuffle);
+    insertBefore(&pool, &albumPool);
+
+    const std::unordered_set<void*> inserted{&later, &albumTrack};
+    ListNode* linearCursor = &albumNode;
+    ListNode* shuffleCursor = &laterShuffle;
+    ListNode* poolCursor = nullptr;
+    std::vector<ListNode*> removed;
+    auto record = [&](ListNode* node) { removed.push_back(node); };
+    removeInsertedListEntries(&shuffle, shuffleCursor, inserted, record);
+    removeInsertedListEntries(&pool, poolCursor, inserted, record);
+    removeInsertedListEntries(first, linearCursor, inserted, record);
+    removeInsertedListEntries(second, linearCursor, inserted, record);
+
+    assert((queue.order() == std::vector<jlong>{1, 2, 3, 4, 5, 6}));
+    assert(removed.size() == 4);
+    assert(linearCursor == second->next && trackGuid(linearCursor->value) == 4);
+    assert(shuffleCursor == &originalShuffle && originalShuffle.next == &shuffle);
+    assert(pool.next == &pool && pool.prev == &pool);
+}
+
 } // namespace
 
 int main() {
     testQueueInsertion();
+    testQueueSourceRestoration();
     constexpr size_t count = 10000;
     std::vector<jlong> initial(count);
     std::iota(initial.begin(), initial.end(), 1);

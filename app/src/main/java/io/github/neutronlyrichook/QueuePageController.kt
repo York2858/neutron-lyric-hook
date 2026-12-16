@@ -679,11 +679,15 @@ internal class QueuePageController(
         val actions = buildList {
             if (key != null) add(chartBindingAction(group, key))
             if (isAlbum) {
-                add(AppleSheetAction("ic_am_sheet_playnext", "加入队列") {
-                    PlaybackStateStore.addToActiveQueue(activity, playLater = false) {
-                        MediaDetailRepository.loadAlbumDetail(activity, group.containerGuid, group.title, group.subtitle)
-                            ?.tracks.orEmpty().map { it.guid }
-                    }
+                val loadAlbumGuids = {
+                    MediaDetailRepository.loadAlbumDetail(activity, group.containerGuid, group.title, group.subtitle)
+                        ?.tracks.orEmpty().map { it.guid }
+                }
+                add(AppleSheetAction("ic_am_sheet_playnext", "整张专辑加入稍后播放", viewId = R.id.action_queue_play_album_later) {
+                    PlaybackStateStore.addToActiveQueue(activity, playLater = true, loadGuids = loadAlbumGuids)
+                })
+                add(AppleSheetAction("ic_am_sheet_playnext", "加入队列", viewId = R.id.action_queue_append_album) {
+                    PlaybackStateStore.addToActiveQueue(activity, playLater = false, loadGuids = loadAlbumGuids)
                 })
             }
             if (canAnalyze) {
@@ -727,7 +731,7 @@ internal class QueuePageController(
         val bpmDetail = if (cloud) cloudAnalysisDescription else "写入中子曲库和歌曲 BPM 标签"
         val gainDetail = if (cloud) cloudAnalysisDescription else "写入曲库及文件"
         val actions = listOf(
-            AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放") {
+            AppleSheetAction("ic_am_sheet_playnext", "加入稍后播放", viewId = R.id.action_queue_play_later) {
                 PlaybackStateStore.addToActiveQueue(activity, playLater = true) { listOf(track.guid) }
             },
             AppleSheetAction("ic_am_sheet_bpm", "分析 BPM", bpmDetail) {

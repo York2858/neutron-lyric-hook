@@ -23,6 +23,7 @@ internal data class AppleSheetAction(
     val iconName: String,
     val label: String,
     val detail: String = "",
+    val viewId: Int = View.NO_ID,
     val onClick: () -> Unit
 )
 
@@ -177,6 +178,7 @@ internal class AppleActionSheet(
         }
         for (item in actions) {
             val row = LinearLayout(context).apply {
+                id = item.viewId
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(52)

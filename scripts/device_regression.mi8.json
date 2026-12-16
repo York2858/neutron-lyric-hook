@@ -1,0 +1,9371 @@
+{
+  "fifo": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "x_album_detail_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_before_add"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Esmeralda"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "long_press": [
+        500,
+        1070,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "capture": "toast_add_c"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 16,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_order_X_A_B_C"
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 8
+      }
+    },
+    {
+      "checkpoint": "核对队列顺序：当前 Fearless → WINDY SUMMER → Kamihitoe → Eu Vou Torcer → 原待播 Fifteen，共 16 首；当前曲和进度未被重置。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "natural_A_windy"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Kamihitoe",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "natural_B_kami"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Eu Vou Torcer",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "natural_C_torcer"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fifteen",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "natural_original_fifteen"
+    },
+    {
+      "checkpoint": "核对四次自然切歌顺序 A→B→C→原待播 Fifteen，且均非按下一首按钮。"
+    }
+  ],
+  "subgroups": [
+    {
+      "checkpoint": "当前数据仅有 115 源多碟专辑 I AM...SASHA FIERCE（3 首，Disc1/Disc2），115 代理 127.0.0.1:47115 无登录会话且返回 404，无本地可播放多碟专辑，无法验证分组插入与实际切歌，请选 b。"
+    }
+  ],
+  "album_detail": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "album_detail_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "base_queue"
+    },
+    {
+      "tap": [
+        520,
+        320
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "capture": "media_album_page"
+    },
+    {
+      "tap": [
+        1322,
+        198
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "capture": "album_more_menu"
+    },
+    {
+      "tap_queue_action": "append_album"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "capture": "album_added_toast"
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        110,
+        198
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 26,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_top_26"
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "capture": "queue_tail_26"
+    },
+    {
+      "checkpoint": "核对专辑详情右上更多「加入队列」提示 13 首；队尾按 Fearless 专辑曲序（Fearless、Fifteen…Change）追加 13 首，共 26 首；当前曲与播放状态保持。"
+    }
+  ],
+  "album_artist": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "album_detail_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "base_queue"
+    },
+    {
+      "tap": [
+        520,
+        432
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "capture": "artist_page_top"
+    },
+    {
+      "swipe": [
+        700,
+        2500,
+        700,
+        900,
+        300
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "capture": "artist_albums"
+    },
+    {
+      "long_press": [
+        328,
+        2456,
+        800
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "capture": "artist_album_menu"
+    },
+    {
+      "tap_queue_action": "append_album"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "capture": "artist_added_toast"
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        110,
+        198
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 26,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_top_26"
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "capture": "queue_tail_26"
+    },
+    {
+      "checkpoint": "核对歌手页长按多曲目专辑卡（Fearless 13 首）「加入队列」提示 13 首；尾部曲序为 Fearless 专辑曲序，共 26 首；当前曲与播放状态保持。"
+    }
+  ],
+  "album_library": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Timely"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "album_detail_1"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "base_queue"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        1260,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "append_album"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "capture": "library_added_toast"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 14,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_top_14"
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "capture": "queue_tail_14"
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 8
+      }
+    },
+    {
+      "checkpoint": "核对曲库专辑长按菜单「加入队列」提示 13 首；队尾按 Fearless 专辑曲序追加，共 14 首；当前 WINDY SUMMER 与播放状态保持。"
+    }
+  ],
+  "duplicate_guid": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Timely"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "base_windy_1"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 3,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_3_copies"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "long_press": [
+        500,
+        976,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "capture": "current_track_sheet"
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "expect": {
+        "queue_count": 4,
+        "timeout": 6
+      }
+    },
+    {
+      "capture": "queue_4_copies"
+    },
+    {
+      "checkpoint": "核对队列有 4 条独立 WINDY SUMMER 行，仅当前行高亮且仅当前行无拖动把手；请继续观察副本播放。"
+    },
+    {
+      "tap": [
+        500,
+        1190
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "after_tap_copy"
+    },
+    {
+      "checkpoint": "核对点击第 2 条同名副本后该行成为唯一高亮当前行，播放进度重新开始（副本独立播放），队列仍为 4 条。"
+    }
+  ],
+  "same_title": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "base_fearless_13"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "Uru"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        920,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Uru"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        1133,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_two_uru"
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 8
+      }
+    },
+    {
+      "checkpoint": "核对搜索加入两首同名 Uru（Amanati）：第 1 首来自 Uru - Single，第 2 首来自 Uru；两条均保留且按添加顺序紧跟当前。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Uru, Amanati, Uru - Single",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "natural_first_uru_single"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Uru, Amanati",
+        "not_contains": "Single",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "natural_second_uru_album"
+    },
+    {
+      "checkpoint": "核对两首同名不同 GUID 曲目按添加顺序自然播放，专辑分别为 Uru - Single 与 Uru。"
+    }
+  ],
+  "empty_queue": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        1360,
+        168
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "capture": "native_library_before_clear"
+    },
+    {
+      "tap": [
+        1305,
+        1688
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "capture": "native_queue_cleared"
+    },
+    {
+      "checkpoint": "核对原生资料库列表队列计数为 0（通过清空队列按钮，不清除用户数据）。"
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "capture": "overlay_queue_empty"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "capture": "empty_single_sheet"
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.45
+    },
+    {
+      "capture": "empty_single_toast"
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        1260,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "capture": "empty_album_sheet"
+    },
+    {
+      "tap_queue_action": "append_album"
+    },
+    {
+      "sleep": 0.45
+    },
+    {
+      "capture": "empty_album_toast"
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "state": "PAUSED",
+        "timeout": 5
+      }
+    },
+    {
+      "capture": "final_empty_state"
+    },
+    {
+      "checkpoint": "核对无活跃队列时加入单曲与整专均出现清晰提示（请先播放一首歌曲，建立播放队列），未开始播放、未崩溃，队列保持为空。"
+    }
+  ],
+  "paused": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "sleep": 2.0
+    },
+    {
+      "tap": [
+        720,
+        2678
+      ]
+    },
+    {
+      "expect": {
+        "state": "PAUSED",
+        "timeout": 6
+      }
+    },
+    {
+      "capture": "paused_before_insert"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        1260,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "append_album"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 27,
+        "timeout": 8
+      }
+    },
+    {
+      "expect": {
+        "state": "PAUSED",
+        "same_as": "paused_before_insert",
+        "position_tolerance_ms": 1000,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "paused_after_insert"
+    },
+    {
+      "checkpoint": "核对暂停状态下加入单曲 WINDY 与整专 Fearless（共 27 首）后仍保持暂停、当前曲与进度不变；恢复后从原位置继续。"
+    },
+    {
+      "key": 126
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "same_as": "paused_before_insert",
+        "position_tolerance_ms": 3000,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "resumed"
+    }
+  ],
+  "shuffle_active": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "expect": {
+        "mode_shuffle": true,
+        "mode_repeat": "ALL",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "x_album_detail_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "shuffle_base_13"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "shuffle_queue_15"
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        1260,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "append_album"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "capture": "shuffle_added_album_toast"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 28,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "shuffle_queue_top_28"
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        2200,
+        700,
+        800,
+        300
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "capture": "shuffle_queue_tail_28"
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 8
+      }
+    },
+    {
+      "checkpoint": "核对随机开启时加入 A/B 后，A（WINDY SUMMER）与 B（Kamihitoe）紧跟当前曲；整专 13 首按碟号/曲号追加在末尾，共 28 首。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "shuffle_natural_A"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Kamihitoe",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "shuffle_natural_B"
+    },
+    {
+      "checkpoint": "核对随机开启时实际自然切歌先到 A 再 B。"
+    }
+  ],
+  "shuffle_enable": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "linear_before_shuffle_15"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "mode_shuffle": true,
+        "mode_repeat": "OFF",
+        "timeout": 6
+      }
+    },
+    {
+      "capture": "after_enable_shuffle"
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 6
+      }
+    },
+    {
+      "capture": "queue_after_enable_shuffle"
+    },
+    {
+      "checkpoint": "核对顺序模式加入 A/B 后开启随机，A/B 仍紧跟当前曲，队列仍为 15 首。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "shuffle_enable_natural_A"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Kamihitoe",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "shuffle_enable_natural_B"
+    },
+    {
+      "checkpoint": "核对开启随机后实际播放顺序仍为 A 后 B。"
+    }
+  ],
+  "shuffle_disable": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "expect": {
+        "mode_shuffle": true,
+        "mode_repeat": "ALL",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "shuffle_before_disable_15"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "ALL",
+        "timeout": 6
+      }
+    },
+    {
+      "capture": "after_disable_shuffle"
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 6
+      }
+    },
+    {
+      "capture": "queue_after_disable_shuffle"
+    },
+    {
+      "checkpoint": "核对随机模式加入 A/B 后关闭随机，A/B 仍紧跟当前曲，队列仍为 15 首。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "shuffle_disable_natural_A"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Kamihitoe",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "shuffle_disable_natural_B"
+    },
+    {
+      "checkpoint": "核对关闭随机后实际播放顺序仍为 A 后 B。"
+    }
+  ],
+  "reorder": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Torcer"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 16,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_before_reorder"
+    },
+    {
+      "checkpoint": "核对初始顺序：当前 Fearless → WINDY SUMMER → Kamihitoe → Eu Vou Torcer → Fifteen。"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        1280,
+        1190,
+        1280,
+        1400,
+        900
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "log_contains": "reorderActiveQueueTrack",
+        "timeout": 5
+      }
+    },
+    {
+      "capture": "queue_after_drag1"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        1280,
+        1824,
+        1280,
+        1614,
+        900
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "log_contains": "reorderActiveQueueTrack",
+        "timeout": 5
+      }
+    },
+    {
+      "capture": "queue_after_drag2"
+    },
+    {
+      "checkpoint": "核对拖动稍后曲目与原待播曲目后队列顺序改变，未移动错误行。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Kamihitoe",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "reorder_natural_1"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "reorder_natural_2"
+    },
+    {
+      "checkpoint": "核对重排后的实际自然切歌顺序符合新队列。"
+    },
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Timely"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 3,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "dup_before_add_current"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "long_press": [
+        500,
+        976,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "expect": {
+        "queue_count": 4,
+        "timeout": 6
+      }
+    },
+    {
+      "capture": "dup_queue_4"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        1280,
+        1190,
+        1280,
+        1610,
+        900
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "log_not_contains": "reorderActiveQueueTrack",
+        "timeout": 2
+      }
+    },
+    {
+      "capture": "dup_after_drag_attempt"
+    },
+    {
+      "checkpoint": "核对含重复 GUID 的 4 首 WINDY SUMMER 队列未显示拖动把手，尝试拖动后顺序不变、未移动错误副本。"
+    }
+  ],
+  "tap_inserted": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_A_B_inserted"
+    },
+    {
+      "tap": [
+        500,
+        1190
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "queue_after_tap_A"
+    },
+    {
+      "checkpoint": "核对直接点击队列第 2 行 A（WINDY SUMMER）后 A 开始播放，B（Kamihitoe）仍留在待播队列下一行。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Kamihitoe",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "natural_after_tap_A"
+    }
+  ],
+  "source_switch": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "x_queue_15_before_switch"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Esmeralda"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Eu Vou Torcer",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "y_queue_1"
+    },
+    {
+      "checkpoint": "核对切换到新播放来源 Y（Eu Vou Torcer）后队列只有 1 首，且不含旧插入 WINDY SUMMER / Kamihitoe。"
+    },
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        500,
+        1190
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "external_playing_before_switch"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Esmeralda"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Eu Vou Torcer",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "y_queue_1_external_was_playing"
+    },
+    {
+      "checkpoint": "核对切走时外部插入曲 WINDY SUMMER 正在播放：切换到 Y 后音频切到 Eu Vou Torcer，新队列仅 1 首、无崩溃、无旧插入残留。"
+    }
+  ],
+  "source_return": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "linear_x_album_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "linear_x_queue_13"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "linear_x_queue_15"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Esmeralda"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Eu Vou Torcer",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "linear_y_queue_1"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "linear_x_reopen_album_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "linear_x_reopen_queue_13"
+    },
+    {
+      "checkpoint": "线性：重开 Fearless 专辑详情 13 首、队列 13 首，无 WINDY SUMMER / Kamihitoe 残留；请继续观察自然下一首。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fifteen",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "linear_natural_next_fifteen"
+    },
+    {
+      "checkpoint": "线性：从 Fearless 拖到末尾后自然下一首为 Fifteen，来自重开的 Fearless 队列。"
+    },
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "expect": {
+        "mode_shuffle": true,
+        "mode_repeat": "ALL",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "shuffle_x_album_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "shuffle_x_queue_13"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "shuffle_x_queue_15"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Esmeralda"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Eu Vou Torcer",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "shuffle_y_queue_1"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "shuffle_x_reopen_album_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "shuffle_x_reopen_queue_13"
+    },
+    {
+      "checkpoint": "随机+全部循环：重开 Fearless 专辑详情 13 首、队列 13 首，无外部插入残留。"
+    },
+    {
+      "tap": [
+        1310,
+        2370
+      ]
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "not_contains": "WINDY",
+        "timeout": 15
+      }
+    },
+    {
+      "capture": "shuffle_natural_next"
+    },
+    {
+      "checkpoint": "随机+全部循环：核对自然切歌到 Fearless 专辑内曲目而非旧外部插入曲，并记录循环模式。"
+    },
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "Fifteen"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 14,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "orig_source_dup_fifteen_14"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Esmeralda"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Eu Vou Torcer",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "orig_source_y_queue_1"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "orig_source_reopen_album_13"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "orig_source_restored_queue_13"
+    },
+    {
+      "checkpoint": "原来源本身含追加 GUID：Fearless 队列原有 Fifteen；切回后恢复为 13 首，原有 Fifteen 副本仍在原曲序位置且分组保留、无重复副本。"
+    },
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Timely"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "cleanup_x_base_1"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        1260,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "append_album"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "capture": "cleanup_append_album_toast"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 14,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "cleanup_x_with_album_14"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Esmeralda"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Eu Vou Torcer",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "cleanup_y_1"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Timely"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "capture": "cleanup_x_reopen_album_1"
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 1,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "cleanup_x_restored_1"
+    },
+    {
+      "checkpoint": "整专附加清理：从 X 追加整专 Fearless（14 首）后切到 Y 再重开 X，队列恢复为 1 首，无整专附加曲目/专辑组残留，无崩溃。"
+    }
+  ],
+  "restart": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "WINDY"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1240,
+        709
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "tap": [
+        600,
+        715
+      ]
+    },
+    {
+      "sleep": 0.2
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "tap": [
+        500,
+        1190
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "WINDY SUMMER",
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "before_restart_playing_A"
+    },
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "after_restart_queue"
+    },
+    {
+      "checkpoint": "核对重启后旧临时曲目 WINDY SUMMER / Kamihitoe 未被重新插入，队列为原 Fearless 13 首。"
+    }
+  ],
+  "cloud_track": [
+    {
+      "checkpoint": "115 服务离线：本地代理 127.0.0.1:47115 无登录会话，115 曲目 URL 返回 HTTP 404；无法验证 115 单曲流式播放、曲名与封面，请选 b。"
+    }
+  ],
+  "cloud_album": [
+    {
+      "checkpoint": "115 服务离线：本地代理 127.0.0.1:47115 无登录会话，115 曲目 URL 返回 HTTP 404；无法验证 115 多曲目专辑追加与云端曲目播放，请选 b。"
+    }
+  ],
+  "entry_points": [
+    {
+      "restart": true
+    },
+    {
+      "wait_ready": 25
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "tap": [
+        938,
+        157
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        298,
+        592
+      ]
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        720,
+        592
+      ]
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "expect": {
+        "mode_shuffle": false,
+        "mode_repeat": "OFF",
+        "timeout": 5
+      }
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        224,
+        922
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        992,
+        922
+      ]
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "text": "Fearless"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "tap": [
+        600,
+        1260
+      ]
+    },
+    {
+      "sleep": 1.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "tap": [
+        500,
+        1070
+      ]
+    },
+    {
+      "sleep": 2.2
+    },
+    {
+      "expect": {
+        "state": "PLAYING",
+        "contains": "Fearless",
+        "timeout": 10
+      }
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 13,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "base_fearless_13"
+    },
+    {
+      "tap": [
+        520,
+        320
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "capture": "ep1_album_page"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "long_press": [
+        600,
+        2026,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "capture": "ep1_album_track_sheet"
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "capture": "ep1_album_toast"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        110,
+        198
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 14,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "ep1_after_album"
+    },
+    {
+      "tap": [
+        520,
+        432
+      ]
+    },
+    {
+      "sleep": 1.5
+    },
+    {
+      "capture": "ep2_artist_page"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "long_press": [
+        600,
+        2235,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "capture": "ep2_artist_track_sheet"
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "capture": "ep2_artist_toast"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "tap": [
+        110,
+        198
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 15,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "ep2_after_artist"
+    },
+    {
+      "swipe": [
+        1300,
+        770,
+        300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        1213,
+        770
+      ]
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "swipe": [
+        700,
+        1300,
+        700,
+        2700,
+        280
+      ]
+    },
+    {
+      "sleep": 0.4
+    },
+    {
+      "capture": "ep3_library_album_detail"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "long_press": [
+        500,
+        1288,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "capture": "ep3_library_track_sheet"
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "capture": "ep3_library_toast"
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "swipe": [
+        300,
+        770,
+        1300,
+        770,
+        300
+      ]
+    },
+    {
+      "sleep": 0.5
+    },
+    {
+      "tap": [
+        176,
+        770
+      ]
+    },
+    {
+      "sleep": 0.3
+    },
+    {
+      "expect": {
+        "queue_count": 16,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "ep3_after_library"
+    },
+    {
+      "tap": [
+        720,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.0
+    },
+    {
+      "text": "Kamihitoe"
+    },
+    {
+      "sleep": 1.2
+    },
+    {
+      "key": 4
+    },
+    {
+      "sleep": 0.7
+    },
+    {
+      "long_press": [
+        600,
+        915,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "capture": "ep4_search_sheet"
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "capture": "ep4_search_toast"
+    },
+    {
+      "sleep": 0.8
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "tap": [
+        1069,
+        2957
+      ]
+    },
+    {
+      "sleep": 1.8
+    },
+    {
+      "expect": {
+        "queue_count": 17,
+        "timeout": 8
+      }
+    },
+    {
+      "capture": "ep4_after_search"
+    },
+    {
+      "clear_log": true
+    },
+    {
+      "long_press": [
+        500,
+        1190,
+        800
+      ]
+    },
+    {
+      "sleep": 0.9
+    },
+    {
+      "capture": "ep5_queue_track_sheet"
+    },
+    {
+      "tap_queue_action": "later"
+    },
+    {
+      "sleep": 0.6
+    },
+    {
+      "expect": {
+        "queue_count": 18,
+        "timeout": 6
+      }
+    },
+    {
+      "capture": "ep5_after_queue_longpress"
+    },
+    {
+      "checkpoint": "核对五个入口（专辑页、歌手页、曲库列表、全曲搜索、当前队列长按）均实际改变队列：队列数量依次 13→14→15→16→17→18，并核对提示/顺序。"
+    }
+  ],
+  "invalid_track": [
+    {
+      "checkpoint": "缺少含一首无法加载曲目的测试专辑：18 个本地曲目文件均存在；115 曲目全部因服务离线返回 404，非仅一首失败，无法核对部分成功/失败数量，请选 b。"
+    }
+  ]
+}

@@ -1944,6 +1944,8 @@ void installScanPerfHooks(uintptr_t base, const OffsetSet* offsets) {
          g_dir_helpers_verified.load(std::memory_order_acquire) ? 1 : 0);
 }
 
+void installQueueRestoration(uintptr_t base);
+
 } // namespace
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -2050,6 +2052,7 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInstall(JNIEnv* env, jclass claz
         installScanPerfHooks(phdr.base, matched);
         g_matched_offsets = matched;
         g_lib_base.store(phdr.base, std::memory_order_release);
+        installQueueRestoration(phdr.base);
         g_perf_hooks_ready.store(true, std::memory_order_release);
         g_installed.store(true, std::memory_order_release);
         return JNI_TRUE;
@@ -3784,6 +3787,13 @@ bool supportsQueueInsertion(uintptr_t base) {
         {0x12f4b5c, 0xf0, 0x5453331350ee51dcULL}, // GNU string assignment
         {0x3b9018, 0x1fc, 0xf82da234a5dba274ULL}, // Track clone and append
         {0x12cd9c4, 0x1c, 0x6b0179bcfee6487eULL}, // host list append primitive
+        {0x23d6e8, 0x158, 0xb53220f8de8c4f42ULL}, // host owner unlink
+        {0xf6548, 0x54, 0x3b2087ca9216b244ULL}, // global lock construction
+        {0x14a72e0, 0x5c, 0xf792b53cc8878097ULL}, // recursive mutex setup
+        {0xf5200, 0x10, 0x62b59942f59544b8ULL}, // linear and tree node deallocation
+        {0x12e19d8, 0x60, 0x5081d1faf40f9941ULL}, // tree successor
+        {0x12e1d38, 0x180, 0x89c6156789999e22ULL}, // tree erase
+        {0x3b2088, 0x12c, 0xdafe9c2e744e1fc6ULL}, // clone and album reference
         {0x3b94c0, 0x138, 0xf939191840fb6b5fULL}, // subgroup hash and track index rebuild
     };
     return dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) {
@@ -3809,6 +3819,145 @@ bool supportsQueueInsertion(uintptr_t base) {
         return 1;
     }, &base) == 1;
 }
+
+using HostOwnerUnlink = void (*)(void*, void*);
+HostOwnerUnlink originalQueueOwnerUnlink = nullptr;
+bool queueRestorationInstalled = false;
+std::atomic<uintptr_t> queueEngineOwner{0};
+uintptr_t modifiedQueue = 0;
+std::unordered_set<void*> insertedQueueTracks;
+std::unordered_set<void*> insertedAlbumGroups;
+
+void retainQueueObject(void* object) {
+    auto* count = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(object) + 8);
+    __atomic_add_fetch(count, 1, __ATOMIC_ACQ_REL);
+}
+
+void releaseQueueObject(void* object) {
+    auto* count = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(object) + 8);
+    if (__atomic_sub_fetch(count, 1, __ATOMIC_ACQ_REL) != 0) return;
+    auto** vtable = *reinterpret_cast<void***>(object);
+    if (reinterpret_cast<bool (*)(void*)>(vtable[2])(object)) {
+        reinterpret_cast<void (*)(void*)>(vtable[1])(object);
+    }
+}
+
+template <typename Visit>
+void walkQueueAlbumTree(uintptr_t base, uintptr_t plist, Visit visit) {
+    using Successor = uintptr_t (*)(uintptr_t);
+    auto successor = reinterpret_cast<Successor>(base + 0x12e19d8);
+    const uintptr_t header = plist + 0x48;
+    auto entry = *reinterpret_cast<const uintptr_t*>(plist + 0x58);
+    while (entry != header) {
+        const auto next = successor(entry);
+        visit(entry, *reinterpret_cast<void* const*>(entry + 0x28));
+        entry = next;
+    }
+}
+
+void* queueTrackAlbum(const void* track) {
+    return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(track) + 0xa8);
+}
+
+// The linear nodes own their tracks. Shuffle nodes borrow the same objects.
+// Move a cursor off a removed entry before freeing it, including when the
+// host has moved the entry between subgroups or regenerated the shuffle list.
+template <typename Remove>
+void removeInsertedListEntries(ListNode* sentinel, ListNode*& cursor,
+                               const std::unordered_set<void*>& inserted, Remove remove) {
+    walkListNodes(sentinel, [&](ListNode* node) {
+        if (!inserted.count(node->value)) return;
+        if (cursor == node) cursor = node->prev;
+        unlinkNode(node);
+        remove(node);
+    });
+}
+
+void restoreQueueSource(uintptr_t base, uintptr_t plist) {
+    using FreeNode = void (*)(void*);
+    auto freeLinearNode = reinterpret_cast<FreeNode>(base + 0xf5200);
+    auto freeShuffleNode = reinterpret_cast<FreeNode>(base + 0x14a04e0);
+    auto* groups = reinterpret_cast<ListNode*>(plist + 0x70);
+    auto& linearGroup = *reinterpret_cast<ListNode**>(plist + 0x80);
+    auto& linearCursor = *reinterpret_cast<ListNode**>(plist + 0x88);
+    auto& linearTrack = *reinterpret_cast<void**>(plist + 0xa8);
+    auto& shuffleTrack = *reinterpret_cast<void**>(plist + 0xb0);
+    auto& shuffleCursor = *reinterpret_cast<ListNode**>(plist + 0x148);
+
+    // Clear the session before calling any host cleanup helpers.
+    queueEngineOwner.store(0, std::memory_order_release);
+    modifiedQueue = 0;
+    auto inserted = std::move(insertedQueueTracks);
+    insertedQueueTracks.clear();
+    auto albums = std::move(insertedAlbumGroups);
+    auto unusedAlbums = albums;
+    insertedAlbumGroups.clear();
+    laterPlaylist = 0;
+    laterTracks.clear();
+
+    auto* shuffle = reinterpret_cast<ListNode*>(plist + 0x138);
+    auto* pool = reinterpret_cast<ListNode*>(plist + 0x98);
+    ListNode* unusedCursor = nullptr;
+    removeInsertedListEntries(shuffle, shuffleCursor, inserted, freeShuffleNode);
+    removeInsertedListEntries(pool, unusedCursor, inserted, freeShuffleNode);
+    if (inserted.count(shuffleTrack)) {
+        shuffleTrack = shuffleCursor && shuffleCursor != shuffle ? shuffleCursor->value : nullptr;
+    }
+
+    walkListNodes(groups, [&](ListNode* group) {
+        auto* tracks = subgroupTracks(group);
+        removeInsertedListEntries(tracks, linearCursor, inserted, [&](ListNode* node) {
+            releaseQueueObject(node->value);
+            freeLinearNode(node);
+        });
+        walkListNodes(tracks, [&](ListNode* node) { unusedAlbums.erase(queueTrackAlbum(node->value)); });
+    });
+    if (inserted.count(linearTrack)) {
+        linearTrack = linearCursor && linearGroup && linearGroup != groups &&
+            linearCursor != subgroupTracks(linearGroup) ? linearCursor->value : nullptr;
+    }
+
+    // Drop only album-map references introduced by our appends and no longer
+    // used by a surviving track. The tree has a separate owning reference.
+    if (!unusedAlbums.empty()) {
+        using Erase = void* (*)(uintptr_t, uintptr_t);
+        auto erase = reinterpret_cast<Erase>(base + 0x12e1d38);
+        walkQueueAlbumTree(base, plist, [&](uintptr_t entry, void* album) {
+            if (!unusedAlbums.count(album)) return;
+            freeLinearNode(erase(entry, plist + 0x48));
+            --*reinterpret_cast<size_t*>(plist + 0x68);
+            releaseQueueObject(album);
+        });
+    }
+
+    reinterpret_cast<void (*)(void*)>(base + 0x3b94c0)(reinterpret_cast<void*>(plist));
+    // Keeping one reference per clone until cleanup prevents address reuse
+    // when the host removes a track or reloads the contents of a playlist.
+    for (auto* track : inserted) releaseQueueObject(track);
+    for (auto* album : albums) releaseQueueObject(album);
+}
+
+void unlinkQueueOwner(void* playlist, void* owner) {
+    const auto ownerAddress = reinterpret_cast<uintptr_t>(owner);
+    if (ownerAddress && queueEngineOwner.load(std::memory_order_acquire) == ownerAddress) {
+        const auto base = g_lib_base.load(std::memory_order_acquire);
+        NeutronMutexGuard lock(base, g_matched_offsets);
+        const auto plist = reinterpret_cast<uintptr_t>(playlist);
+        if (lock.locked() && plist == modifiedQueue && plist == getActivePlaylistPtr()) {
+            restoreQueueSource(base, plist);
+        }
+        originalQueueOwnerUnlink(playlist, owner);
+        return;
+    }
+    originalQueueOwnerUnlink(playlist, owner);
+}
+
+void installQueueRestoration(uintptr_t base) {
+    if (!supportsQueueInsertion(base)) return;
+    queueRestorationInstalled = installHook16(base + 0x23d6e8, reinterpret_cast<void*>(unlinkQueueOwner),
+        reinterpret_cast<void**>(&originalQueueOwnerUnlink), 0xd10183ff);
+}
+
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -3824,11 +3973,12 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInsertActiveQueueTracks(
     if (env->ExceptionCheck()) return 0;
 
     const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
-    if (!supportsQueueInsertion(base)) return -1;
+    if (!queueRestorationInstalled) return -1;
     NeutronMutexGuard lock(base, g_matched_offsets);
     if (!lock.locked()) return -1;
     const uintptr_t plist = getActivePlaylistPtr();
     if (!plist || !expectedType) return -2;
+    if (modifiedQueue && modifiedQueue != plist) return -3;
     if (*reinterpret_cast<const int*>(plist + 0x38) != expectedType ||
         *reinterpret_cast<const int64_t*>(plist + 0x28) != expectedGuid) return -3;
 
@@ -3915,6 +4065,9 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInsertActiveQueueTracks(
         tracks.push_back(track);
     }
 
+    if (tracks.empty()) return 0;
+    std::unordered_set<void*> previousAlbums;
+    walkQueueAlbumTree(base, plist, [&](uintptr_t, void* album) { previousAlbums.insert(album); });
     auto* active = reinterpret_cast<void*>(plist);
     auto append = reinterpret_cast<AppendTrack>(base + 0x3b9018);
     auto* unique = reinterpret_cast<uint8_t*>(plist + 0x93);
@@ -3932,6 +4085,12 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInsertActiveQueueTracks(
         // and 0x3b91c8 appends a second node for the same clone to the shuffle pool.
         auto* node = appendedQueueTail(firstTracks, oldLinearTail, guid);
         auto* shuffleNode = shuffled ? appendedQueueTail(shufflePool, oldPoolTail, guid) : nullptr;
+        if (node && node->value != track && insertedQueueTracks.insert(node->value).second) {
+            retainQueueObject(node->value);
+            modifiedQueue = plist;
+            const auto engine = *reinterpret_cast<const uintptr_t*>(base + g_matched_offsets->engine_ptr_off);
+            queueEngineOwner.store(engine + 0x25a8, std::memory_order_release);
+        }
         if (!node || node->value == track ||
             (shuffled && (!shuffleNode || shuffleNode->value != node->value))) {
             LOGE("Unexpected host append result; stopping after %d additions", added);
@@ -3944,6 +4103,13 @@ Java_io_github_neutronlyrichook_HookEntry_nativeInsertActiveQueueTracks(
     *unique = savedUnique;
     // Rebuild the host's GUID index from the final subgroup/node pairs and refresh
     // track indices. The source subgroup retains all of its original nodes.
-    if (added) reinterpret_cast<PlaylistFn>(base + 0x3b94c0)(active);
+    if (added) {
+        walkQueueAlbumTree(base, plist, [&](uintptr_t, void* album) {
+            if (album && !previousAlbums.count(album) && insertedAlbumGroups.insert(album).second) {
+                retainQueueObject(album);
+            }
+        });
+        reinterpret_cast<PlaylistFn>(base + 0x3b94c0)(active);
+    }
     return added;
 }

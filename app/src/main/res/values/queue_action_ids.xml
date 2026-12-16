@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="action_queue_play_later" type="id" />
+    <item name="action_queue_append_album" type="id" />
+    <item name="action_queue_play_album_later" type="id" />
+</resources>

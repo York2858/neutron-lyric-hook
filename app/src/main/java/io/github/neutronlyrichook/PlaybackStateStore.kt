@@ -1885,6 +1885,15 @@ object PlaybackStateStore {
     }
 
     fun addToActiveQueue(context: Context, playLater: Boolean, loadGuids: () -> List<Long>) {
+        addToActiveQueue(context, playLater, onResult = { _, _ -> }, loadGuids = loadGuids)
+    }
+
+    internal fun addToActiveQueue(
+        context: Context,
+        playLater: Boolean,
+        onResult: (added: Int, requested: Int) -> Unit,
+        loadGuids: () -> List<Long>
+    ) {
         val appContext = context.applicationContext
         queueExecutor.execute {
             val container = HookEntry.getLiveActiveContainer()
@@ -1925,6 +1934,7 @@ object PlaybackStateStore {
                 }
             }
             mainHandler.post {
+                onResult(added, guids.size)
                 val message = when {
                     added == -1 -> "此版本的中子播放器暂不支持加入队列"
                     added == -2 -> "请先播放一首歌曲，建立播放队列"
@@ -1932,6 +1942,7 @@ object PlaybackStateStore {
                     added == -3 -> "播放队列已切换，请重试"
                     added == 0 -> "无法加入播放队列"
                     added < guids.size -> "已加入 ${added} 首，${guids.size - added} 首未加入"
+                    playLater && added > 1 -> "已将 ${added} 首歌曲加入稍后播放"
                     playLater -> "已加入稍后播放"
                     else -> "已将 ${added} 首歌曲加入队列"
                 }

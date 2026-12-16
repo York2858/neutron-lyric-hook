@@ -1,0 +1,41 @@
+{
+  "source_return": [
+    {"restart": true},
+    {"checkpoint": "关闭随机和循环。从曲库选择 13 首的本地 Fearless 专辑，播放曲目 Fearless。核对专辑详情和继续播放各 13 首。"},
+    {"expect": {"state": "PLAYING", "contains": "Fearless"}},
+    {"capture": "fearless_original"},
+    {"checkpoint": "依次把 WINDY SUMMER 和 Kamihitoe 加入稍后播放。打开继续播放，核对共 15 首且两首外部歌曲依次紧跟 Fearless。"},
+    {"capture": "fearless_with_additions"},
+    {"checkpoint": "从曲库播放 Eu Vou Torcer，核对继续播放只有 1 首。"},
+    {"expect": {"state": "PLAYING", "contains": "Eu Vou Torcer"}},
+    {"capture": "other_source"},
+    {"checkpoint": "同一进程内从曲库重开本地 Fearless，确认详情和继续播放均为 13 首且无两首外部歌曲，播放首曲 Fearless。"},
+    {"capture": "fearless_reopened"},
+    {"checkpoint": "将 Fearless 拖到最后几秒，等待自然切歌。"},
+    {"expect": {"state": "PLAYING", "contains": "Fifteen", "timeout": 20}},
+    {"capture": "fearless_natural_next"},
+    {"checkpoint": "开启随机和全部循环，再核对一次 13→15→1→13、重开后无外部曲目及真实自然切歌。用整张专辑追加重复切换流程，再验证原专辑自带的同 GUID 曲目仍在。"},
+    {"capture": "fearless_other_modes"}
+  ],
+  "tap_inserted": [
+    {"checkpoint": "在干净的本地 Fearless 队列中依次加入 WINDY SUMMER 和 Kamihitoe。打开继续播放，核对两首外部歌曲都在，且顺序正确。"},
+    {"capture": "before_tapping_inserted"},
+    {"checkpoint": "直接点继续播放里的 WINDY SUMMER，核对 Kamihitoe 和原有待播仍在队列。"},
+    {"expect": {"state": "PLAYING", "contains": "WINDY SUMMER"}},
+    {"capture": "after_tapping_inserted"},
+    {"checkpoint": "将 WINDY SUMMER 拖到末尾，等待自然切歌。"},
+    {"expect": {"state": "PLAYING", "contains": "Kamihitoe", "timeout": 20}},
+    {"capture": "inserted_natural_next"}
+  ],
+  "paused": [
+    {"checkpoint": "在本地曲目播放到中段时暂停，回到歌词浮层，确认已暂停。"},
+    {"expect": {"state": "PAUSED"}},
+    {"capture": "paused_before_insert"},
+    {"checkpoint": "添加一首稍后曲目，追加一张多曲目专辑。保持暂停。"},
+    {"expect": {"state": "PAUSED", "same_as": "paused_before_insert", "position_tolerance_ms": 1000}},
+    {"capture": "paused_after_insert"},
+    {"key": 126},
+    {"expect": {"state": "PLAYING", "same_as": "paused_before_insert", "position_tolerance_ms": 3000}},
+    {"capture": "resumed"}
+  ]
+}
