@@ -1,9 +1,10 @@
 package io.github.neutronlyrichook
 
 internal object PlaylistRoot {
-    const val PINNED = 4
+    const val PINNED = 5
     const val ALL = "playlist:all"
     const val CHART = "playlist:most-played"
+    const val MEMORIES = "playlist:music-memories"
     private const val FOLDERS = "TOP:8,ITR:0,POS:0|"
 
     private val folderNames = setOf("所有文件夹", "全部文件夹", "All Folders", "All folders")
@@ -12,6 +13,7 @@ internal object PlaylistRoot {
     fun iconName(item: LibraryBrowseItem): String? {
         if (!item.isGroup) return null
         return when {
+            item.browsePath == MEMORIES -> "ic_playlist_chart"
             item.browsePath == ALL || item.containerType == 6 -> "ic_playlist_all_songs"
             item.browsePath == CHART || item.containerType == 27 -> "ic_playlist_chart"
             item.containerType == 19 -> "ic_playlist_recently_added"
@@ -44,6 +46,7 @@ internal object PlaylistRoot {
         } ?: groups.firstOrNull { it.browsePath.startsWith(FOLDERS) && it.containerGuid == 0L }
         val recent = groups.firstOrNull { it.containerType == 19 }
         return buildList {
+            add(LibraryBrowseItem(true, "音乐回忆", browsePath = MEMORIES))
             add(LibraryBrowseItem(true, "所有歌曲", browsePath = ALL, containerType = 6))
             add(folders?.copy(title = "所有文件夹")
                 ?: LibraryBrowseItem(true, "所有文件夹", browsePath = FOLDERS))

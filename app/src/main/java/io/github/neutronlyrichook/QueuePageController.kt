@@ -43,6 +43,8 @@ internal class QueuePageController(
     private val coverAccent: () -> Int,
     private val verticalInsets: () -> Pair<Int, Int>,
     private val dismissOtherPopup: () -> Unit,
+    private val openMusicMemories: () -> Unit,
+    private val openAllSongsSearch: () -> Unit,
     private val observeTouch: (MotionEvent) -> Unit
 ) {
     private val density = activity.resources.displayMetrics.density
@@ -264,8 +266,9 @@ internal class QueuePageController(
         val (repeatPill, repeatIcon) = makeModePill("nowplaying_repeat") {
             PlaybackStateStore.cycleRepeatMode()
         }
+        // Third pill keeps the `nowplaying_autoplay` icon but now opens the global all-songs search page.
         val (autoPlayPill, autoPlayIcon) = makeModePill("nowplaying_autoplay") {
-            PlaybackStateStore.cycleRepeatMode()
+            openAllSongsSearch()
         }
         queueShufflePill = shufflePill
         queueShuffleIcon = shuffleIcon
@@ -667,6 +670,7 @@ internal class QueuePageController(
     fun dismissActionSheet(): Boolean = actionSheet.dismiss()
 
     private fun showGroupActions(group: LibraryBrowseItem): Boolean {
+        if (group.browsePath == PlaylistRoot.MEMORIES) return false
         val key = ChartBindingScope.forGroup(activeQueueTab, group).takeIf {
             isBrowseToolTab(activeQueueTab) && activeQueueTab != QueueTab.MOST_PLAYED &&
                 it != ChartBindingScope.GLOBAL_KEY
@@ -1580,6 +1584,12 @@ internal class QueuePageController(
         clearManualFocus()
         when (row) {
             is QueueDisplayRow.GroupRow -> {
+                if (row.item.browsePath == PlaylistRoot.MEMORIES) {
+                    dismissBrowseSortPopup()
+                    closeBrowseSearch(clearQuery = true, render = true)
+                    openMusicMemories()
+                    return
+                }
                 bpmFilter = null
                 dismissBrowseSortPopup()
                 closeBrowseSearch(clearQuery = true, render = false)
@@ -1743,7 +1753,7 @@ internal class QueuePageController(
         )
         updateModePill(queueShufflePill, queueShuffleIcon, snapshot.shuffleEnabled, onBg)
         updateModePill(queueRepeatPill, queueRepeatIcon, repeatActive, onBg)
-        updateModePill(queueAutoPlayPill, queueAutoPlayIcon, repeatActive, onBg)
+        updateModePill(queueAutoPlayPill, queueAutoPlayIcon, false, onBg)
     }
 
     private fun updateModePill(pill: FrameLayout, icon: HalcyonVectorIconView, active: Boolean, onBg: Int) {

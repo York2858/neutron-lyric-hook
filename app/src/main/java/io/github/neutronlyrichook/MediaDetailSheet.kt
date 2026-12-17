@@ -24,19 +24,29 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
+import android.widget.BaseAdapter
 import android.widget.FrameLayout
+import android.widget.GridView
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.time.YearMonth
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import kotlin.random.Random
 
 internal sealed class MediaDetailRoute {
+    data class Memories(
+        val month: YearMonth = YearMonth.now(),
+        val category: MemoryCategory? = null,
+    ) : MediaDetailRoute()
+
     data class Album(
         val albumGuid: Long,
         val albumName: String,
@@ -93,8 +103,17 @@ internal class MediaDetailSheet(
     }
 
     private val routeStack = ArrayDeque<MediaDetailRoute>()
-    private var released = false
-    private var loadGeneration = 0L
+    private val memoryCoverExecutor = Executors.newFixedThreadPool(2) { task ->
+        Thread(task, "NLH-MemoryCover").apply { isDaemon = true }
+    }
+
+    private val memoryArtistCovers = object : android.util.LruCache<Pair<String, Int>, Bitmap>(4 * 1024 * 1024) {
+        override fun sizeOf(key: Pair<String, Int>, value: Bitmap): Int = value.byteCount
+    }
+
+    @Volatile private var released = false
+    @Volatile private var loadGeneration = 0L
+    private var memoryList: LinearLayout? = null
 
     private var palette = MediaDetailPalette.Default
     private var currentAlbumData: AlbumDetailData? = null
@@ -105,6 +124,7 @@ internal class MediaDetailSheet(
     private var cachedArtistPalette: HalcyonPalette? = null
 
     private var choicePopup: LibraryChoicePopup? = null
+    private var memoryYearMenu: View? = null
     private var bottomSheetOverlay: FrameLayout? = null
     private val trackRowBinders = ArrayList<() -> Unit>()
 
@@ -330,6 +350,10 @@ internal class MediaDetailSheet(
     }
 
     fun handleBack(): Boolean {
+        if (memoryYearMenu != null) {
+            dismissMemoryYearMenu()
+            return true
+        }
         if (actionSheet.dismiss()) return true
         if (bottomSheetOverlay != null) {
             dismissBottomSheet()
@@ -372,12 +396,14 @@ internal class MediaDetailSheet(
         if (released) return
         released = true
         loadGeneration++
+        dismissMemoryYearMenu()
         dismissBottomSheet(animate = false)
         choicePopup?.dismiss()
         choicePopup = null
         backdropView.setPlaybackActive(active = false, playing = false)
         backdropView.release()
         executor.shutdownNow()
+        memoryCoverExecutor.shutdownNow()
         root.animate().cancel()
         root.animate()
             .alpha(0f)
@@ -394,12 +420,14 @@ internal class MediaDetailSheet(
         if (released) return
         released = true
         loadGeneration++
+        dismissMemoryYearMenu()
         dismissBottomSheet(animate = false)
         choicePopup?.dismiss()
         choicePopup = null
         backdropView.setPlaybackActive(active = false, playing = false)
         backdropView.release()
         executor.shutdownNow()
+        memoryCoverExecutor.shutdownNow()
         root.animate().cancel()
         hostRoot.removeView(root)
     }
@@ -415,11 +443,16 @@ internal class MediaDetailSheet(
     private fun loadCurrentRoute() {
         val route = routeStack.peek() ?: return
         val gen = ++loadGeneration
+        bodyContainer.setPadding(0, 0, 0, 0)
+        dismissMemoryYearMenu()
         dismissBottomSheet(animate = false)
         currentAlbumData = null
         currentArtistData = null
         currentHeroBitmap = null
         trackRowBinders.clear()
+        memoryList?.let(root::removeView)
+        memoryList = null
+        scrollView.visibility = View.VISIBLE
         scrollView.scrollTo(0, 0)
         updateScrollCollapse(0)
 
@@ -432,6 +465,14 @@ internal class MediaDetailSheet(
             }
         }
         when (route) {
+            is MediaDetailRoute.Memories -> {
+                backdropView.setContent(null, HalcyonPalette.Default, resetFlowFrames = false)
+                applyPalette(MediaDetailPalette.Default)
+                updateScrollCollapse(0)
+                topBarTitleView.text = route.category?.label ?: "音乐回忆"
+                topBarRightBtn.visibility = View.INVISIBLE
+                topBarRightBtn.setOnClickListener(null)
+            }
             is MediaDetailRoute.Album -> {
                 heroTextBox.gravity = Gravity.CENTER_HORIZONTAL
                 heroTextBox.setPadding(dp(24), dp(12), dp(24), dp(12))
@@ -513,10 +554,25 @@ internal class MediaDetailSheet(
             }
         }
 
+        if (route is MediaDetailRoute.Memories) {
+            bodyContainer.setPadding(0, verticalInsets().first + dp(54), 0, 0)
+        }
         bodyContainer.addView(makeStatusText("正在读取曲库..."))
 
         executor.execute {
             when (route) {
+                is MediaDetailRoute.Memories -> {
+                    val data = runCatching { MusicMemories.load(activity, route.month) }
+                    handler.post {
+                        if (released || gen != loadGeneration) return@post
+                        bodyContainer.removeAllViews()
+                        bodyContainer.setPadding(0, 0, 0, 0)
+                        data.onSuccess { renderMemories(route, it) }.onFailure {
+                            bodyContainer.setPadding(0, verticalInsets().first + dp(54), 0, 0)
+                            bodyContainer.addView(makeStatusText("暂时无法读取播放记录"))
+                        }
+                    }
+                }
                 is MediaDetailRoute.Album -> {
                     val data = MediaDetailRepository.loadAlbumDetail(
                         activity, route.albumGuid, route.albumName, route.artistName, route.currentTrackGuid
@@ -653,6 +709,14 @@ internal class MediaDetailSheet(
         topBarTitleView.alpha = 0f
         topBar.setBackgroundColor(Color.TRANSPARENT)
         val route = routeStack.peek()
+        if (route is MediaDetailRoute.Memories) {
+            topBarTitleView.alpha = 1f
+            if (scrollY > 0) {
+                val opacity = (scrollY / dp(48).toFloat()).coerceIn(0f, 1f) * 0.92f
+                topBar.setBackgroundColor(HalcyonPalette.withAlpha(palette.background, opacity))
+            }
+            return
+        }
         if (route is MediaDetailRoute.ArtistRanking || route is MediaDetailRoute.ArtistReleaseGrid) {
             return
         }
@@ -1190,14 +1254,9 @@ internal class MediaDetailSheet(
         }
     }
 
-    private fun makeArtistReleaseShelf(albums: List<DetailAlbumSummary>, artistName: String): View {
-        val cardWidth = dp(148)
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(20), 0, dp(20), dp(4))
-        }
-        albums.forEachIndexed { idx, album ->
-            val card = makeArtistReleaseCard(
+    private fun makeArtistReleaseShelf(albums: List<DetailAlbumSummary>, artistName: String): View =
+        makeReleaseShelf(albums) { album, cardWidth ->
+            makeArtistReleaseCard(
                 album = album,
                 cardSizePx = cardWidth,
                 onClick = {
@@ -1212,10 +1271,28 @@ internal class MediaDetailSheet(
                 },
                 onLongClick = { showArtistAlbumMoreMenu(album, artistName) }
             )
+        }
+
+    private fun <T> makeReleaseShelf(items: List<T>, makeCard: (T, Int) -> View): View =
+        makeHorizontalShelf(items, dp(148), dp(12), makeCard)
+
+    private fun <T> makeHorizontalShelf(
+        items: List<T>,
+        itemWidth: Int,
+        gap: Int,
+        makeItem: (T, Int) -> View,
+    ): HorizontalScrollView {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(20), 0, dp(20), dp(4))
+        }
+        items.forEachIndexed { index, item ->
+            val child = makeItem(item, itemWidth)
+            val height = child.layoutParams?.height ?: ViewGroup.LayoutParams.WRAP_CONTENT
             row.addView(
-                card,
-                LinearLayout.LayoutParams(cardWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    if (idx > 0) marginStart = dp(12)
+                child,
+                LinearLayout.LayoutParams(itemWidth, height).apply {
+                    if (index > 0) marginStart = gap
                 }
             )
         }
@@ -1223,6 +1300,401 @@ internal class MediaDetailSheet(
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             addView(row, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun renderMemories(route: MediaDetailRoute.Memories, data: MusicMemoryMonth) {
+        val insetTop = verticalInsets().first
+        val category = route.category
+        if (category != null) {
+            renderMemoryList(route.month, category, data.rankings.getValue(category))
+            return
+        }
+        val now = YearMonth.now()
+        var shown = route
+        var monthData = data
+        var request = 0L
+        val controls = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, insetTop + dp(58), 0, 0)
+        }
+        val content = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val year = memoryText("", 16f, true).apply {
+            gravity = Gravity.CENTER
+            minimumHeight = dp(44)
+        }
+        controls.addView(year, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply {
+            gravity = Gravity.END
+            marginEnd = dp(20)
+        })
+        var months: HorizontalScrollView? = null
+        var monthsYear: Int? = null
+        lateinit var updateMonths: () -> Unit
+
+        fun select(month: YearMonth) {
+            val requestId = ++request
+            if (month == shown.month) return
+            val generation = loadGeneration
+            executor.execute {
+                val result = runCatching { MusicMemories.load(activity, month) }
+                handler.post {
+                    if (released || generation != loadGeneration || requestId != request ||
+                        routeStack.peek() != shown || content.parent != bodyContainer
+                    ) return@post
+                    result.onSuccess { fresh ->
+                        val yearChanged = month.year != shown.month.year
+                        shown = shown.copy(month = month)
+                        monthData = fresh
+                        routeStack.pop()
+                        routeStack.push(shown)
+                        loadGeneration++
+                        year.text = "${shown.month.year} 年 ▾"
+                        if (yearChanged) {
+                            // Rebuild only the month strip when the available months change.
+                            monthsYear = null
+                        }
+                        updateMonths()
+                        renderMemoryRankings(content, shown, fresh)
+                    }.onFailure {
+                        Toast.makeText(activity, "暂时无法读取播放记录", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
+        fun selectCurrentYear(anchor: View) {
+            val years = now.year downTo minOf(monthData.firstMonth.year, now.year)
+            val entries = years.map { candidate ->
+                BrowseSortPopup.Entry("$candidate 年", selected = candidate == shown.month.year) {
+                    dismissMemoryYearMenu()
+                    val lastMonth = if (candidate == now.year) now.monthValue else 12
+                    select(YearMonth.of(candidate, minOf(shown.month.monthValue, lastMonth)))
+                }
+            }
+            val (top, bottom) = verticalInsets()
+            memoryYearMenu = BrowseSortPopup.show(
+                activity, assets, root, anchor, top, bottom, entries,
+                PathInterpolator(0.32f, 0.68f, 0.20f, 1.0f), ::dismissMemoryYearMenu,
+                backgroundColor = PopupColors.BACKGROUND or 0xFF000000.toInt()
+            )
+        }
+
+        updateMonths = {
+            val month = shown.month
+            if (monthsYear != month.year) {
+                months?.let(controls::removeView)
+                val monthCount = if (month.year == now.year) now.monthValue else 12
+                val strip = makeHorizontalShelf((1..monthCount).toList(), dp(57), dp(5)) { number, _ ->
+                    memoryText("$number 月", 15f).apply {
+                        gravity = Gravity.CENTER
+                        minimumHeight = dp(44)
+                        setOnClickListener { select(YearMonth.of(month.year, number)) }
+                    }
+                }
+                months = strip
+                monthsYear = month.year
+                controls.addView(strip)
+                strip.post { strip.scrollTo(dp(62) * (month.monthValue - 4).coerceAtLeast(0), 0) }
+            }
+            val row = months?.getChildAt(0) as? LinearLayout
+            if (row != null) {
+                for (index in 0 until row.childCount) {
+                    val item = row.getChildAt(index) as TextView
+                    val selected = index + 1 == month.monthValue
+                    item.isSelected = selected
+                    item.typeface = if (selected) assets.sfSemibold else assets.sfRegular
+                    item.background = if (selected) GradientDrawable().apply {
+                        cornerRadius = dpF(14f)
+                        setColor(palette.surfaceTintStrong)
+                    } else null
+                }
+            }
+        }
+        year.text = "${shown.month.year} 年 ▾"
+        year.setOnClickListener(::selectCurrentYear)
+        updateMonths()
+        bodyContainer.addView(controls)
+        bodyContainer.addView(content)
+        renderMemoryRankings(content, shown, data)
+    }
+
+    private fun renderMemoryRankings(
+        content: LinearLayout,
+        route: MediaDetailRoute.Memories,
+        data: MusicMemoryMonth,
+    ) {
+        content.removeAllViews()
+        content.addView(memoryText("${route.month.monthValue} 月累计听歌时长", 15f).apply {
+            setTextColor(palette.secondaryInk)
+            setPadding(dp(20), dp(25), dp(20), dp(5))
+        })
+        content.addView(memoryText(memoryDuration(data.total), 32f, true).apply {
+            setPadding(dp(20), 0, dp(20), dp(16))
+        })
+        if (data.total == 0L) {
+            content.addView(makeStatusText("这个月还没有听歌记录"))
+            return
+        }
+        MemoryCategory.entries.forEach { section ->
+            val ranks = data.rankings.getValue(section)
+            if (ranks.isEmpty()) return@forEach
+            content.addView(makeCatalogSectionHeader(section.label, showChevron = true) {
+                pushRoute(route.copy(category = section))
+            })
+            val top = ranks.take(10).mapIndexed { index, rank -> index + 1 to rank }
+            val shelf = if (section == MemoryCategory.SONG) {
+                val width = (activity.resources.displayMetrics.widthPixels - dp(52)).coerceIn(dp(210), dp(418))
+                makeHorizontalShelf(top.chunked(3), width, dp(14)) { column, _ ->
+                    LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        column.forEach { (index, rank) -> addView(makeMemoryRow(section, rank, index)) }
+                    }
+                }
+            } else {
+                makeReleaseShelf(top) { (index, rank), side -> makeMemoryCard(section, rank, index, side) }
+            }
+            content.addView(shelf)
+        }
+    }
+
+    private fun dismissMemoryYearMenu() {
+        memoryYearMenu?.let(root::removeView)
+        memoryYearMenu = null
+    }
+
+    fun refreshMemoryLayout() {
+        if (routeStack.peek() is MediaDetailRoute.Memories) loadCurrentRoute()
+    }
+
+    private class MemoryCell(val bind: (MemoryRank, Int) -> Unit)
+    private class MemoryCoverRequest {
+        @Volatile var superseded = false
+    }
+
+    private fun renderMemoryList(month: YearMonth, category: MemoryCategory, ranks: List<MemoryRank>) {
+        scrollView.visibility = View.GONE
+        val (insetTop, insetBottom) = verticalInsets()
+        val dm = activity.resources.displayMetrics
+        val columns = if (dm.widthPixels > dm.heightPixels) 3 else 2
+        val side = (dm.widthPixels - dp(40) - dp(12) * (columns - 1)) / columns
+        val rankAdapter = object : BaseAdapter() {
+            override fun getCount() = ranks.size
+            override fun getItem(position: Int) = ranks[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = convertView ?: if (category == MemoryCategory.SONG) {
+                    createMemoryRow(category)
+                } else {
+                    createMemoryCard(category, side)
+                }
+                (view.tag as MemoryCell).bind(getItem(position), position + 1)
+                return view.apply {
+                    layoutParams = android.widget.AbsListView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        if (category == MemoryCategory.SONG) dp(63) else side
+                    )
+                }
+            }
+        }
+        val ranksView = if (category == MemoryCategory.SONG) {
+            ListView(activity).apply {
+                divider = null
+                adapter = rankAdapter
+            }
+        } else {
+            GridView(activity).apply {
+                numColumns = columns
+                horizontalSpacing = dp(12)
+                verticalSpacing = dp(12)
+                adapter = rankAdapter
+            }
+        }
+        ranksView.clipToPadding = false
+        ranksView.overScrollMode = View.OVER_SCROLL_NEVER
+        ranksView.isVerticalScrollBarEnabled = false
+        ranksView.setPadding(dp(20), 0, dp(20), insetBottom + dp(18))
+        val panel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(memoryText("${month.year} 年 ${month.monthValue} 月", 15f).apply {
+                setPadding(dp(20), dp(12), dp(20), dp(8))
+            })
+            if (ranks.isEmpty()) {
+                addView(makeStatusText("这个月还没有听歌记录"))
+            } else {
+                addView(ranksView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            }
+        }
+        memoryList = panel
+        root.addView(panel, root.indexOfChild(topBar), FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ).apply { topMargin = insetTop + dp(54) })
+    }
+
+    private fun makeMemoryCard(category: MemoryCategory, rank: MemoryRank, index: Int, side: Int): View =
+        createMemoryCard(category, side).apply { (tag as MemoryCell).bind(rank, index) }
+
+    private fun createMemoryCard(category: MemoryCategory, side: Int): FrameLayout {
+        val (frame, image, badge) = createMemoryCover(side)
+        val name = memoryCaption("", 14f, true)
+        val subtitle = memoryCaption("", 12f)
+        val duration = memoryCaption("", 12f)
+        frame.addView(View(activity).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(Color.TRANSPARENT, 0xED000000.toInt())
+            )
+        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (side * 0.52f).toInt(), Gravity.BOTTOM))
+        frame.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            minimumHeight = (side * 0.4f).toInt()
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            addView(name)
+            addView(subtitle, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(2) })
+            addView(duration, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(2) })
+        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        frame.tag = MemoryCell { rank, index ->
+            name.text = rank.name
+            subtitle.text = rank.subtitle
+            subtitle.visibility = if (rank.subtitle.isBlank()) View.GONE else View.VISIBLE
+            duration.text = memoryDuration(rank.duration)
+            badge.text = index.toString()
+            bindMemoryCover(image, category, rank, side)
+            frame.setOnClickListener { openMemoryEntry(category, rank) }
+        }
+        return frame
+    }
+
+    private fun createMemoryCover(side: Int): Triple<FrameLayout, ImageView, TextView> {
+        val frame = FrameLayout(activity).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(palette.surfaceTintStrong)
+            }
+            clipToOutline = true
+            minimumHeight = side
+            layoutParams = LinearLayout.LayoutParams(side, side)
+        }
+        val image = makeRoundedThumb(side, dpF(8f))
+        frame.addView(image, FrameLayout.LayoutParams(-1, -1))
+        val badge = memoryText("", 17f, true).apply {
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            minWidth = dp(29)
+            minimumHeight = minWidth
+            setTextColor(Color.WHITE)
+            setPadding(dp(4), dp(1), dp(4), dp(1))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(20f)
+                setColor(0xB7000000.toInt())
+            }
+        }
+        frame.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT).apply {
+            topMargin = dp(8)
+            leftMargin = topMargin
+        })
+        return Triple(frame, image, badge)
+    }
+
+    private fun bindMemoryCover(image: ImageView, category: MemoryCategory, rank: MemoryRank, side: Int) {
+        (image.tag as? MemoryCoverRequest)?.superseded = true
+        if (released) return
+        val gen = loadGeneration
+        val request = MemoryCoverRequest()
+        image.tag = request
+        val track = rank.track
+        val cached = if (track.guid != 0L) QueueCoverRepository.getCachedCoverThumbnail(track.guid) else null
+        val artistKey = rank.name to side
+        val known = if (category == MemoryCategory.ARTIST) memoryArtistCovers.get(artistKey) else cached
+        image.setImageBitmap(known)
+        if (known != null) return
+        memoryCoverExecutor.execute {
+            if (released || gen != loadGeneration || request.superseded) return@execute
+            val photo = if (category == MemoryCategory.ARTIST) ArtistCoverIndex.findCoverPath(rank.name) else null
+            val bitmap = photo?.let { QueueCoverRepository.decodeSampledFile(it, side) }
+                ?: cached ?: QueueCoverRepository.loadCoverThumbnail(track, side)
+            if (bitmap != null && category == MemoryCategory.ARTIST) memoryArtistCovers.put(artistKey, bitmap)
+            handler.post {
+                if (!released && gen == loadGeneration && !request.superseded) image.setImageBitmap(bitmap)
+            }
+        }
+    }
+
+    private fun makeMemoryRow(category: MemoryCategory, rank: MemoryRank, index: Int): View =
+        createMemoryRow(category).apply { (tag as MemoryCell).bind(rank, index) }
+
+    private fun createMemoryRow(category: MemoryCategory): View = LinearLayout(activity).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(63)
+        val number = memoryText("", 12f).apply { gravity = Gravity.CENTER }
+        val side = dp(46)
+        addView(number, LinearLayout.LayoutParams(dp(28), side))
+        val image = makeRoundedThumb(side, dpF(8f))
+        addView(image)
+        val name = memoryText("", 15f, true)
+        val subtitle = memoryText("", 12f).apply { setTextColor(palette.secondaryInk) }
+        addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, dp(8), 0)
+            addView(name)
+            addView(subtitle)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val duration = memoryText("", 12f).apply { setTextColor(palette.secondaryInk) }
+        addView(duration)
+        tag = MemoryCell { rank, index ->
+            number.text = index.toString()
+            name.text = rank.name
+            subtitle.text = rank.subtitle
+            subtitle.visibility = if (rank.subtitle.isBlank()) View.GONE else View.VISIBLE
+            duration.text = memoryDuration(rank.duration)
+            bindMemoryCover(image, category, rank, side)
+            setOnClickListener { openMemoryEntry(category, rank) }
+        }
+    }
+
+    private fun openMemoryEntry(category: MemoryCategory, rank: MemoryRank) {
+        when (category) {
+            MemoryCategory.ARTIST -> openArtistFromName(rank.name, rank.track.guid)
+            MemoryCategory.ALBUM -> pushRoute(MediaDetailRoute.Album(rank.albumGuid, rank.name, rank.subtitle, rank.track.guid))
+            MemoryCategory.SONG -> {
+                val track = rank.track
+                val mediaId = track.mediaId ?: if (rank.inLibrary) TrackCatalog.buildTrackMediaId(0L, 6, track.guid, 0L) else null
+                if (mediaId == null) {
+                    Toast.makeText(activity, "这首歌已不在当前曲库", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                PlaybackStateStore.playLibraryTrack(
+                    LibraryBrowseItem(false, track.title, playMediaId = mediaId, guid = track.guid, filePath = track.filePath),
+                    null
+                )
+            }
+        }
+    }
+
+    private fun memoryText(value: String, size: Float, bold: Boolean = false): TextView = TextView(activity).apply {
+        text = value
+        gravity = Gravity.CENTER_VERTICAL
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+        setTextColor(palette.primaryInk)
+        typeface = if (bold) assets.sfSemibold else assets.sfRegular
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun memoryCaption(value: String, size: Float, bold: Boolean = false): TextView =
+        memoryText(value, size, bold).apply {
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setTextColor(Color.WHITE)
+        }
+
+    private fun memoryDuration(duration: Long): String {
+        val seconds = duration / 1_000
+        val minutes = seconds / 60
+        return when {
+            minutes >= 60 -> "${minutes / 60} 小时 ${minutes % 60} 分 ${seconds % 60} 秒"
+            minutes > 0 -> "$minutes 分 ${seconds % 60} 秒"
+            seconds == 0L && duration > 0L -> "不到 1 秒"
+            else -> "$seconds 秒"
         }
     }
 

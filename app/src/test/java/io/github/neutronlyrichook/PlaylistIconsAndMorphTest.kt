@@ -38,10 +38,12 @@ class PlaylistIconsAndMorphTest {
         )
 
         val built = PlaylistRoot.build(listOf(folders, recent, userPlaylist, userFolder))
-        assertEquals("ic_playlist_all_songs", PlaylistRoot.iconName(built[0]))
-        assertEquals("ic_playlist_all_folders", PlaylistRoot.iconName(built[1]))
-        assertEquals("ic_playlist_chart", PlaylistRoot.iconName(built[2]))
-        assertEquals("ic_playlist_recently_added", PlaylistRoot.iconName(built[3]))
+        assertEquals(PlaylistRoot.MEMORIES, built[0].browsePath)
+        assertEquals("ic_playlist_chart", PlaylistRoot.iconName(built[0]))
+        assertEquals("ic_playlist_all_songs", PlaylistRoot.iconName(built[1]))
+        assertEquals("ic_playlist_all_folders", PlaylistRoot.iconName(built[2]))
+        assertEquals("ic_playlist_chart", PlaylistRoot.iconName(built[3]))
+        assertEquals("ic_playlist_recently_added", PlaylistRoot.iconName(built[4]))
         assertNull(PlaylistRoot.iconName(userPlaylist))
         assertNull(PlaylistRoot.iconName(userFolder))
         assertNull(
@@ -54,10 +56,12 @@ class PlaylistIconsAndMorphTest {
     @Test
     fun playlistRootIconMatchesFallbackAllFoldersItem() {
         val built = PlaylistRoot.build(emptyList())
-        assertEquals("ic_playlist_all_songs", PlaylistRoot.iconName(built[0]))
-        assertEquals("ic_playlist_all_folders", PlaylistRoot.iconName(built[1]))
-        assertEquals("ic_playlist_chart", PlaylistRoot.iconName(built[2]))
-        assertEquals("ic_playlist_recently_added", PlaylistRoot.iconName(built[3]))
+        assertEquals(PlaylistRoot.MEMORIES, built[0].browsePath)
+        assertEquals("ic_playlist_chart", PlaylistRoot.iconName(built[0]))
+        assertEquals("ic_playlist_all_songs", PlaylistRoot.iconName(built[1]))
+        assertEquals("ic_playlist_all_folders", PlaylistRoot.iconName(built[2]))
+        assertEquals("ic_playlist_chart", PlaylistRoot.iconName(built[3]))
+        assertEquals("ic_playlist_recently_added", PlaylistRoot.iconName(built[4]))
     }
 
     @Test

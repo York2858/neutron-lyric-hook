@@ -31,7 +31,8 @@ internal object BrowseSortPopup {
         insetBottom: Int,
         entries: List<Entry?>,
         interpolator: PathInterpolator,
-        dismissBrowseSortPopup: () -> Unit
+        dismissBrowseSortPopup: () -> Unit,
+        backgroundColor: Int = PopupColors.BACKGROUND
     ): View {
         val density = activity.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density + 0.5f).toInt()
@@ -48,7 +49,7 @@ internal object BrowseSortPopup {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(12f)
-                setColor(PopupColors.BACKGROUND)
+                setColor(backgroundColor)
             }
         }
         val listCol = LinearLayout(activity).apply {

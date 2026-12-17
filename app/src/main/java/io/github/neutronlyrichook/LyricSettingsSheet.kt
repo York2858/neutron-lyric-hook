@@ -291,6 +291,9 @@ class LyricSettingsSheet(
                 else "已关闭，不再自动移出「最近添加」中的已听歌曲"
             Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
         }
+        addArrow(library, "数据库备份与恢复", "中子与模块的本地 SQLite 库") {
+            PrivateDatabaseBackupUi.show(activity)
+        }
         addCard(library, "智能与曲库")
 
         val actions = createCard()
@@ -1319,65 +1322,16 @@ class LyricSettingsSheet(
             isClickable = true
             setOnClickListener { dismissModal() }
         }
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(12))
-            isClickable = true
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(18f)
-                setColor(PopupColors.BACKGROUND)
-                setStroke(dp(1), 0x24FFFFFF)
-            }
-        }
-        val titleTv = TextView(activity).apply {
-            text = title
-            typeface = assets.sfSemibold
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            setTextColor(PopupColors.PRIMARY)
-            setPadding(dp(6), 0, dp(6), dp(10))
-        }
-        card.addView(titleTv)
-
-        val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        if (message != null) {
-            listCol.addView(TextView(activity).apply {
-                text = message
-                typeface = assets.sfRegular
-                textSize = 14f
-                setTextColor(PopupColors.SECONDARY)
-                setLineSpacing(dpF(3f), 1f)
-                setPadding(dp(6), 0, dp(6), dp(10))
+        val card = SettingsChoicePanel(activity, assets, title, message).apply {
+            addOptions(options.map { option ->
+                row(option, option.equals(currentValue, ignoreCase = true)).apply {
+                    setOnClickListener {
+                        dismissModal()
+                        onSelect(option)
+                    }
+                }
             })
         }
-        for (opt in options) {
-            val active = opt.equals(currentValue, ignoreCase = true)
-            val row = TextView(activity).apply {
-                text = if (active) "✓  $opt" else opt
-                typeface = if (active) assets.sfSemibold else assets.sfRegular
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(if (active) PopupColors.PRIMARY else PopupColors.ACTION)
-                setPadding(dp(12), dp(11), dp(12), dp(11))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dpF(10f)
-                    setColor(if (active) 0x24267FF3 else 0x00000000)
-                }
-                setOnClickListener {
-                    dismissModal()
-                    onSelect(opt)
-                }
-            }
-            listCol.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
-        val maxListH = (activity.resources.displayMetrics.heightPixels * 0.52f).roundToInt()
-        val scroll = ScrollView(activity).apply {
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(listCol)
-        }
-        card.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            if (options.size > 8) height = maxListH
-        })
 
         val modalW = if (isLandscape) dp(420) else ViewGroup.LayoutParams.MATCH_PARENT
         overlay.addView(

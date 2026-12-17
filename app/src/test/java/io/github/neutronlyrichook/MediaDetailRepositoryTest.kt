@@ -283,6 +283,113 @@ class MediaDetailRepositoryTest {
     }
 
     @Test
+    fun picksAlbumGuidByArtistWhenAlbumNamesCollide() {
+        val candidates = listOf(1L to "Taylor Swift", 2L to "Adele")
+        assertEquals(1L, MediaDetailRepository.pickAlbumGuid("Taylor Swift", candidates))
+        assertEquals(2L, MediaDetailRepository.pickAlbumGuid("Adele", candidates))
+        assertEquals(0L, MediaDetailRepository.pickAlbumGuid("Queen", candidates))
+        // 专辑艺人缺失（合辑/多人合作）时按专辑内曲目的歌手匹配
+        val untagged = listOf(10L to "", 11L to "")
+        val trackArtists = mapOf(10L to listOf("Taylor Swift"), 11L to listOf("Adele"))
+        assertEquals(11L, MediaDetailRepository.pickAlbumGuid("Adele", untagged, trackArtists))
+        assertEquals(10L, MediaDetailRepository.pickAlbumGuid("Taylor Swift", untagged, trackArtists))
+        assertEquals(
+            11L,
+            MediaDetailRepository.pickAlbumGuid(
+                "Adele",
+                listOf(10L to "Taylor Swift / Adele", 11L to "Taylor Swift / Adele"),
+                mapOf(10L to listOf("Taylor Swift"), 11L to listOf("Adele"))
+            )
+        )
+        // 只有一张同名专辑时才允许仅按专辑名回退
+        assertEquals(7L, MediaDetailRepository.pickAlbumGuid("Anyone", listOf(7L to "Some Artist")))
+    }
+
+    @Test
+    fun albumPlayTotalsKeepSameNamedAlbumsByDifferentArtistsApart() {
+        val t1 = sampleTrack(1L, "T1", artist = "Taylor Swift", album = "1989", albumGuid = 0L, trackNr = 1, playCount = 5)
+        val t2 = sampleTrack(2L, "T2", artist = "Adele", album = "1989", albumGuid = 0L, trackNr = 2, playCount = 0)
+        val t3 = sampleTrack(3L, "T3", artist = "Taylor Swift", album = "1989", albumGuid = 0L, trackNr = 3, playCount = 0)
+        val ranked = MediaDetailRepository.rankArtistTracks(listOf(t1, t2, t3))
+        assertEquals(listOf("T1", "T3", "T2"), ranked.map { it.title })
+    }
+
+    @Test
+    fun picksOnlyRequestedArtistsAlbumFromMergedHostAlbumRow() {
+        val mergedGuid = 1503911571024573478L
+        val tuki1 = sampleTrack(1L, "純恋愛のインゴット", artist = "tuki.", album = "15", albumGuid = mergedGuid, trackNr = 1, albumArtist = "tuki.")
+        val tuki2 = sampleTrack(2L, "ひゅるりらぱっぱ", artist = "tuki.", album = "15", albumGuid = mergedGuid, trackNr = 2, albumArtist = "tuki.")
+        val fang = sampleTrack(3L, "好不容易", artist = "方大同", album = "15", albumGuid = mergedGuid, trackNr = 3, albumArtist = "方大同")
+        val all = listOf(tuki1, tuki2, fang)
+        assertEquals(listOf(1L, 2L), MediaDetailRepository.pickAlbumTrackGroup(all, "tuki.", 0L).map { it.guid })
+        assertEquals(listOf(3L), MediaDetailRepository.pickAlbumTrackGroup(all, "方大同", 0L).map { it.guid })
+        // 当前播放曲目优先
+        assertEquals(listOf(3L), MediaDetailRepository.pickAlbumTrackGroup(all, "tuki.", 3L).map { it.guid })
+        // 歌手缺失时保留原集合
+        assertEquals(3, MediaDetailRepository.pickAlbumTrackGroup(all, "", 0L).size)
+        // 合作歌曲的歌手串包含专辑艺人时仍能匹配
+        assertEquals(listOf(1L, 2L), MediaDetailRepository.pickAlbumTrackGroup(all, "tuki. & someone", 0L).map { it.guid })
+    }
+
+    @Test
+    fun keepsCompilationAlbumTogetherWhenAlbumArtistMatches() {
+        val guid = 99L
+        val a = sampleTrack(1L, "A", artist = "Artist A", album = "Now 100", albumGuid = guid, albumArtist = "Various Artists")
+        val b = sampleTrack(2L, "B", artist = "Artist B", album = "Now 100", albumGuid = guid, albumArtist = "Various Artists")
+        assertEquals(listOf(1L, 2L), MediaDetailRepository.pickAlbumTrackGroup(listOf(a, b), "Artist A", 0L).map { it.guid })
+    }
+
+    @Test
+    fun albumPlayTotalsSeparateSameGuidAlbumsByAlbumArtist() {
+        val t1 = sampleTrack(1L, "Zed", artist = "tuki.", album = "15", albumGuid = 100L, trackNr = 1, playCount = 1, albumArtist = "tuki.")
+        val t2 = sampleTrack(2L, "Alpha", artist = "方大同", album = "15", albumGuid = 100L, trackNr = 2, playCount = 1, albumArtist = "方大同")
+        val t3 = sampleTrack(3L, "Beta", artist = "tuki.", album = "15", albumGuid = 100L, trackNr = 3, playCount = 3, albumArtist = "tuki.")
+        val ranked = MediaDetailRepository.rankArtistTracks(listOf(t1, t2, t3))
+        assertEquals(listOf("Beta", "Zed", "Alpha"), ranked.map { it.title })
+    }
+
+    @Test
+    fun readsAlbumArtistAndYearFromLocalFileTags() {
+        val bytes = buildMp4WithTags(
+            mapOf(
+                "aART" to "tuki.",
+                "©alb" to "15",
+                "©day" to "2025-04-01"
+            )
+        )
+        withTempFile(".m4a", bytes) { file ->
+            val info = AlbumIdentity.resolve(guid = 1L, filePath = file.absolutePath, fallbackArtist = "tuki.")
+            assertEquals("tuki.", info.albumArtist)
+            assertEquals(2025, info.year)
+        }
+        val missing = AlbumIdentity.resolve(guid = 2L, filePath = "/no/such/file.m4a", fallbackArtist = "方大同")
+        assertEquals("方大同", missing.albumArtist)
+    }
+
+    private fun buildMp4WithTags(entries: Map<String, String>): ByteArray {
+        val ilstPayload = ByteArrayOutputStream()
+        for ((key, value) in entries) {
+            val dataPayload = ByteArrayOutputStream().apply {
+                write(intBe(1)) // UTF-8 data type
+                write(intBe(0)) // locale
+                write(value.toByteArray(StandardCharsets.UTF_8))
+            }.toByteArray()
+            ilstPayload.write(mp4Box(key, mp4Box("data", dataPayload)))
+        }
+        val ilstBox = mp4Box("ilst", ilstPayload.toByteArray())
+        val metaPayload = ByteArrayOutputStream().apply {
+            write(intBe(0)) // fullbox version + flags
+            write(ilstBox)
+        }.toByteArray()
+        val moovBox = mp4Box("moov", mp4Box("udta", mp4Box("meta", metaPayload)))
+        val ftypBox = mp4Box("ftyp", "M4A ".toByteArray(StandardCharsets.US_ASCII))
+        return ByteArrayOutputStream().apply {
+            write(ftypBox)
+            write(moovBox)
+        }.toByteArray()
+    }
+
+    @Test
     fun classifiesArtistReleasesIntoAlbumEpSingleAndCompilation() {
         assertEquals(
             DetailArtistReleaseCategory.SINGLE,
@@ -384,7 +491,8 @@ class MediaDetailRepositoryTest {
         discNr: Int = 1,
         durationMs: Long = 180_000L,
         fileTime: Long = 0L,
-        playCount: Int = 0
+        playCount: Int = 0,
+        albumArtist: String = ""
     ) = DetailTrack(
         guid = guid,
         title = title,
@@ -404,6 +512,7 @@ class MediaDetailRepositoryTest {
         playMediaId = "PGUID:10;PTYPE:5;EGUID:$guid!",
         containerType = 5,
         containerGuid = 10L,
-        playCount = playCount
+        playCount = playCount,
+        albumArtist = albumArtist
     )
 }

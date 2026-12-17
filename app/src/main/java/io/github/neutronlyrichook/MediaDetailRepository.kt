@@ -29,7 +29,9 @@ internal data class DetailTrack(
     val containerType: Int,
     val containerGuid: Long,
     val playCount: Int = 0,
-    val albumYear: String? = null
+    val albumYear: String? = null,
+    /** ALBUMARTIST tag resolved for tracks whose host album row mixes several artists. */
+    val albumArtist: String = ""
 ) {
     fun toBrowseItem(): LibraryBrowseItem = LibraryBrowseItem(
         isGroup = false,
@@ -200,7 +202,7 @@ internal data class MediaDetailPalette(
 }
 
 internal object MediaDetailRepository {
-    private val albumCommentCache = ConcurrentHashMap<Long, String>()
+    private val albumCommentCache = ConcurrentHashMap<String, String>()
     private val ARTIST_SPLIT_REGEX = Regex(
         """\s*(?:,|;|/|&|、|\s+[xX×]\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+)\s*""",
         RegexOption.IGNORE_CASE
@@ -356,9 +358,65 @@ internal object MediaDetailRepository {
         )
     }
 
-    private fun albumGroupKey(track: DetailTrack): String =
-        if (track.albumGuid != 0L) "g:${track.albumGuid}"
-        else "n:${track.album.trim().lowercase(Locale.ROOT)}"
+    internal fun albumGroupKey(track: DetailTrack): String =
+        AlbumIdentity.groupKey(track.albumGuid, track.album, track.albumArtist, track.artist)
+
+    /**
+     * Host album rows can mix several artists' same-named albums. For those rows only, read each
+     * file's ALBUMARTIST tag so tracks can be split back into their real albums.
+     */
+    internal fun populateAlbumArtistIdentities(tracks: List<DetailTrack>): List<DetailTrack> {
+        if (tracks.isEmpty()) return tracks
+        val artistsByAlbum = HashMap<Long, HashSet<String>>()
+        for (t in tracks) {
+            if (t.albumGuid != 0L) {
+                artistsByAlbum.getOrPut(t.albumGuid) { HashSet() }.add(AlbumIdentity.normalizeArtist(t.artist))
+            }
+        }
+        val mixedAlbums = artistsByAlbum.filterValues { it.size > 1 }.keys
+        if (mixedAlbums.isEmpty()) return tracks
+        return tracks.map { t ->
+            if (t.albumGuid !in mixedAlbums) return@map t
+            val info = AlbumIdentity.resolve(t.guid, t.filePath, t.artist)
+            t.copy(
+                albumArtist = info.albumArtist,
+                albumYear = if (info.year > 0) info.year.toString() else t.albumYear
+            )
+        }
+    }
+
+    /**
+     * Narrows the tracks of one host album row to the album that belongs to [requestedArtist] or
+     * [currentTrackGuid]. Returns every track when the row already is a single album.
+     */
+    internal fun pickAlbumTrackGroup(
+        tracks: List<DetailTrack>,
+        requestedArtist: String,
+        currentTrackGuid: Long
+    ): List<DetailTrack> {
+        if (tracks.size <= 1) return tracks
+        val groups = LinkedHashMap<String, MutableList<DetailTrack>>()
+        for (t in tracks) {
+            groups.getOrPut(albumGroupKey(t)) { ArrayList() }.add(t)
+        }
+        if (groups.size <= 1) return tracks
+        if (currentTrackGuid != 0L) {
+            groups.values.firstOrNull { list -> list.any { it.guid == currentTrackGuid } }?.let { return it }
+        }
+        val targetKeys = artistIdentityKeys(requestedArtist)
+        if (targetKeys.isNotEmpty()) {
+            val byAlbumArtist = groups.values.filter { list ->
+                val albumArtist = list.first().albumArtist.trim().ifEmpty { list.first().artist }
+                artistIdentityKeys(albumArtist).any { it in targetKeys }
+            }
+            if (byAlbumArtist.size == 1) return byAlbumArtist.first()
+            val byTrackArtist = groups.values.filter { list ->
+                list.any { t -> artistIdentityKeys(t.artist).any { it in targetKeys } }
+            }
+            if (byTrackArtist.size == 1) return byTrackArtist.first()
+        }
+        return tracks
+    }
 
     internal fun parseReleaseYearNumber(raw: String?): Int {
         val header = formatAlbumHeaderYear(raw) ?: return 0
@@ -392,19 +450,16 @@ internal object MediaDetailRepository {
         ) {
             return DetailArtistReleaseCategory.EP
         }
-        val isVaArtist = isVariousArtists ||
-            artistLower == "various artists" ||
-            artistLower == "various" ||
-            artistLower == "v.a." ||
-            artistLower == "va" ||
-            artistLower == "群星" ||
-            artistLower == "合辑" ||
-            artistLower == "合集"
+        val isVaArtist = isVariousArtists || artistLower in VARIOUS_ARTIST_NAMES
         if (isVaArtist || COMPILATION_KEYWORDS.any { it in normalized }) {
             return DetailArtistReleaseCategory.COMPILATION
         }
         return DetailArtistReleaseCategory.ALBUM
     }
+
+    private val VARIOUS_ARTIST_NAMES = setOf(
+        "various artists", "various", "v.a.", "va", "群星", "合辑", "合集"
+    )
 
     private val COMPILATION_KEYWORDS = listOf(
         "精选", "精選", "合集", "合辑", "合輯", "金曲", "全记录", "全紀錄",
@@ -438,7 +493,7 @@ internal object MediaDetailRepository {
                 val albumArtistId = meta?.artistId ?: 0L
                 val albumRawDate = meta?.rawDate
 
-                val tracks = queryAlbumTracks(
+                val hostAlbumTracks = queryAlbumTracks(
                     db = db,
                     albumGuid = resolvedGuid,
                     containerType = 5,
@@ -451,7 +506,15 @@ internal object MediaDetailRepository {
                     playCounts = playCounts,
                     albumMeta = albumMeta
                 )
-                val resolvedArtistName = artists[albumArtistId]?.takeIf { it.isNotBlank() }
+                // Neutron keys albums by title only, so one host album row may contain several
+                // artists' same-named albums. Keep only the album the requested track/artist belongs to.
+                val tracks = pickAlbumTrackGroup(
+                    populateAlbumArtistIdentities(hostAlbumTracks),
+                    requestedArtist = artistName,
+                    currentTrackGuid = currentTrackGuid
+                )
+                val resolvedArtistName = tracks.firstOrNull()?.albumArtist?.takeIf { it.isNotBlank() }
+                    ?: artists[albumArtistId]?.takeIf { it.isNotBlank() }
                     ?: artistName.takeIf { it.isNotBlank() }
                     ?: tracks.firstOrNull { it.artist.isNotBlank() }?.artist.orEmpty()
 
@@ -478,7 +541,8 @@ internal object MediaDetailRepository {
                     tracks = tracks,
                     relatedArtists = related.toList(),
                     genre = topGenre,
-                    year = albumRawDate,
+                    year = tracks.firstNotNullOfOrNull { it.albumYear?.takeIf(String::isNotBlank) }
+                        ?: albumRawDate,
                     totalDurationMs = totalDuration,
                     qualitySummary = qualityBadge.summary,
                     qualityLabel = qualityBadge.label,
@@ -612,22 +676,47 @@ internal object MediaDetailRepository {
                         trackMap[guid] = track
                     }
                 }
-                val tracks = trackMap.values.toList()
-                val rankedTracks = rankArtistTracks(tracks)
-                val grouped = LinkedHashMap<Long, MutableList<DetailTrack>>()
-                for (t in tracks) {
-                    if (t.albumGuid != 0L && t.album.isNotBlank()) {
-                        grouped.getOrPut(t.albumGuid) { ArrayList() }.add(t)
+                val hostTracks = trackMap.values.toList()
+                val identifiedTracks = populateAlbumArtistIdentities(hostTracks)
+                val pageKeys = artistIdentityKeys(targetName)
+                fun matchesPageArtist(t: DetailTrack): Boolean =
+                    t.artistGuid in matchedArtistIds ||
+                        artistIdentityKeys(t.artist).any { it in pageKeys }
+                fun isPageAlbum(albTracks: List<DetailTrack>): Boolean {
+                    if (albTracks.any(::matchesPageArtist)) return true
+                    val first = albTracks.firstOrNull() ?: return false
+                    val tagArtist = first.albumArtist.trim()
+                    val albumArtist = tagArtist.ifEmpty {
+                        artists[albumMeta[first.albumGuid]?.artistId ?: 0L].orEmpty()
                     }
+                    return albumArtist.isNotBlank() && artistIdentityKeys(albumArtist).any { it in pageKeys }
                 }
-                val albumSummaries = grouped.map { (albGuid, albTracks) ->
+                // Split host album rows that mixed several artists' same-named albums, and keep
+                // only the album groups that actually belong to the artist being viewed.
+                val allGroups = LinkedHashMap<String, MutableList<DetailTrack>>()
+                for (t in identifiedTracks) {
+                    if (t.albumGuid == 0L || t.album.isBlank()) continue
+                    allGroups.getOrPut(albumGroupKey(t)) { ArrayList() }.add(t)
+                }
+                val keptGroups = allGroups.filterValues(::isPageAlbum)
+                val keptKeys = keptGroups.keys
+                val tracks = identifiedTracks.filter { t ->
+                    if (t.albumGuid == 0L || t.album.isBlank()) matchesPageArtist(t)
+                    else albumGroupKey(t) in keptKeys
+                }
+                val rankedTracks = rankArtistTracks(tracks)
+                val albumSummaries = keptGroups.map { (_, albTracks) ->
+                    val albGuid = albTracks.first().albumGuid
                     val coverTrack = albTracks.firstOrNull { !isPan115SourcePath(it.filePath) }
                         ?: albTracks.firstOrNull { it.guid != 0L && Pan115Runtime.getCachedCoverFile(it.guid)?.exists() == true }
                         ?: albTracks.first()
                     val meta = albumMeta[albGuid]
                     val albArtistId = meta?.artistId ?: 0L
-                    val albArtistName = artists[albArtistId].orEmpty()
-                    val isVa = albArtistId != 0L && albArtistId in vaArtistGuids
+                    val resolvedAlbumArtist = albTracks.firstNotNullOfOrNull {
+                        it.albumArtist.trim().takeIf(String::isNotEmpty)
+                    } ?: artists[albArtistId].orEmpty()
+                    val isVa = (albArtistId != 0L && albArtistId in vaArtistGuids) ||
+                        resolvedAlbumArtist.lowercase(Locale.ROOT) in VARIOUS_ARTIST_NAMES
                     val albumName = albTracks.first().album
                     DetailAlbumSummary(
                         albumGuid = albGuid,
@@ -639,9 +728,10 @@ internal object MediaDetailRepository {
                         coverFilePath = coverTrack.filePath,
                         coverArtPath = coverTrack.coverPath,
                         latestFileTime = albTracks.maxOfOrNull { it.fileTime } ?: 0L,
-                        year = meta?.rawDate,
+                        year = albTracks.firstNotNullOfOrNull { it.albumYear?.takeIf(String::isNotBlank) }
+                            ?: meta?.rawDate,
                         totalPlayCount = albTracks.sumOf { it.playCount.coerceAtLeast(0) },
-                        releaseCategory = classifyReleaseCategory(albumName, albArtistName, isVa)
+                        releaseCategory = classifyReleaseCategory(albumName, resolvedAlbumArtist, isVa)
                     )
                 }.sortedWith(
                     compareByDescending<DetailAlbumSummary> { parseReleaseYearNumber(it.year) }
@@ -678,23 +768,83 @@ internal object MediaDetailRepository {
         val cleanAlbum = albumName.trim()
         if (cleanAlbum.isEmpty()) return 0L
         val cleanArtist = artistName.trim()
-        if (cleanArtist.isNotEmpty()) {
-            val matchedWithArtist = db.rawQuery(
-                """
-                SELECT a.guid
-                FROM plist_album a
-                LEFT JOIN plist_artist ar ON a.artist = ar.guid
-                WHERE LOWER(TRIM(a.name)) = LOWER(?) AND LOWER(TRIM(COALESCE(ar.name, ''))) = LOWER(?)
-                LIMIT 1
-                """.trimIndent(),
-                arrayOf(cleanAlbum, cleanArtist)
-            ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
-            if (matchedWithArtist != 0L) return matchedWithArtist
-        }
-        return db.rawQuery(
-            "SELECT guid FROM plist_album WHERE LOWER(TRIM(name)) = LOWER(?) LIMIT 1",
+        val candidates = ArrayList<Pair<Long, String>>()
+        db.rawQuery(
+            """
+            SELECT a.guid, COALESCE(ar.name, '')
+            FROM plist_album a
+            LEFT JOIN plist_artist ar ON a.artist = ar.guid
+            WHERE LOWER(TRIM(a.name)) = LOWER(?)
+            """.trimIndent(),
             arrayOf(cleanAlbum)
-        ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+        ).use { c ->
+            while (c.moveToNext()) {
+                val guid = c.getLong(0)
+                if (guid != 0L) candidates.add(guid to c.getString(1).orEmpty())
+            }
+        }
+        if (candidates.isEmpty()) return 0L
+        if (cleanArtist.isEmpty()) return candidates.singleOrNull()?.first ?: 0L
+        val trackArtists = HashMap<Long, MutableList<String>>()
+        for ((guid, _) in candidates) {
+            db.rawQuery(
+                """
+                SELECT DISTINCT COALESCE(ar.name, '')
+                FROM plist_music_details m
+                LEFT JOIN plist_artist ar ON ar.guid = m.artist
+                WHERE m.album = ?
+                """.trimIndent(),
+                arrayOf(guid.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(0).orEmpty()
+                    if (name.isNotBlank()) trackArtists.getOrPut(guid) { ArrayList() }.add(name)
+                }
+            }
+        }
+        return pickAlbumGuid(cleanArtist, candidates, trackArtists)
+    }
+
+    /**
+     * Picks the album GUID for [artistName] among albums sharing one title.
+     * Album titles repeat across artists, so a name-only fallback is only used when the title is
+     * unambiguous; with several same-named albums an artist mismatch must not merge them.
+     */
+    internal fun pickAlbumGuid(
+        artistName: String,
+        candidates: List<Pair<Long, String>>,
+        trackArtistsByAlbum: Map<Long, List<String>> = emptyMap()
+    ): Long {
+        if (candidates.isEmpty()) return 0L
+        val targetKeys = artistIdentityKeys(artistName)
+        if (targetKeys.isEmpty()) return candidates.singleOrNull()?.first ?: 0L
+        fun matchesArtist(raw: String): Boolean = artistIdentityKeys(raw).any { it in targetKeys }
+        val byAlbumArtist = candidates.filter { matchesArtist(it.second) }
+        if (byAlbumArtist.size == 1) return byAlbumArtist.first().first
+        if (byAlbumArtist.size > 1) {
+            val narrowed = byAlbumArtist.filter { (guid, _) ->
+                trackArtistsByAlbum[guid].orEmpty().any(::matchesArtist)
+            }
+            return narrowed.singleOrNull()?.first ?: 0L
+        }
+        val byTrackArtist = candidates.filter { (guid, _) ->
+            trackArtistsByAlbum[guid].orEmpty().any(::matchesArtist)
+        }
+        if (byTrackArtist.size == 1) return byTrackArtist.first().first
+        if (byTrackArtist.size > 1) return 0L
+        // 同名专辑只有一张时仍可回退到专辑名；多张同名专辑不再猜测。
+        return candidates.singleOrNull()?.first ?: 0L
+    }
+
+    internal fun artistIdentityKeys(raw: String): Set<String> {
+        val keys = LinkedHashSet<String>()
+        val full = raw.trim().lowercase(Locale.ROOT)
+        if (full.isNotEmpty()) keys.add(full)
+        for (part in splitArtistNames(raw)) {
+            val key = part.trim().lowercase(Locale.ROOT)
+            if (key.isNotEmpty()) keys.add(key)
+        }
+        return keys
     }
 
     private fun queryAlbumTracks(
@@ -855,11 +1005,15 @@ internal object MediaDetailRepository {
         return out
     }
 
+    private fun albumCommentCacheKey(albumGuid: Long, tracks: List<DetailTrack>): String {
+        val identity = tracks.firstOrNull()?.let(::albumGroupKey).orEmpty()
+        return "$albumGuid\u0000$identity"
+    }
+
     fun resolveAlbumCommentLocalOrCached(albumGuid: Long, tracks: List<DetailTrack>): String? {
-        if (albumGuid != 0L) {
-            albumCommentCache[albumGuid]?.let { cached ->
-                if (cached.isNotEmpty()) return cached
-            }
+        val cacheKey = albumCommentCacheKey(albumGuid, tracks)
+        albumCommentCache[cacheKey]?.let { cached ->
+            if (cached.isNotEmpty()) return cached
         }
         var checkedLocal = 0
         for (t in tracks) {
@@ -869,14 +1023,14 @@ internal object MediaDetailRepository {
                 val file = File(path)
                 val comment = EmbeddedLyricsReader.readEmbeddedComment(file)
                 if (!comment.isNullOrBlank()) {
-                    if (albumGuid != 0L) albumCommentCache[albumGuid] = comment
+                    albumCommentCache[cacheKey] = comment
                     return comment
                 }
             }
             if (t.guid != 0L && isPan115SourcePath(path)) {
                 val cached115 = Pan115Runtime.getCachedComment(t.guid)
                 if (!cached115.isNullOrBlank()) {
-                    if (albumGuid != 0L) albumCommentCache[albumGuid] = cached115
+                    albumCommentCache[cacheKey] = cached115
                     return cached115
                 }
             }
@@ -885,14 +1039,13 @@ internal object MediaDetailRepository {
     }
 
     fun fetchAlbumCommentRemote(albumGuid: Long, tracks: List<DetailTrack>): String? {
-        if (albumGuid != 0L) {
-            albumCommentCache[albumGuid]?.takeIf { it.isNotEmpty() }?.let { return it }
-        }
+        val cacheKey = albumCommentCacheKey(albumGuid, tracks)
+        albumCommentCache[cacheKey]?.takeIf { it.isNotEmpty() }?.let { return it }
         val candidates = tracks.filter { it.guid != 0L && isPan115SourcePath(it.filePath) }.take(2)
         for (track in candidates) {
             val fetched = Pan115Runtime.fetchComment(track.guid)?.takeIf { it.isNotBlank() }
             if (fetched != null) {
-                if (albumGuid != 0L) albumCommentCache[albumGuid] = fetched
+                albumCommentCache[cacheKey] = fetched
                 return fetched
             }
         }

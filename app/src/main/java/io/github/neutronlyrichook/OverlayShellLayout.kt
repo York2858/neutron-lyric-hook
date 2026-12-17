@@ -11,7 +11,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.min
 
-internal enum class NowPlayingPage { COVER, LYRICS, SEARCH, QUEUE }
+internal enum class NowPlayingPage { COVER, LYRICS, SEARCH, COMMENTS, QUEUE }
 
 internal class OverlayShellLayout(
     private val activity: Activity,
@@ -173,11 +173,11 @@ internal class OverlayShellLayout(
         }.apply {
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
-        val btnFooterSearch = makeIconButton("ic_nowplaying_search", 28f, 28f) {
-            if (actions.currentPage == NowPlayingPage.SEARCH) {
+        val btnFooterComments = makeIconButton("ic_nowplaying_comment", 28f, 28f) {
+            if (actions.currentPage == NowPlayingPage.COMMENTS) {
                 actions.openPage(NowPlayingPage.COVER)
             } else {
-                actions.openPage(NowPlayingPage.SEARCH)
+                actions.openPage(NowPlayingPage.COMMENTS)
             }
         }.apply {
             setPadding(dp(16), dp(16), dp(16), dp(16))
@@ -192,7 +192,7 @@ internal class OverlayShellLayout(
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         footerRow.addView(btnFooterLyrics, LinearLayout.LayoutParams(dp(60), dp(60)).apply { marginEnd = dp(43) })
-        footerRow.addView(btnFooterSearch, LinearLayout.LayoutParams(dp(60), dp(60)))
+        footerRow.addView(btnFooterComments, LinearLayout.LayoutParams(dp(60), dp(60)))
         footerRow.addView(btnFooterQueue, LinearLayout.LayoutParams(dp(60), dp(60)).apply { marginStart = dp(43) })
         controlsBody.addView(footerRow)
         chromeBox.addView(controlsBody)
@@ -343,7 +343,7 @@ internal class OverlayShellLayout(
             btnPlayPause = btnPlayPause,
             btnNext = btnNext,
             footerLyricsBtn = btnFooterLyrics,
-            footerSearchBtn = btnFooterSearch,
+            footerCommentsBtn = btnFooterComments,
             footerQueueBtn = btnFooterQueue
         )
     }
@@ -501,11 +501,11 @@ internal class OverlayShellLayout(
                 actions.openPage(NowPlayingPage.LYRICS)
             }
         }
-        val btnFooterSearch = makeIconButton("ic_nowplaying_search", 28f, 28f) {
-            if (actions.currentPage == NowPlayingPage.SEARCH) {
+        val btnFooterComments = makeIconButton("ic_nowplaying_comment", 28f, 28f) {
+            if (actions.currentPage == NowPlayingPage.COMMENTS) {
                 actions.openPage(NowPlayingPage.COVER)
             } else {
-                actions.openPage(NowPlayingPage.SEARCH)
+                actions.openPage(NowPlayingPage.COMMENTS)
             }
         }
         val btnFooterQueue = makeIconButton("ic_nowplaying_queue", 28f, 28f) {
@@ -516,7 +516,7 @@ internal class OverlayShellLayout(
             }
         }
         footerRow.addView(btnFooterLyrics, LinearLayout.LayoutParams(0, dp(58), 1f))
-        footerRow.addView(btnFooterSearch, LinearLayout.LayoutParams(0, dp(58), 1f))
+        footerRow.addView(btnFooterComments, LinearLayout.LayoutParams(0, dp(58), 1f))
         footerRow.addView(btnFooterQueue, LinearLayout.LayoutParams(0, dp(58), 1f))
         leftCol.addView(footerRow)
 
@@ -573,7 +573,7 @@ internal class OverlayShellLayout(
             btnPlayPause = btnPlayPause,
             btnNext = btnNext,
             footerLyricsBtn = btnFooterLyrics,
-            footerSearchBtn = btnFooterSearch,
+            footerCommentsBtn = btnFooterComments,
             footerQueueBtn = btnFooterQueue
         )
     }
@@ -699,7 +699,7 @@ internal class OverlayShellViews(
     val btnPlayPause: HalcyonVectorIconView,
     val btnNext: HalcyonVectorIconView,
     val footerLyricsBtn: HalcyonVectorIconView,
-    val footerSearchBtn: HalcyonVectorIconView,
+    val footerCommentsBtn: HalcyonVectorIconView,
     val footerQueueBtn: HalcyonVectorIconView
 )
 

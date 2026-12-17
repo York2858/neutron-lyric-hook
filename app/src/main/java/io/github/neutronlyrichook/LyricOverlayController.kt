@@ -100,14 +100,17 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private val emptyStateView: TextView
     private val adapter = LyricAdapter(activity, assets, displaySettings, ::clearManualScrollLock) { trackOffsetMs }
 
-    // Apple Music Queue & Library Browser page + Global All-Songs Search page
+    // Apple Music Queue & Library Browser page + Global All-Songs Search page + Comments page
     private val queuePage: QueuePageController
     private val queueContainer: LinearLayout get() = queuePage.view
     private val searchPage: AllSongsSearchController
     private val searchContainer: LinearLayout get() = searchPage.view
+    private val commentsPage: SongCommentsController
+    private val commentsContainer: LinearLayout get() = commentsPage.view
     private var currentPage: NowPlayingPage = NowPlayingPage.LYRICS
     private val isQueuePage: Boolean get() = currentPage == NowPlayingPage.QUEUE
     private val isSearchPage: Boolean get() = currentPage == NowPlayingPage.SEARCH
+    private val isCommentsPage: Boolean get() = currentPage == NowPlayingPage.COMMENTS
     private val isLyricsPage: Boolean get() = currentPage == NowPlayingPage.LYRICS
     private var portraitControlsBodyHeightPx = 0
     private var portraitCompactCoverPx = 0
@@ -172,7 +175,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var portraitChromeVisible = true
     private var portraitChromeGeneration = 0
     private val chromeAutoHideRunnable = Runnable {
-        if (!lyricOffsetSeekMode && !isLandscapeMode && isLyricsPage && dialog.isShowing && settingsSheet == null && translatePopup == null && previewSeekFraction == null) {
+        if (!lyricOffsetSeekMode && !isLandscapeMode && (isLyricsPage || isCommentsPage) && dialog.isShowing &&
+            settingsSheet == null && translatePopup == null && previewSeekFraction == null &&
+            !(isCommentsPage && commentsPage.isSheetShowing)
+        ) {
             setPortraitChromeVisible(false, animate = true)
         }
     }
@@ -260,7 +266,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                             downAccumPx = 0f
                             if (!portraitChromeVisible) {
                                 revealPortraitChrome()
-                            } else if (isLyricsPage) {
+                            } else if (isLyricsPage || isCommentsPage) {
                                 scheduleChromeAutoHide()
                             }
                         }
@@ -287,6 +293,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private val lyricChromeSwipeTracker = PortraitChromeSwipeTracker(isQueue = false)
     private val searchChromeSwipeTracker = PortraitChromeSwipeTracker(isQueue = false)
+    private val commentsChromeSwipeTracker = PortraitChromeSwipeTracker(isQueue = false)
     private val queueChromeSwipeTracker = PortraitChromeSwipeTracker(isQueue = true)
 
     private var insetLeft = 0
@@ -598,6 +605,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             coverAccent = { albumPalette.accent },
             verticalInsets = { insetTop to insetBottom },
             dismissOtherPopup = ::dismissTranslatePopup,
+            openMusicMemories = ::openMusicMemories,
+            openAllSongsSearch = { setActivePage(NowPlayingPage.SEARCH, animate = true) },
             observeTouch = queueChromeSwipeTracker::onTouch
         )
         searchPage = AllSongsSearchController(
@@ -612,6 +621,18 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             observeTouch = searchChromeSwipeTracker::onTouch,
             dismissOtherPopup = ::dismissTranslatePopup
         )
+        commentsPage = SongCommentsController(
+            activity = activity,
+            assets = assets,
+            handler = handler,
+            rootView = rootView,
+            snapshotProvider = { currentSnapshot },
+            isActive = { isCommentsPage && dialog.isShowing },
+            contentColor = { activePalette.onBackground },
+            bottomInset = { insetBottom },
+            observeTouch = commentsChromeSwipeTracker::onTouch,
+            dismissOtherPopup = ::dismissTranslatePopup
+        )
 
         portraitCompactCoverPx = dp(60)
         contentHost = FrameLayout(activity).apply {
@@ -623,6 +644,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             )
             addView(lyricContainer)
             addView(searchContainer)
+            addView(commentsContainer)
             addView(queueContainer)
         }
 
@@ -660,6 +682,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         updateCoverVideoActivity()
         dismissMenuSheet()
         mountOrientationShell(landscape)
+        mediaDetailSheet?.refreshMemoryLayout()
         applySnapshot(currentSnapshot, forceScroll = true)
     }
 
@@ -1184,7 +1207,10 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun scheduleChromeAutoHide() {
         handler.removeCallbacks(chromeAutoHideRunnable)
-        if (!lyricOffsetSeekMode && !isLandscapeMode && isLyricsPage && dialog.isShowing && settingsSheet == null && translatePopup == null && previewSeekFraction == null) {
+        if (!lyricOffsetSeekMode && !isLandscapeMode && (isLyricsPage || isCommentsPage) && dialog.isShowing &&
+            settingsSheet == null && translatePopup == null && previewSeekFraction == null &&
+            !(isCommentsPage && commentsPage.isSheetShowing)
+        ) {
             handler.postDelayed(chromeAutoHideRunnable, 4200L)
         }
     }
@@ -1193,6 +1219,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         if (isLandscapeMode) {
             lyricContainer.setBottomClearZone(0f, 16f, false)
             searchPage.feather.setBottomClearZone(0f, 16f, false)
+            commentsPage.feather.setBottomClearZone(0f, 16f, false)
             queuePage.feather.setBottomClearZone(0f, 16f, false)
             return
         }
@@ -1204,6 +1231,11 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             animate = animate
         )
         searchPage.feather.setBottomClearZone(
+            clearPx = clearPx,
+            featherDp = if (portraitChromeVisible) 34f else 16f,
+            animate = animate
+        )
+        commentsPage.feather.setBottomClearZone(
             clearPx = clearPx,
             featherDp = if (portraitChromeVisible) 34f else 16f,
             animate = animate
@@ -1273,6 +1305,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             detail.handleBack()
         } else if (isSearchPage && searchPage.dismissActionSheet()) {
             return
+        } else if (isCommentsPage && commentsPage.dismissOverlay()) {
+            return
         } else if (isQueuePage && queuePage.dismissActionSheet()) {
             return
         } else if (translatePopup != null) {
@@ -1287,6 +1321,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             searchPage.clearQuery(focusInput = false)
         } else if (isSearchPage) {
             setActivePage(NowPlayingPage.COVER, animate = true)
+        } else if (isCommentsPage) {
+            setActivePage(NowPlayingPage.COVER, animate = true)
         } else if (isQueuePage && queuePage.browseSearchVisible) {
             queuePage.closeBrowseSearch(clearQuery = true)
         } else if (isQueuePage && queuePage.popBrowseLevelIfPossible()) {
@@ -1296,6 +1332,28 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         } else {
             closeNeutronLyricsAndDismiss()
         }
+    }
+
+    private fun openMusicMemories() {
+        dismissTranslatePopup()
+        dismissMenuSheet()
+        artistPickerPopup?.dismiss()
+        artistPickerPopup = null
+        handler.removeCallbacks(chromeAutoHideRunnable)
+        mediaDetailSheet?.dismissImmediate()
+        mediaDetailSheet = MediaDetailSheet(
+            activity = activity,
+            assets = assets,
+            hostRoot = rootView,
+            initialRoute = MediaDetailRoute.Memories(),
+            verticalInsets = { insetTop to insetBottom },
+            fallbackCoverBitmap = { null },
+            onArtistFavoriteChanged = { queuePage.refreshFavoriteArtists() },
+            onDismissed = {
+                mediaDetailSheet = null
+                if (!isLandscapeMode && isLyricsPage) scheduleChromeAutoHide()
+            }
+        )
     }
 
     private fun showAlbumDetailSheet(album: String, artist: String) {
@@ -1701,6 +1759,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         dismissDialogOnly()
         backdropView.release()
         searchPage.release()
+        commentsPage.release()
         queuePage.release()
     }
 
@@ -1789,6 +1848,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         queuePage.dismissBrowseSortPopup()
         queuePage.suspendBrowsePage()
         searchPage.onPageHidden()
+        commentsPage.onPageHidden()
         artistPickerPopup?.dismiss()
         artistPickerPopup = null
         mediaDetailSheet?.dismissImmediate()
@@ -1956,6 +2016,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         NowPlayingPage.COVER -> null
         NowPlayingPage.LYRICS -> lyricContainer
         NowPlayingPage.SEARCH -> searchContainer
+        NowPlayingPage.COMMENTS -> commentsContainer
         NowPlayingPage.QUEUE -> queueContainer
     }
 
@@ -1972,6 +2033,9 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         if (page != NowPlayingPage.SEARCH) {
             searchPage.onPageHidden()
         }
+        if (page != NowPlayingPage.COMMENTS) {
+            commentsPage.onPageHidden()
+        }
         val prevPage = currentPage
         val stateChanged = prevPage != page
         currentPage = page
@@ -1987,7 +2051,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
                         handler.removeCallbacks(chromeAutoHideRunnable)
                         setPortraitChromeVisible(true, animate = stateChanged && animate)
                     }
-                    NowPlayingPage.LYRICS -> {
+                    NowPlayingPage.LYRICS, NowPlayingPage.COMMENTS -> {
                         setPortraitChromeVisible(true, animate = stateChanged && animate)
                         scheduleChromeAutoHide()
                     }
@@ -2018,6 +2082,8 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             queuePage.updateQueueModeButtons()
         } else if (page == NowPlayingPage.SEARCH) {
             searchPage.onPageShown(autoFocusInput = !fromOrientationChange)
+        } else if (page == NowPlayingPage.COMMENTS) {
+            commentsPage.onPageShown()
         }
 
         if (page == NowPlayingPage.COVER && !isLandscapeMode) {
@@ -2025,7 +2091,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         }
         updateSongHeaderMarqueeStates()
 
-        val allPages = listOf(lyricContainer, searchContainer, queueContainer)
+        val allPages = listOf(lyricContainer, searchContainer, commentsContainer, queueContainer)
         val targetView = pageContentView(page)
 
         if (!isLandscapeMode) {
@@ -2313,28 +2379,36 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             NowPlayingPage.COVER -> {
                 shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyrics", 28f, 28f)
                 shell.footerLyricsBtn.setTint(onBg, 0.65f)
-                shell.footerSearchBtn.setTint(onBg, 0.65f)
+                shell.footerCommentsBtn.setTint(onBg, 0.65f)
                 shell.footerQueueBtn.setDrawable("ic_nowplaying_queue", 28f, 28f)
                 shell.footerQueueBtn.setTint(onBg, 0.65f)
             }
             NowPlayingPage.SEARCH -> {
+                // Search-all-songs is opened from the queue pill; no footer button maps to it.
                 shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyrics", 28f, 28f)
                 shell.footerLyricsBtn.setTint(onBg, 0.72f)
-                shell.footerSearchBtn.setTint(onBg, 0.94f)
+                shell.footerCommentsBtn.setTint(onBg, 0.72f)
+                shell.footerQueueBtn.setDrawable("ic_nowplaying_queue", 28f, 28f)
+                shell.footerQueueBtn.setTint(onBg, 0.72f)
+            }
+            NowPlayingPage.COMMENTS -> {
+                shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyrics", 28f, 28f)
+                shell.footerLyricsBtn.setTint(onBg, 0.72f)
+                shell.footerCommentsBtn.setTint(onBg, 0.94f)
                 shell.footerQueueBtn.setDrawable("ic_nowplaying_queue", 28f, 28f)
                 shell.footerQueueBtn.setTint(onBg, 0.72f)
             }
             NowPlayingPage.QUEUE -> {
                 shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyrics", 28f, 28f)
                 shell.footerLyricsBtn.setTint(onBg, 0.72f)
-                shell.footerSearchBtn.setTint(onBg, 0.72f)
+                shell.footerCommentsBtn.setTint(onBg, 0.72f)
                 shell.footerQueueBtn.setDrawable("ic_nowplaying_queueon", 28f, 28f)
                 shell.footerQueueBtn.setTint(onBg, 0.94f)
             }
             NowPlayingPage.LYRICS -> {
                 shell.footerLyricsBtn.setDrawable("ic_nowplaying_lyricson", 28f, 28f)
                 shell.footerLyricsBtn.setTint(onBg, 0.94f)
-                shell.footerSearchBtn.setTint(onBg, 0.72f)
+                shell.footerCommentsBtn.setTint(onBg, 0.72f)
                 shell.footerQueueBtn.setDrawable("ic_nowplaying_queue", 28f, 28f)
                 shell.footerQueueBtn.setTint(onBg, 0.72f)
             }
@@ -2349,6 +2423,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun updateQueueListInsets() {
         searchPage.updateListInsets(isLandscapeMode, portraitControlsBodyHeightPx)
+        commentsPage.updateListInsets(isLandscapeMode, portraitControlsBodyHeightPx)
         queuePage.updateQueueListInsets(isLandscapeMode, portraitControlsBodyHeightPx)
     }
 
@@ -2373,6 +2448,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         shell.btnNext.setTint(onBg, 0.94f)
         updateFooterPageIcons(shell, onBg)
         searchPage.applyPalette(p)
+        commentsPage.applyPalette(p)
         queuePage.applyPalette(p)
 
         emptyStateView.setTextColor(HalcyonPalette.withAlpha(onBg, 0.45f))
@@ -2496,6 +2572,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         updateCornerActionStates()
         updateHeaderFavoriteState(shell, activePalette.onBackground)
         queuePage.updateQueueModeButtons()
+        commentsPage.onPlaybackChanged()
 
         if (trackChanged || shuffleChanged) {
             queuePage.onPlaybackChanged(trackChanged, shuffleChanged)

@@ -2,6 +2,7 @@ package io.github.neutronlyrichook
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -429,6 +430,24 @@ class HookEntry : IXposedHookLoadPackage {
         if (lpparam.packageName != TARGET_PKG) return
         XposedBridge.log("$TAG: Loaded in ${lpparam.packageName} (${lpparam.processName})")
 
+        if (lpparam.processName == TARGET_PKG) {
+            XposedHelpers.findAndHookMethod(
+                Application::class.java, "attach", Context::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val context = param.args[0] as? Context ?: return
+                        if (context.packageName != TARGET_PKG) return
+                        try {
+                            PrivateDatabaseBackup.applyAtColdStart(context)
+                        } catch (failure: Exception) {
+                            XposedBridge.log(failure)
+                            // A failed rollback must not let the native engine open a partial restore.
+                            param.throwable = failure
+                        }
+                    }
+                }
+            )
+        }
         hookService(lpparam.classLoader)
         hookCoreActivity(lpparam.classLoader)
         hookMediaSession()
@@ -1033,7 +1052,9 @@ class HookEntry : IXposedHookLoadPackage {
             val requestCode = param.args.getOrNull(0) as? Int ?: return
             val resultCode = param.args.getOrNull(1) as? Int ?: return
             val data = param.args.getOrNull(2) as? Intent
-            controllers[activity]?.onActivityResult(requestCode, resultCode, data)
+            if (!PrivateDatabaseBackupUi.onActivityResult(activity, requestCode, resultCode, data)) {
+                controllers[activity]?.onActivityResult(requestCode, resultCode, data)
+            }
         }
 
         val seen = HashSet<Method>()

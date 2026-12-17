@@ -131,12 +131,17 @@ object LyricoLauncher {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                 val activity = resolveLyricoActivity(appCtx, openIntent)
-                val fileBeforeEdit = if (forLyricsSearch) {
-                    val currentPaths = buildPathVariants(trackPath)
-                    resolved.path?.takeIf { path ->
-                        currentPaths.isEmpty() || buildPathVariants(path).any(currentPaths::contains)
-                    }?.let(PlaybackStateStore::readExternalLyricsFile)
-                } else null
+                // 编辑标签与歌词（标题点击 / 歌曲菜单）和占位搜索歌词两条入口都要记录编辑前的文件戳，
+                // 返回 Neutron 后只要文件被改写（例如新增内嵌歌词），就重载当前曲目并刷新歌词。
+                val currentPaths = buildPathVariants(trackPath)
+                val editPath = resolved.path?.takeIf { path ->
+                    currentPaths.isEmpty() || buildPathVariants(path).any(currentPaths::contains)
+                } ?: trackPath?.takeIf { it.isNotBlank() }
+                val fileBeforeEdit = editPath?.let(PlaybackStateStore::readExternalLyricsFile)
+                val isCurrentTrack = run {
+                    val current = PlaybackStateStore.snapshot
+                    guid != 0L && current.guid == guid
+                }
 
                 mainHandler.post {
                     if (forLyricsSearch) {
@@ -144,7 +149,7 @@ object LyricoLauncher {
                     }
                     if (!startResolvedLyrico(context, openIntent, activity)) {
                         showToast(context, "未找到支持所选音乐文件的 Lyrico，请先安装")
-                    } else if (forLyricsSearch) {
+                    } else if (forLyricsSearch || (isCurrentTrack && fileBeforeEdit != null)) {
                         PlaybackStateStore.markLyricsForRefreshAfterExternalEdit(guid, snapshot.title, fileBeforeEdit)
                     }
                 }

@@ -22,7 +22,6 @@ import java.util.concurrent.atomic.AtomicLong
 object PlaybackStateStore {
     private const val TAG = "NeutronLyricHook"
     private const val EXTERNAL_LYRICS_EDIT_TTL_MS = 10 * 60 * 1000L
-    private const val EXTERNAL_LYRICS_REOPEN_SEEK_DELAY_MS = 500L
 
     internal data class ExternalLyricsFile(val path: String, val size: Long, val modifiedAtMs: Long)
 
@@ -219,6 +218,7 @@ object PlaybackStateStore {
     fun detachService(service: Any) {
         if (serviceRef?.get() === service) {
             serviceRef = null
+            (service as? Context)?.let { MusicMemories.observe(it, null) }
             NeutronLyriconPublisher.disconnect()
         }
     }
@@ -346,6 +346,7 @@ object PlaybackStateStore {
                 lyrics = if (changed || (metaChanged && !isPan115)) ParsedLyrics.EMPTY else current.lyrics
             )
         }
+        (service as? Context)?.let { MusicMemories.observe(it, snapshot) }
         if (trackChanged || (liveRating >= 5) != previous.isFavorited) {
             mediaSession.syncMediaSessionFavoriteRating(force = trackChanged)
         }
@@ -501,15 +502,27 @@ object PlaybackStateStore {
             val generation = if (LyricResolver.isPlaceholderLyrics(current.lyrics)) ++lyricResolveGen else null
             Triple(edit, current, generation)
         }
-        edit.fileBeforeEdit?.let { before ->
-            lyricExecutor.execute {
-                val after = readExternalLyricsFile(before.path) ?: return@execute
-                if (after != before) mainHandler.post { reopenTrackAfterExternalLyricsEdit(edit) }
-            }
-        }
         if (generation != null) {
             resolveLyricsAsync(current.guid, current.title, current.artist, generation, onlyIfMissing = true)
         }
+        edit.fileBeforeEdit?.let { before ->
+            lyricExecutor.execute {
+                val after = readExternalLyricsFile(before.path) ?: return@execute
+                if (after != before) {
+                    mainHandler.post {
+                        reopenTrackAfterExternalLyricsEdit(edit)
+                        refreshLyricsAfterFileEdit(edit)
+                    }
+                }
+            }
+        }
+    }
+
+    /** 文件被外部编辑改写后强制重读歌词（不限于原先无歌词的情况），并覆盖之前 onlyIfMissing 的解析代次。 */
+    private fun refreshLyricsAfterFileEdit(edit: ExternalLyricsEdit) {
+        val current = snapshotForExternalLyricsEdit(edit) ?: return
+        val generation = synchronized(snapshotLock) { ++lyricResolveGen }
+        resolveLyricsAsync(current.guid, current.title, current.artist, generation, onlyIfMissing = false)
     }
 
     private fun snapshotForExternalLyricsEdit(edit: ExternalLyricsEdit): PlaybackSnapshot? = synchronized(snapshotLock) {
@@ -530,25 +543,139 @@ object PlaybackStateStore {
                 XposedBridge.log("$TAG: external lyrics edit could not reopen guid=${edit.guid}: playable media ID unavailable")
                 return
             }
-
-            val beforeReopen = snapshotForExternalLyricsEdit(edit) ?: return
-            if (serviceRef?.get() !== service) return
-            XposedHelpers.callStaticMethod(mpClass, "APPMlibTreeLeaf", mediaId, "play")
-            XposedBridge.log("$TAG: external lyrics edit reopened guid=${edit.guid} mediaId=$mediaId")
-            mainHandler.postDelayed({
-                try {
-                    if (serviceRef?.get() !== service || snapshotForExternalLyricsEdit(edit) == null) return@postDelayed
-                    seekTo(beforeReopen.positionMs)
-                    if (!beforeReopen.isPlaying && serviceRef?.get() === service && snapshotForExternalLyricsEdit(edit) != null) {
-                        // Send an explicit pause because the replay state may still be catching up.
-                        XposedHelpers.callStaticMethod(service.javaClass, "E", service, 0)
-                    }
-                } catch (t: Throwable) {
-                    XposedBridge.log("$TAG: external lyrics edit could not restore playback for guid=${edit.guid}: ${t.message}")
-                }
-            }, EXTERNAL_LYRICS_REOPEN_SEEK_DELAY_MS)
+            val targetGuid = current.guid
+            val targetTitle = current.title
+            val restorePositionMs = current.estimatedPositionMs(SystemClock.elapsedRealtime())
+            val wasPlaying = current.isPlaying
+            // 原地重写文件后，Neutron 仍在用旧解码器读旧偏移（表现为电流声），
+            // 对当前曲目重复 play 不会重新打开文件；这里自动执行「切到下一首再切回当前曲目」，
+            // 强制释放并重建解码器，最后恢复进度和播放状态。
+            try {
+                XposedHelpers.callStaticMethod(service.javaClass, "E", service, 2)
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: external lyrics edit reload away failed for guid=${edit.guid}: ${t.message}")
+                return
+            }
+            XposedBridge.log(
+                "$TAG: external lyrics edit reload away guid=${edit.guid} mediaId=$mediaId wasPlaying=$wasPlaying pos=$restorePositionMs"
+            )
+            pollReloadAway(service, mpClass, edit, mediaId, targetGuid, targetTitle, restorePositionMs, wasPlaying, 0)
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: external lyrics edit could not reopen guid=${edit.guid}: ${t.message}")
+        }
+    }
+
+    private fun trackMatches(s: PlaybackSnapshot, guid: Long, title: String): Boolean =
+        if (guid != 0L) s.guid == guid else s.title == title
+
+    private fun isSameEditRequest(edit: ExternalLyricsEdit): Boolean =
+        synchronized(snapshotLock) { edit.requestId == externalLyricsEditRequestId }
+
+    private fun pollReloadAway(
+        service: Any,
+        mpClass: Class<*>,
+        edit: ExternalLyricsEdit,
+        mediaId: String,
+        targetGuid: Long,
+        targetTitle: String,
+        restorePositionMs: Long,
+        wasPlaying: Boolean,
+        attempt: Int
+    ) {
+        if (serviceRef?.get() !== service || !isSameEditRequest(edit)) return
+        val current = snapshot
+        if (!trackMatches(current, targetGuid, targetTitle)) {
+            mainHandler.postDelayed({
+                playTrackAfterReloadAway(service, mpClass, edit, mediaId, targetGuid, targetTitle, restorePositionMs, wasPlaying)
+            }, 240L)
+            return
+        }
+        if (attempt >= 24) {
+            XposedBridge.log("$TAG: external lyrics edit reload away-timeout guid=${edit.guid}")
+            playTrackAfterReloadAway(service, mpClass, edit, mediaId, targetGuid, targetTitle, restorePositionMs, wasPlaying)
+            return
+        }
+        mainHandler.postDelayed({
+            pollReloadAway(service, mpClass, edit, mediaId, targetGuid, targetTitle, restorePositionMs, wasPlaying, attempt + 1)
+        }, 80L)
+    }
+
+    private fun playTrackAfterReloadAway(
+        service: Any,
+        mpClass: Class<*>,
+        edit: ExternalLyricsEdit,
+        mediaId: String,
+        targetGuid: Long,
+        targetTitle: String,
+        restorePositionMs: Long,
+        wasPlaying: Boolean
+    ) {
+        if (serviceRef?.get() !== service || !isSameEditRequest(edit)) return
+        try {
+            XposedHelpers.callStaticMethod(mpClass, "APPMlibTreeLeaf", mediaId, "play")
+            XposedBridge.log("$TAG: external lyrics edit reload back guid=${edit.guid} mediaId=$mediaId")
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: external lyrics edit could not reopen guid=${edit.guid}: ${t.message}")
+            return
+        }
+        pollReloadBack(service, edit, targetGuid, targetTitle, restorePositionMs, wasPlaying, 0)
+    }
+
+    private fun pollReloadBack(
+        service: Any,
+        edit: ExternalLyricsEdit,
+        targetGuid: Long,
+        targetTitle: String,
+        restorePositionMs: Long,
+        wasPlaying: Boolean,
+        attempt: Int
+    ) {
+        if (serviceRef?.get() !== service || !isSameEditRequest(edit)) return
+        val current = snapshot
+        if (trackMatches(current, targetGuid, targetTitle)) {
+            mainHandler.postDelayed({
+                restoreAfterReload(service, edit, targetGuid, targetTitle, restorePositionMs, wasPlaying)
+            }, 320L)
+            return
+        }
+        if (attempt >= 40) {
+            XposedBridge.log("$TAG: external lyrics edit reload back-timeout guid=${edit.guid}")
+            return
+        }
+        mainHandler.postDelayed({
+            pollReloadBack(service, edit, targetGuid, targetTitle, restorePositionMs, wasPlaying, attempt + 1)
+        }, 80L)
+    }
+
+    private fun restoreAfterReload(
+        service: Any,
+        edit: ExternalLyricsEdit,
+        targetGuid: Long,
+        targetTitle: String,
+        restorePositionMs: Long,
+        wasPlaying: Boolean
+    ) {
+        if (serviceRef?.get() !== service || !isSameEditRequest(edit)) return
+        val current = snapshot
+        if (!trackMatches(current, targetGuid, targetTitle)) {
+            XposedBridge.log("$TAG: external lyrics edit reload abandoned guid=${edit.guid} current=${current.guid}")
+            return
+        }
+        try {
+            seekTo(restorePositionMs)
+            if (wasPlaying) {
+                if (!snapshot.isPlaying) {
+                    runCatching { XposedHelpers.callStaticMethod(service.javaClass, "E", service, 1) }
+                }
+            } else {
+                // Send an explicit pause because the replay state may still be catching up.
+                XposedHelpers.callStaticMethod(service.javaClass, "E", service, 0)
+            }
+            XposedBridge.log(
+                "$TAG: external lyrics edit reload restored guid=${edit.guid} pos=$restorePositionMs playing=$wasPlaying"
+            )
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: external lyrics edit could not restore playback for guid=${edit.guid}: ${t.message}")
         }
     }
 
@@ -1200,7 +1327,10 @@ object PlaybackStateStore {
                 next.takeUnless { it == current }
             }
             val next = updated ?: return@post
-            if (next != previous) mediaSession.syncPan115Metadata(previous)
+            if (next != previous) {
+                (serviceRef?.get() as? Context)?.let { MusicMemories.observe(it, snapshot) }
+                mediaSession.syncPan115Metadata(previous)
+            }
             if (lyricsChanged) loadLyricsAsync(guid, next.title, next.artist)
             if (coverFile != null && next.albumArt == null) {
                 libraryExecutor.execute {

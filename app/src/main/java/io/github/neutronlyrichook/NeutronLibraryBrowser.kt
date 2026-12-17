@@ -5,6 +5,7 @@ import android.database.sqlite.SQLiteDatabase
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import java.lang.reflect.Field
+import java.util.Base64
 
 import io.github.neutronlyrichook.TrackCatalog.enrichTrackDetailsFromDb
 import io.github.neutronlyrichook.TrackCatalog.resolveDbFile
@@ -189,6 +190,11 @@ internal object NeutronLibraryBrowser {
             PlaylistRoot.ALL -> return BpmCatalog.browse(context, BpmCatalog.ALL, currentGuid)
             PlaylistRoot.CHART -> return browseMostPlayed(context, currentGuid)
         }
+        parseVirtualAlbumPath(parentPath)?.let { (hostPath, artistKey) ->
+            return browseMlibPath(mpCls, context, hostPath, currentGuid).filter { item ->
+                !item.isGroup && browseAlbumArtistKey(item) == artistKey
+            }
+        }
         val rawArr = runCatching {
             XposedHelpers.callStaticMethod(mpCls, "APPMlibTreeLeaf", parentPath, "browse") as? Array<*>
         }.onFailure {
@@ -350,7 +356,163 @@ internal object NeutronLibraryBrowser {
                 item.copy(subtitle = fbArtist, album = item.album.takeUnless(::isRemoteTrackPath).orEmpty().ifBlank { fbAlbum })
             }
         }
-        return draft
+        return splitMixedAlbumGroups(context, draft, parentPath)
+    }
+
+    private const val VIRTUAL_ALBUM_MARKER = "\u0001NLHAA="
+
+    private fun virtualAlbumPath(hostPath: String, artistKey: String): String {
+        val encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(artistKey.toByteArray(Charsets.UTF_8))
+        return hostPath + VIRTUAL_ALBUM_MARKER + encoded
+    }
+
+    private fun parseVirtualAlbumPath(path: String): Pair<String, String>? {
+        val index = path.lastIndexOf(VIRTUAL_ALBUM_MARKER)
+        if (index < 0) return null
+        val encoded = path.substring(index + VIRTUAL_ALBUM_MARKER.length)
+        val artistKey = runCatching {
+            String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8)
+        }.getOrNull() ?: return null
+        return path.substring(0, index) to artistKey
+    }
+
+    private fun browseAlbumArtistKey(item: LibraryBrowseItem): String {
+        val info = AlbumIdentity.resolve(item.guid, item.filePath, item.subtitle)
+        return AlbumIdentity.albumArtistKey(info.albumArtist, item.subtitle)
+    }
+
+    private data class AlbumPart(
+        val artistKey: String,
+        val artistName: String,
+        val trackArtistKeys: Set<String>,
+        val coverGuid: Long,
+        val coverFilePath: String?,
+        val coverPath: String?
+    )
+
+    /**
+     * Neutron groups albums by title only, so one host album entry can contain several artists'
+     * same-named albums. Split such entries by each track's ALBUMARTIST tag so the library browser
+     * shows separate albums, and scope album pages opened from an artist to that artist's album.
+     */
+    private fun splitMixedAlbumGroups(
+        context: Context?,
+        items: List<LibraryBrowseItem>,
+        parentPath: String
+    ): List<LibraryBrowseItem> {
+        if (items.none { it.isGroup && it.containerGuid != 0L }) return items
+        val dbFile = resolveDbFile(context) ?: return items
+        return runCatching {
+            LibrarySnapshot.open(dbFile).use { db ->
+                val wanted = items.asSequence().filter { it.isGroup && it.containerGuid != 0L }
+                    .map { it.containerGuid }.distinct().toList()
+                if (wanted.isEmpty()) return@use items
+                val mixed = HashSet<Long>()
+                for (chunk in wanted.chunked(400)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    val args = chunk.map(Long::toString).toTypedArray()
+                    db.rawQuery(
+                        "SELECT album, COUNT(DISTINCT artist) AS artist_count FROM plist_music_details " +
+                            "WHERE guid <> 0 AND album IN ($placeholders) GROUP BY album HAVING artist_count > 1",
+                        args
+                    ).use { c -> while (c.moveToNext()) mixed.add(c.getLong(0)) }
+                }
+                if (mixed.isEmpty()) return@use items
+                val mixedGuids = wanted.filter { it in mixed }
+                val tracksByAlbum = HashMap<Long, MutableList<Long>>()
+                for (chunk in mixedGuids.chunked(400)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    val args = chunk.map(Long::toString).toTypedArray()
+                    db.rawQuery(
+                        "SELECT guid, album FROM plist_music_details " +
+                            "WHERE guid <> 0 AND album IN ($placeholders) " +
+                            "ORDER BY album, COALESCE(disc_nr, 0), COALESCE(track_nr, 0), " +
+                            "LOWER(COALESCE(NULLIF(title, ''), filename))",
+                        args
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            tracksByAlbum.getOrPut(c.getLong(1)) { ArrayList() }.add(c.getLong(0))
+                        }
+                    }
+                }
+                val detailMap = enrichTrackDetailsFromDb(db, tracksByAlbum.values.flatten())
+                val parentArtistName = findParentArtistName(db, parentPath)
+                val parentKeys = if (parentArtistName.isBlank()) emptySet()
+                    else MediaDetailRepository.artistIdentityKeys(parentArtistName)
+                val partsByAlbum = HashMap<Long, List<AlbumPart>>()
+                for ((albumGuid, guids) in tracksByAlbum) {
+                    val groups = LinkedHashMap<String, MutableList<QueueTrackItem>>()
+                    for (guid in guids) {
+                        val detail = detailMap[guid] ?: continue
+                        val info = AlbumIdentity.resolve(guid, detail.filePath, detail.artist)
+                        val key = AlbumIdentity.albumArtistKey(info.albumArtist, detail.artist)
+                        groups.getOrPut(key) { ArrayList() }.add(detail)
+                    }
+                    if (groups.size <= 1) continue
+                    var parts = groups.map { (key, list) ->
+                        val first = list.first()
+                        val displayRaw = AlbumIdentity.resolve(first.guid, first.filePath, first.artist).albumArtist
+                        val trackArtistKeys = HashSet<String>()
+                        for (t in list) MediaDetailRepository.artistIdentityKeys(t.artist).forEach(trackArtistKeys::add)
+                        AlbumPart(
+                            artistKey = key,
+                            artistName = displayRaw.ifBlank { first.artist },
+                            trackArtistKeys = trackArtistKeys,
+                            coverGuid = first.guid,
+                            coverFilePath = first.filePath,
+                            coverPath = first.coverPath
+                        )
+                    }
+                    if (parentKeys.isNotEmpty()) {
+                        val matching = parts.filter { part ->
+                            MediaDetailRepository.artistIdentityKeys(part.artistName).any { it in parentKeys } ||
+                                part.trackArtistKeys.any { it in parentKeys }
+                        }
+                        if (matching.isNotEmpty()) parts = matching
+                    }
+                    partsByAlbum[albumGuid] = parts
+                }
+                if (partsByAlbum.isEmpty()) return@use items
+                XposedBridge.log("$TAG: split mixed album rows=${partsByAlbum.size} parent=${parentPath.take(96)}")
+                val output = ArrayList<LibraryBrowseItem>(items.size + partsByAlbum.size)
+                for (item in items) {
+                    val parts = if (item.isGroup) partsByAlbum[item.containerGuid] else null
+                    if (parts.isNullOrEmpty()) {
+                        output.add(item)
+                        continue
+                    }
+                    for (part in parts) {
+                        output.add(
+                            item.copy(
+                                subtitle = part.artistName.ifBlank { item.subtitle },
+                                browsePath = virtualAlbumPath(item.browsePath, part.artistKey),
+                                coverTrackGuid = part.coverGuid.takeIf { it != 0L } ?: item.coverTrackGuid,
+                                filePath = part.coverFilePath ?: item.filePath,
+                                coverPath = part.coverPath ?: item.coverPath
+                            )
+                        )
+                    }
+                }
+                output
+            }
+        }.getOrDefault(items)
+    }
+
+    private fun findParentArtistName(db: SQLiteDatabase, parentPath: String): String {
+        val segments = parentPath.split('|', ';').map { it.trim() }.filter { it.isNotEmpty() }
+        for (segment in segments.asReversed()) {
+            val type = parseTaggedInt(segment, "PTYPE:")
+                ?: parseTaggedInt(segment, "TYPE:", requireWordBoundary = true) ?: continue
+            if (type != 4) continue
+            val guid = parseTaggedLong(segment, "PGUID:")
+                ?: parseTaggedLong(segment, "GUID:", requireWordBoundary = true) ?: 0L
+            if (guid == 0L) continue
+            db.rawQuery("SELECT name FROM plist_artist WHERE guid = ? LIMIT 1", arrayOf(guid.toString())).use { c ->
+                if (c.moveToFirst()) return c.getString(0).orEmpty()
+            }
+        }
+        return ""
     }
 
     private fun appendMissingPan115Sources(merged: LinkedHashMap<String, LibraryBrowseItem>) {
@@ -752,7 +914,7 @@ internal object NeutronLibraryBrowser {
     ): List<Int> {
         val ranked = ArrayList<Pair<Int, Int>>(items.size)
         for ((index, item) in items.withIndex()) {
-            if (!item.isGroup || item.browsePath.isBlank()) continue
+            if (!item.isGroup || item.browsePath.isBlank() || item.browsePath == PlaylistRoot.MEMORIES) continue
             val guid = item.containerGuid
             val typeMatch = hint.liveType > 0 && item.containerType == hint.liveType
             val exactLive = hint.liveGuid != 0L && containerGuidsMatch(guid, hint.liveGuid) &&

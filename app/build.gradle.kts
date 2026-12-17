@@ -14,8 +14,8 @@ configure<ApplicationExtension> {
         applicationId = "io.github.neutronlyrichook"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.2.1"
     }
 
     buildTypes {

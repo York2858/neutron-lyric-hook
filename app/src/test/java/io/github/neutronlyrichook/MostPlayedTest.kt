@@ -17,14 +17,14 @@ class MostPlayedTest {
         val index = BrowseIndex(root, PlaylistRoot.PINNED)
         for (mode in BrowseSortMode.entries) {
             val ordered = index.ordered(BrowseIndex.Sort(mode))
-            assertEquals(listOf("所有歌曲", "所有文件夹", "榜单", "最近添加"), ordered.take(4).map { it.title })
-            assertEquals(listOf(PlaylistRoot.ALL, folder.browsePath, PlaylistRoot.CHART, recent.browsePath),
-                ordered.take(4).map { it.browsePath })
-            assertEquals(7, ordered.size)
+            assertEquals(listOf("音乐回忆", "所有歌曲", "所有文件夹", "榜单", "最近添加"), ordered.take(PlaylistRoot.PINNED).map { it.title })
+            assertEquals(listOf(PlaylistRoot.MEMORIES, PlaylistRoot.ALL, folder.browsePath, PlaylistRoot.CHART, recent.browsePath),
+                ordered.take(PlaylistRoot.PINNED).map { it.browsePath })
+            assertEquals(8, ordered.size)
             assertEquals(listOf(PlaylistRoot.CHART, "custom"), index.filter(ordered, "榜单").map { it.browsePath })
         }
-        assertEquals(listOf(a, custom, b), index.ordered(BrowseIndex.Sort(BrowseSortMode.NEUTRON_REVERSE)).drop(4))
-        assertEquals(4, PlaylistRoot.build(emptyList()).size)
+        assertEquals(listOf(a, custom, b), index.ordered(BrowseIndex.Sort(BrowseSortMode.NEUTRON_REVERSE)).drop(PlaylistRoot.PINNED))
+        assertEquals(PlaylistRoot.PINNED, PlaylistRoot.build(emptyList()).size)
     }
 
     @Test

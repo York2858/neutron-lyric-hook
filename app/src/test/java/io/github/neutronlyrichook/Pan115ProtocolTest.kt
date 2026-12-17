@@ -249,6 +249,31 @@ class Pan115ProtocolTest {
         assertEquals(60_000L, pan115RetryDelay(null))
     }
 
+    @Test fun albumGuidSeparatesSameNamedAlbumsByDifferentArtists() {
+        fun albumGuidFor(artist: String, album: String, albumArtist: String = ""): String {
+            val metadata = Pan115Metadata(
+                title = "Track", artist = artist, album = album, albumArtist = albumArtist,
+                durationMs = 1_000, codec = "flac"
+            )
+            val row = Pan115FileRecord(
+                4, "88", "9", "r/9/track.flac", -12, 22, "track.flac", "pick", 250,
+                1_740_436_511_555, "hash", metadata
+            )
+            val sql = Pan115TrackSql(::pan115Fnv64).upsert(row)
+                .single { it.startsWith("INSERT OR IGNORE INTO plist_album(") }
+            return sql.substringAfter("VALUES (").substringBefore(",")
+        }
+        val queen = albumGuidFor("Queen", "Greatest Hits")
+        val abba = albumGuidFor("ABBA", "Greatest Hits")
+        assertEquals(queen, albumGuidFor("Queen", "Greatest Hits"))
+        assertNotEquals(queen, abba)
+        // 同一张合辑（ALBUMARTIST 相同）里的不同曲目歌手仍归入同一张专辑
+        val compilationA = albumGuidFor("Artist A", "Now 100", albumArtist = "Various Artists")
+        val compilationB = albumGuidFor("Artist B", "Now 100", albumArtist = "Various Artists")
+        assertEquals(compilationA, compilationB)
+        assertNotEquals(queen, compilationA)
+    }
+
     @Test fun hostSqlPreservesLocalReferencesAndEscapesCloudMetadata() {
         val metadata = Pan115Metadata(title = "A\u0000' B", artist = "小提琴手", durationMs = 231133,
             disc = 2, track = 3, codec = "flac")
