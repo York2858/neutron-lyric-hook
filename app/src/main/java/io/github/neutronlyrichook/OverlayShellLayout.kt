@@ -243,7 +243,7 @@ internal class OverlayShellLayout(
         val sharedCoverView = RoundedCoverView(activity, cornerRadiusDp = 12f, elevationDp = 18f, strokeWidthDp = 1.5f).apply {
             pivotX = 0f
             pivotY = 0f
-            setOnClickListener { actions.closeNeutronLyricsAndDismiss() }
+            wireCoverClicks(this)
         }
 
         val portraitStage = object : FrameLayout(activity) {
@@ -367,7 +367,7 @@ internal class OverlayShellLayout(
         }
 
         val coverView = RoundedCoverView(activity, cornerRadiusDp = 10f, elevationDp = 15f, strokeWidthDp = 2f).apply {
-            setOnClickListener { actions.closeNeutronLyricsAndDismiss() }
+            wireCoverClicks(this)
         }
         val minCoverPx = dp(48)
         val coverSlot = object : FrameLayout(activity) {
@@ -576,6 +576,18 @@ internal class OverlayShellLayout(
             footerCommentsBtn = btnFooterComments,
             footerQueueBtn = btnFooterQueue
         )
+    }
+
+    private fun wireCoverClicks(view: RoundedCoverView) {
+        view.setOnClickListener {
+            if (actions.currentPage != NowPlayingPage.COVER) {
+                actions.openPage(NowPlayingPage.COVER)
+            }
+        }
+        view.setOnLongClickListener {
+            actions.closeNeutronLyricsAndDismiss()
+            true
+        }
     }
 
     private fun makeHeaderFavoriteButton(): HalcyonVectorIconView {

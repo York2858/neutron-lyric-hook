@@ -26,6 +26,7 @@ data class LyricDisplaySettings(
     val clickSeek: Boolean = true,
     val wordSeek: Boolean = false,
     val touchFeedback: Boolean = false,
+    val autoOpenLyricsOnLaunch: Boolean = true,
     // Style settings
     val portraitLyricPosition: Int = 24,
     val landscapeLyricPosition: Int = 30,
@@ -86,6 +87,7 @@ class LyricSettingsStore(context: Context) {
         clickSeek = prefs.getBoolean("click_seek", true),
         wordSeek = prefs.getBoolean("word_seek", false),
         touchFeedback = prefs.getBoolean("touch_feedback", false),
+        autoOpenLyricsOnLaunch = prefs.getBoolean("auto_open_lyrics_on_launch", true),
         portraitLyricPosition = prefs.getInt("portrait_lyric_position", 24).coerceIn(5, 60),
         landscapeLyricPosition = prefs.getInt("landscape_lyric_position", 30).coerceIn(5, 60),
         headerTopDp = prefs.getInt("header_top", 28).coerceIn(0, 160),
@@ -129,6 +131,7 @@ class LyricSettingsStore(context: Context) {
             .putBoolean("click_seek", s.clickSeek)
             .putBoolean("word_seek", s.wordSeek)
             .putBoolean("touch_feedback", s.touchFeedback)
+            .putBoolean("auto_open_lyrics_on_launch", s.autoOpenLyricsOnLaunch)
             .putInt("portrait_lyric_position", s.portraitLyricPosition.coerceIn(5, 60))
             .putInt("landscape_lyric_position", s.landscapeLyricPosition.coerceIn(5, 60))
             .putInt("header_top", s.headerTopDp.coerceIn(0, 160))

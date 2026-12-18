@@ -15,6 +15,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.util.SparseArray
+import android.util.TypedValue
 import android.view.View
 import android.view.ViewOutlineProvider
 import kotlin.math.abs
@@ -65,18 +66,61 @@ class HalcyonModuleAssets(hostContext: Context) {
     }
 
     private val drawableIdCache = HashMap<String, Int>()
+    private val drawableStateCache = HashMap<String, Drawable.ConstantState>()
 
     @SuppressLint("DiscouragedApi")
     fun getTintedDrawable(name: String, tintColor: Int): Drawable? {
         val ctx = moduleContext ?: return null
         val res: Resources = ctx.resources
-        val id = drawableIdCache.getOrPut(name) {
-            res.getIdentifier(name, "drawable", MODULE_PKG)
+        val cachedState = synchronized(drawableStateCache) { drawableStateCache[name] }
+        val base = if (cachedState != null) {
+            cachedState.newDrawable(res, ctx.theme)
+        } else {
+            val id = synchronized(drawableIdCache) {
+                drawableIdCache.getOrPut(name) {
+                    res.getIdentifier(name, "drawable", MODULE_PKG)
+                }
+            }
+            if (id == 0) return null
+            val loaded = loadModuleDrawableUncached(res, ctx.theme, id) ?: return null
+            loaded.constantState?.let { state ->
+                synchronized(drawableStateCache) { drawableStateCache[name] = state }
+            }
+            loaded
         }
-        if (id == 0) return null
-        val drawable = runCatching { res.getDrawable(id, ctx.theme) }.getOrNull()?.mutate() ?: return null
+        val drawable = base.mutate()
         drawable.colorFilter = PorterDuffColorFilter(tintColor, PorterDuff.Mode.SRC_IN)
         return drawable
+    }
+
+    /**
+     * Inflates module drawables directly from [res] XML/stream rather than [Resources.getDrawable],
+     * avoiding HyperOS/MIUI `MiuiResources` cross-package drawable cache collisions when a module
+     * resource shares the same `(assetCookie, stringPoolIndex)` key as a host app drawable.
+     */
+    private fun loadModuleDrawableUncached(res: Resources, theme: Resources.Theme?, id: Int): Drawable? {
+        val tv = TypedValue()
+        runCatching { res.getValue(id, tv, true) }.onFailure { return null }
+        val path = tv.string?.toString().orEmpty()
+        if (path.endsWith(".xml", ignoreCase = true)) {
+            val inflated = runCatching {
+                val parser = res.getXml(id)
+                try {
+                    Drawable.createFromXml(res, parser, theme)
+                } finally {
+                    parser.close()
+                }
+            }.getOrNull()
+            if (inflated != null) return inflated
+        } else if (path.isNotEmpty()) {
+            val decoded = runCatching {
+                res.openRawResource(id, tv).use { stream ->
+                    Drawable.createFromResourceStream(res, tv, stream, path)
+                }
+            }.getOrNull()
+            if (decoded != null) return decoded
+        }
+        return runCatching { res.getDrawable(id, theme) }.getOrNull()
     }
 
     companion object {

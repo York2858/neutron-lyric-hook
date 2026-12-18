@@ -98,6 +98,55 @@ object LyricoLauncher {
         openSongEditor(context, snapshot, forLyricsSearch = true)
     }
 
+    fun openAudioWithChooser(
+        context: Context,
+        filePath: String?,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Long
+    ) {
+        val path = filePath?.trim().orEmpty()
+        if (path.isBlank() || isRemoteTrackPath(path) || isPan115SourcePath(path)) {
+            showToast(context, "该曲目没有可用的本地文件路径")
+            return
+        }
+        val appCtx = context.applicationContext ?: context
+        ioExecutor.execute {
+            val resolved = resolveAudioUri(appCtx, path, title, artist, album, durationMs)
+            if (resolved == null) {
+                XposedBridge.log("$TAG: openAudioWithChooser failed to resolve audio URI for path=$path")
+                showToast(context, "未找到可用的本地音乐文件")
+                return@execute
+            }
+            val openIntent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(resolved.uri, "audio/*")
+                .apply {
+                    clipData = ClipData.newRawUri(title.ifBlank { "audio" }, resolved.uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            val chooser = Intent.createChooser(openIntent, "选择打开方式").apply {
+                if (!context.wrapsActivity()) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            mainHandler.post {
+                try {
+                    context.startActivity(chooser)
+                } catch (_: ActivityNotFoundException) {
+                    showToast(context, "未找到可打开该文件的应用")
+                } catch (t: Throwable) {
+                    XposedBridge.log("$TAG: openAudioWithChooser startActivity error: ${t.message}")
+                    showToast(context, "打开文件失败")
+                }
+            }
+        }
+    }
+
+    private fun Context.wrapsActivity(): Boolean = when (this) {
+        is android.app.Activity -> true
+        is android.content.ContextWrapper -> baseContext.wrapsActivity()
+        else -> false
+    }
+
     private fun openSongEditor(context: Context, snapshot: PlaybackSnapshot, forLyricsSearch: Boolean) {
         if (!launchingSongTags.compareAndSet(false, true)) return
         val appCtx = context.applicationContext ?: context

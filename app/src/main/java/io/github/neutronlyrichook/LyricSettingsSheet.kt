@@ -261,6 +261,7 @@ class LyricSettingsSheet(
         }
         val interaction = summarizeEnabled(
             "默认",
+            settings.autoOpenLyricsOnLaunch to "启动自动打开歌词页",
             settings.keepScreenOn to "屏幕常亮", settings.fullscreen to "隐藏状态栏",
             settings.clickSeek to "点击跳播", settings.touchFeedback to "触摸反馈"
         )
@@ -467,6 +468,15 @@ class LyricSettingsSheet(
     }
 
     private fun buildInteractionPage() {
+        val startup = createCard()
+        addToggle(
+            startup, "启动时自动打开歌词页", settings.autoOpenLyricsOnLaunch,
+            "打开 Neutron 后直接进入当前歌曲的歌词界面，无需点击歌词按钮"
+        ) { checked ->
+            updateSettings { it.copy(autoOpenLyricsOnLaunch = checked) }
+        }
+        addCard(startup, "启动行为")
+
         val screen = createCard()
         addToggle(screen, "屏幕常亮", settings.keepScreenOn, "停留在歌词页时不自动息屏") { checked ->
             updateSettings { it.copy(keepScreenOn = checked) }
@@ -1180,7 +1190,7 @@ class LyricSettingsSheet(
     ) {
         dismissModal()
         val overlay = FrameLayout(activity).apply {
-            setBackgroundColor(0xA6000000.toInt())
+            setBackgroundColor(PopupColors.MODAL_SCRIM)
             isClickable = true
             setOnClickListener { dismissModal() }
         }
@@ -1188,12 +1198,8 @@ class LyricSettingsSheet(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(16))
             isClickable = true
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(18f)
-                setColor(PopupColors.BACKGROUND)
-                setStroke(dp(1), 0x24FFFFFF)
-            }
+            elevation = dpF(16f)
+            background = HalcyonModalStyle.cardBackground(activity)
         }
         val titleTv = TextView(activity).apply {
             text = title
@@ -1211,12 +1217,8 @@ class LyricSettingsSheet(
             setHintTextColor(PopupColors.SECONDARY)
             typeface = assets.sfRegular
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(10f)
-                setColor(0x1EFFFFFF)
-            }
+            setPadding(dp(13), dp(11), dp(13), dp(11))
+            background = HalcyonModalStyle.inputBackground(activity)
             if (multiline) {
                 isSingleLine = false
                 minLines = 4
@@ -1318,7 +1320,7 @@ class LyricSettingsSheet(
     ) {
         dismissModal()
         val overlay = FrameLayout(activity).apply {
-            setBackgroundColor(0xA6000000.toInt())
+            setBackgroundColor(PopupColors.MODAL_SCRIM)
             isClickable = true
             setOnClickListener { dismissModal() }
         }

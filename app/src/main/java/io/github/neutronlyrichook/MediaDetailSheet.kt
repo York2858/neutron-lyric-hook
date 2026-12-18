@@ -398,7 +398,7 @@ internal class MediaDetailSheet(
         loadGeneration++
         dismissMemoryYearMenu()
         dismissBottomSheet(animate = false)
-        choicePopup?.dismiss()
+        choicePopup?.dismiss(animate = false)
         choicePopup = null
         backdropView.setPlaybackActive(active = false, playing = false)
         backdropView.release()
@@ -422,7 +422,7 @@ internal class MediaDetailSheet(
         loadGeneration++
         dismissMemoryYearMenu()
         dismissBottomSheet(animate = false)
-        choicePopup?.dismiss()
+        choicePopup?.dismiss(animate = false)
         choicePopup = null
         backdropView.setPlaybackActive(active = false, playing = false)
         backdropView.release()
@@ -2220,22 +2220,38 @@ internal class MediaDetailSheet(
             isPan115SourcePath(track.filePath) -> "115 网盘 · ${pan115DisplayName(track.filePath)}"
             else -> track.filePath
         }
-        showChoiceSheet("曲目信息") {
-            addRow("标题", track.title) {}
-            if (track.artist.isNotBlank()) addRow("歌手", track.artist) {}
-            if (track.album.isNotBlank()) addRow("专辑", track.album) {}
+        val actions = ArrayList<AppleSheetAction>(5).apply {
             if (track.trackNr > 0) {
                 val discPrefix = if (track.discNr > 0) "Disc ${track.discNr} · " else ""
-                addRow("音轨号", "$discPrefix#${track.trackNr}") {}
+                add(AppleSheetAction("ic_ui_disc_3_24dp", "音轨号", "$discPrefix#${track.trackNr}") {})
             }
             MediaDetailRepository.formatTrackDuration(track.durationMs).takeIf(String::isNotBlank)?.let {
-                addRow("时长", it) {}
+                add(AppleSheetAction("ic_am_sheet_clock", "时长", it) {})
             }
-            addRow("播放次数", "${track.playCount} 次") {}
-            addRow("音质规格", qualityLine) {}
-            addRow("来源路径", sourceLine) {}
-            addRow("关闭") {}
+            add(AppleSheetAction("ic_am_sheet_play", "播放次数", "${track.playCount} 次") {})
+            add(AppleSheetAction("ic_am_sheet_bpm", "音质规格", qualityLine) {})
+            add(AppleSheetAction("ic_playlist_all_folders", "来源路径", sourceLine) {
+                LyricoLauncher.openAudioWithChooser(
+                    activity,
+                    track.filePath,
+                    track.title,
+                    track.artist,
+                    track.album,
+                    track.durationMs
+                )
+            })
         }
+        val inAlbumPage = routeStack.peek() is MediaDetailRoute.Album
+        showAppleActionSheet(
+            title = track.title,
+            subtitle = track.artist,
+            tertiary = track.album.ifBlank { track.genre },
+            coverBitmap = if (inAlbumPage) currentHeroBitmap else null,
+            coverTrackGuid = track.guid,
+            coverFilePath = track.filePath,
+            coverArtPath = track.coverPath,
+            actions = actions
+        )
     }
 
     private fun showAlbumMoreMenu(data: AlbumDetailData) {
@@ -2393,7 +2409,7 @@ internal class MediaDetailSheet(
         }
         showChoiceSheet("选择歌手") {
             for (name in names) {
-                addRow(name) {
+                addRow(name, showChevron = true) {
                     pushRoute(MediaDetailRoute.Artist(0L, name, trackGuid))
                 }
             }
@@ -2403,7 +2419,7 @@ internal class MediaDetailSheet(
 
     private fun showChoiceSheet(title: String, build: LibraryChoicePopup.() -> Unit) {
         if (released || !hostRoot.isAttachedToWindow) return
-        choicePopup?.dismiss()
+        choicePopup?.dismiss(animate = false)
         val popup = LibraryChoicePopup(hostRoot, assets, title) { choicePopup = null }
         popup.build()
         choicePopup = popup

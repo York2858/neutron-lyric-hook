@@ -43,6 +43,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 private const val RECENTER_DELAY_MS = 2000L
+private const val LAUNCH_AUTO_OPEN_WAIT_MS = 3000L
 
 internal fun fractionToLyricOffsetMs(fraction: Float): Int {
     val raw = ((fraction.coerceIn(0f, 1f) - 0.5f) * 10000f).roundToInt()
@@ -134,6 +135,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private val applyLatestSnapshot = Runnable {
         snapshotPending.set(false)
         applySnapshot(PlaybackStateStore.snapshot, forceScroll = false)
+        maybeAutoOpenLyricsOnLaunch()
     }
     private var albumPalette: HalcyonPalette = HalcyonPalette.Default
     private val activePalette: HalcyonPalette
@@ -150,6 +152,11 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private var isResumed = false
     private var bypassedForCurrentOpen = false
     private var isLandscapeMode = false
+    private var launchAutoOpenPending = true
+    private var launchAutoOpenTimeoutStarted = false
+    private val launchAutoOpenTimeoutRunnable = Runnable {
+        launchAutoOpenPending = false
+    }
 
     private var qualityChipMode = AudioQualityClassifier.MODE_TIER
     private var translatePopup: FrameLayout? = null
@@ -1242,7 +1249,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         )
         queuePage.feather.setBottomClearZone(
             clearPx = clearPx,
-            featherDp = if (portraitChromeVisible) 34f else 16f,
+            featherDp = if (portraitChromeVisible) 6f else 16f,
             animate = animate
         )
     }
@@ -1307,7 +1314,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
             return
         } else if (isCommentsPage && commentsPage.dismissOverlay()) {
             return
-        } else if (isQueuePage && queuePage.dismissActionSheet()) {
+        } else if (isQueuePage && queuePage.dismissPopupOverlay()) {
             return
         } else if (translatePopup != null) {
             dismissTranslatePopup()
@@ -1337,7 +1344,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
     private fun openMusicMemories() {
         dismissTranslatePopup()
         dismissMenuSheet()
-        artistPickerPopup?.dismiss()
+        artistPickerPopup?.dismiss(animate = false)
         artistPickerPopup = null
         handler.removeCallbacks(chromeAutoHideRunnable)
         mediaDetailSheet?.dismissImmediate()
@@ -1361,7 +1368,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         if (cleanAlbum.isEmpty()) return
         dismissTranslatePopup()
         dismissMenuSheet()
-        artistPickerPopup?.dismiss()
+        artistPickerPopup?.dismiss(animate = false)
         artistPickerPopup = null
         mediaDetailSheet?.dismissImmediate()
         mediaDetailSheet = null
@@ -1391,13 +1398,13 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         if (cleanArtist.isEmpty()) return
         dismissTranslatePopup()
         dismissMenuSheet()
-        artistPickerPopup?.dismiss()
+        artistPickerPopup?.dismiss(animate = false)
         artistPickerPopup = null
         val names = MediaDetailRepository.splitArtistNames(cleanArtist)
         if (names.size > 1) {
             val popup = LibraryChoicePopup(rootView, assets, "选择歌手") { artistPickerPopup = null }
             for (name in names) {
-                popup.addRow(name) {
+                popup.addRow(name, showChevron = true) {
                     openSingleArtistDetailSheet(name)
                 }
             }
@@ -1725,10 +1732,37 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         PlaybackStateStore.addListener(this)
         PlaybackStateStore.syncFromService()
         PlaybackStateStore.refreshLyricsAfterExternalEditIfNeeded()
+        maybeAutoOpenLyricsOnLaunch()
         syncDialogVisibility(PlaybackStateStore.isLyricsUiVisible)
         applyFullscreenFlag()
         applyHdrWindow()
         updateSongHeaderMarqueeStates()
+    }
+
+    private fun maybeAutoOpenLyricsOnLaunch() {
+        if (!launchAutoOpenPending) return
+        if (!isResumed || activity.isFinishing || activity.isDestroyed) return
+        if (!displaySettings.autoOpenLyricsOnLaunch) {
+            clearLaunchAutoOpen()
+            return
+        }
+        if (dialog.isShowing || PlaybackStateStore.isLyricsUiVisible) {
+            clearLaunchAutoOpen()
+            return
+        }
+        if (!launchAutoOpenTimeoutStarted) {
+            launchAutoOpenTimeoutStarted = true
+            handler.postDelayed(launchAutoOpenTimeoutRunnable, LAUNCH_AUTO_OPEN_WAIT_MS)
+        }
+        val snap = PlaybackStateStore.snapshot
+        if (snap.guid == 0L && snap.title.isBlank()) return
+        clearLaunchAutoOpen()
+        PlaybackStateStore.setOverlaySessionActive(true)
+    }
+
+    private fun clearLaunchAutoOpen() {
+        launchAutoOpenPending = false
+        handler.removeCallbacks(launchAutoOpenTimeoutRunnable)
     }
 
     fun onPause() {
@@ -1751,6 +1785,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
         heroPlayScaleAnimator = null
         handler.removeCallbacks(tickerRunnable)
         handler.removeCallbacks(chromeAutoHideRunnable)
+        handler.removeCallbacks(launchAutoOpenTimeoutRunnable)
         waveAnimator.cancelAndReset(lyricListView)
         PlaybackStateStore.removeListener(this)
         handler.removeCallbacks(applyLatestSnapshot)
@@ -1791,6 +1826,7 @@ class LyricOverlayController(private val activity: Activity) : PlaybackStateStor
 
     private fun syncDialogVisibility(nativeOpen: Boolean) {
         if (!isResumed || activity.isFinishing || activity.isDestroyed) return
+        if (nativeOpen && launchAutoOpenPending) clearLaunchAutoOpen()
         if (nativeOpen && !bypassedForCurrentOpen) {
             val land = activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             switchOrientationIfNeeded(land)

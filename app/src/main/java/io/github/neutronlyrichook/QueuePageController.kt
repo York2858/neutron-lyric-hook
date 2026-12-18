@@ -133,8 +133,8 @@ internal class QueuePageController(
         cancelPlaylistAutoLocate()
         clearManualFocus()
         actionSheet.dismiss(animate = false)
-        choicePopup?.dismiss()
-        scanProgressPopup?.dismiss()
+        choicePopup?.dismiss(animate = false)
+        scanProgressPopup?.dismiss(animate = false)
         cancelBrowseRender()
         browseWorker.shutdownNow()
         queueAdapter.release()
@@ -224,8 +224,8 @@ internal class QueuePageController(
         clearManualFocus()
         ++scanSourceRequest
         actionSheet.dismiss(animate = false)
-        choicePopup?.dismiss()
-        scanProgressPopup?.dismiss()
+        choicePopup?.dismiss(animate = false)
+        scanProgressPopup?.dismiss(animate = false)
         cancelBrowseRender()
         closeBrowseSearch(clearQuery = true, render = false)
     }
@@ -669,6 +669,20 @@ internal class QueuePageController(
 
     fun dismissActionSheet(): Boolean = actionSheet.dismiss()
 
+    fun dismissPopupOverlay(): Boolean {
+        val progress = scanProgressPopup
+        if (progress != null) {
+            progress.dismiss()
+            return true
+        }
+        val choice = choicePopup
+        if (choice != null) {
+            choice.dismiss()
+            return true
+        }
+        return actionSheet.dismiss()
+    }
+
     private fun showGroupActions(group: LibraryBrowseItem): Boolean {
         if (group.browsePath == PlaylistRoot.MEMORIES) return false
         val key = ChartBindingScope.forGroup(activeQueueTab, group).takeIf {
@@ -866,21 +880,22 @@ internal class QueuePageController(
         if (snap.charts.isEmpty()) return launchChartImport(target)
         val direct = snap.bindings[scopeKey]
         showLibraryChoices("榜单 TXT · $scopeLabel") {
-            addRow("导入新的 TXT 文件…", "从手机存储选择榜单 TXT") { launchChartImport(target) }
+            addRow("导入新的 TXT 文件…", "从手机存储选择榜单 TXT", accent = true, showChevron = true) { launchChartImport(target) }
             for (chart in snap.charts) {
-                val suffix = if (chart.id == direct) " · 当前已绑定" else ""
-                addRow(chart.name, "${chart.entryCount} 项$suffix") {
+                val isBound = chart.id == direct
+                val suffix = if (isBound) " · 当前已绑定" else ""
+                addRow(chart.name, "${chart.entryCount} 项$suffix", selected = isBound) {
                     runChartOperation({ checkNotNull(chartStore.bindExisting(scopeKey, chart.id)) }) {
                         onChartBound(target, it)
                     }
                 }
             }
             if (direct != null) {
-                addRow("解除此歌单的榜单绑定", "恢复常规排序，不删除榜单文件") {
+                addRow("解除此歌单的榜单绑定", "恢复常规排序，不删除榜单文件", danger = true) {
                     unbindChartForScope(scopeKey, scopeLabel)
                 }
             }
-            addRow("管理 / 删除已导入榜单…", "共 ${snap.charts.size} 份榜单") {
+            addRow("管理 / 删除已导入榜单…", "共 ${snap.charts.size} 份榜单", showChevron = true) {
                 handler.post { openChartLibraryManager() }
             }
             addRow("取消") {}
@@ -891,7 +906,7 @@ internal class QueuePageController(
         val snap = chartStore.peekSnapshot()
         showLibraryChoices("管理 / 删除已导入榜单") {
             for (chart in snap.charts) {
-                addRow(chart.name, "${chart.entryCount} 项 · 已绑定 ${snap.bindingCount(chart.id)} 个歌单 · 点击删除") {
+                addRow(chart.name, "${chart.entryCount} 项 · 已绑定 ${snap.bindingCount(chart.id)} 个歌单 · 点击删除", danger = true) {
                     runChartOperation({
                         val scopes = chartStore.peekSnapshot().boundScopeKeysFor(chart.id)
                         check(chartStore.deleteChart(chart.id))
@@ -1083,7 +1098,7 @@ internal class QueuePageController(
                 if (state.sync.requestMany(ids, full = !incremental) { message ->
                         if (!released && isActive()) Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
                     }) {
-                    Pan115SettingsViews.showScanProgress(activity, state.sync)
+                    Pan115SettingsViews.showScanProgress(activity, state.sync, assets)
                 }
             }
         }

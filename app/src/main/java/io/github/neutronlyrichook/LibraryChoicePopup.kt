@@ -1,49 +1,48 @@
 package io.github.neutronlyrichook
 
-import android.content.res.ColorStateList
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
+import android.text.InputType
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
-import kotlin.math.roundToInt
 
 internal class LibraryChoicePopup(
-    private val host: View,
+    private val host: FrameLayout,
     private val assets: HalcyonModuleAssets,
     heading: String,
     onDismiss: () -> Unit
 ) {
     private val context = host.context
-    private val density = host.resources.displayMetrics.density
-    private fun dp(value: Int) = (value * density).roundToInt()
+    private fun dp(value: Int) = HalcyonModalStyle.dp(context, value)
+    private fun dpF(value: Float) = HalcyonModalStyle.dpF(context, value)
 
-    private val surface = GradientDrawable().apply {
-        cornerRadius = dp(16).toFloat()
-    }
     private val title = TextView(context).apply {
         text = heading
         maxLines = 2
         ellipsize = TextUtils.TruncateAt.END
         typeface = assets.sfSemibold
-        textSize = 16f
-        setPadding(dp(16), dp(14), dp(16), dp(8))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+        setTextColor(PopupColors.PRIMARY)
+        setPadding(dp(20), dp(18), dp(20), dp(12))
     }
+
     private val rows = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
+        setPadding(dp(8), dp(6), dp(8), dp(6))
     }
+
     private val scroll = object : ScrollView(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val maxHeight = minOf(dp(360), host.height / 2).coerceAtLeast(dp(80))
+            val hostH = host.height.takeIf { it > 0 } ?: context.resources.displayMetrics.heightPixels
+            val maxHeight = minOf(dp(380), (hostH * 0.54f).toInt()).coerceAtLeast(dp(100))
             val height = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) {
                 maxHeight
             } else {
@@ -52,84 +51,109 @@ internal class LibraryChoicePopup(
             super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.AT_MOST))
         }
     }.apply {
-        addView(rows)
+        isVerticalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+        addView(rows, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     }
+
+    private var footerRow: LinearLayout? = null
+    private var rowCount = 0
+
     private val panel = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(0, 0, 0, dp(6))
+        background = HalcyonModalStyle.cardBackground(context)
+        elevation = dpF(16f)
         addView(title, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(HalcyonModalStyle.hairlineDivider(context))
         addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     }
-    private val popup = PopupWindow(panel, dp(296), WRAP_CONTENT, true).apply {
-        setBackgroundDrawable(surface)
-        elevation = dp(10).toFloat()
-        isOutsideTouchable = true
-        inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
-        setOnDismissListener(onDismiss)
-    }
-    private val rowViews = ArrayList<Pair<TextView, TextView>>()
 
-    private val fields = ArrayList<EditText>()
-    private var message: TextView? = null
+    private val overlay = HalcyonModalOverlay(
+        host = host,
+        card = panel,
+        maxPortraitDp = 348,
+        maxLandscapeDp = 404,
+        onDismiss = onDismiss
+    )
+
+    val isShowing: Boolean get() = overlay.isShowing
 
     fun addSources(sources: List<LibraryScanSource>, action: String, onSelected: (List<LibraryScanSource>) -> Unit) {
         for (source in sources) {
             val path = source.roots.firstOrNull()?.path.orEmpty()
             val details = if (source.roots.size > 1) "$path（共 ${source.roots.size} 个目录）" else path
-            addRow(source.label, details) { onSelected(listOf(source)) }
+            addRow(source.label, details, showChevron = true) { onSelected(listOf(source)) }
         }
         if (sources.size > 1) {
-            addRow("${action}以上音乐源", "${sources.size} 个音乐源") { onSelected(sources) }
+            addRow(
+                label = "${action}以上音乐源",
+                detail = "共 ${sources.size} 个音乐源",
+                accent = true,
+                showChevron = true
+            ) { onSelected(sources) }
         }
+        addFooterAction("取消", ModalButtonStyle.SUBTLE) {}
     }
 
     fun addMessage(value: String): TextView = TextView(context).apply {
         text = value
         typeface = assets.sfRegular
-        textSize = 14f
-        setLineSpacing(dp(3).toFloat(), 1f)
-        setPadding(dp(16), dp(2), dp(16), dp(8))
-        message = this
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        setTextColor(PopupColors.SECONDARY)
+        setLineSpacing(dpF(3.5f), 1f)
+        setPadding(dp(12), dp(6), dp(12), dp(8))
         rows.addView(this, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     }
 
     fun addBpmRange(initial: BpmFilter?, onApply: (BpmFilter?) -> Unit) {
-        popup.inputMethodMode = PopupWindow.INPUT_METHOD_NEEDED
-        popup.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         val hint = addMessage("输入相同数值可精确匹配。")
         val inputs = LinearLayout(context).apply {
-            setPadding(dp(12), dp(4), dp(12), dp(8))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(10))
         }
-        rows.addView(inputs)
-        fun field(label: String, value: Int?, action: Int) = EditText(context).apply {
-            setSingleLine()
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            imeOptions = action
-            this.hint = label
-            contentDescription = label
-            setText(value?.toString().orEmpty())
-            setSelectAllOnFocus(true)
-            typeface = assets.sfRegular
-            textSize = 14.5f
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            fields.add(this)
-            inputs.addView(this, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
-                marginStart = dp(4)
-                marginEnd = dp(4)
-            })
-        }
+        rows.addView(inputs, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        fun field(label: String, value: Int?, action: Int): EditText =
+            HalcyonModalStyle.createInput(
+                context = context,
+                assets = assets,
+                hint = label,
+                initial = value?.toString().orEmpty(),
+                inputType = InputType.TYPE_CLASS_NUMBER,
+                imeOptions = action
+            ).apply {
+                contentDescription = label
+                fontFeatureSettings = "tnum"
+                setSelectAllOnFocus(true)
+            }
+
         val low = field("最低 BPM", initial?.min, EditorInfo.IME_ACTION_NEXT)
         val high = field("最高 BPM", initial?.max, EditorInfo.IME_ACTION_DONE)
+        val dash = TextView(context).apply {
+            text = "—"
+            typeface = assets.sfMedium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(PopupColors.TERTIARY)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        inputs.addView(low, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        inputs.addView(dash, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        inputs.addView(high, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+
         fun submit() {
             val min = low.text.toString().toIntOrNull()
             val max = high.text.toString().toIntOrNull()
             when {
                 min == null || min !in 1..65535 -> {
                     hint.text = "最低 BPM 请输入 1 到 65535 的整数"
+                    hint.setTextColor(PopupColors.STATUS_WARNING)
                     low.requestFocus()
                 }
                 max == null || max !in min..65535 -> {
                     hint.text = "最高 BPM 请输入 $min 到 65535 的整数"
+                    hint.setTextColor(PopupColors.STATUS_WARNING)
                     high.requestFocus()
                 }
                 else -> {
@@ -138,69 +162,111 @@ internal class LibraryChoicePopup(
                 }
             }
         }
+
         high.setOnEditorActionListener { _, action, _ ->
             if (action != EditorInfo.IME_ACTION_DONE) false else { submit(); true }
         }
-        addRow("筛选", autoDismiss = false) { submit() }
-        if (initial != null) addRow("清除筛选") { onApply(null) }
-        addRow("取消") {}
+
+        if (initial != null) {
+            addFooterAction("清除筛选", ModalButtonStyle.DANGER, alignStart = true) { onApply(null) }
+        }
+        addFooterAction("取消", ModalButtonStyle.SUBTLE) {}
+        addFooterAction("筛选", ModalButtonStyle.PRIMARY, autoDismiss = false) { submit() }
     }
 
-    fun addRow(label: String, detail: String = "", autoDismiss: Boolean = true, onClick: () -> Unit) {
-        val name = TextView(context).apply {
-            text = label
-            typeface = assets.sfMedium
-            textSize = 15f
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
+    fun addRow(
+        label: String,
+        detail: String = "",
+        autoDismiss: Boolean = true,
+        accent: Boolean = false,
+        danger: Boolean = false,
+        selected: Boolean = false,
+        showChevron: Boolean = false,
+        onClick: () -> Unit
+    ) {
+        if (label == "取消" && detail.isBlank() && autoDismiss && !accent && !danger && !selected) {
+            addFooterAction(label, ModalButtonStyle.SUBTLE, autoDismiss = true, onClick = onClick)
+            return
         }
-        val path = TextView(context).apply {
-            text = detail
-            typeface = assets.sfRegular
-            textSize = 12f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.MIDDLE
-            if (detail.isBlank()) visibility = View.GONE
-        }
-        rows.addView(LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            minimumHeight = dp(44)
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(9), dp(16), dp(9))
-            isFocusable = true
-            addView(name, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(path, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            setOnClickListener {
-                if (autoDismiss) dismiss()
-                onClick()
-            }
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        rowViews.add(name to path)
-    }
-
-    fun show() {
-        surface.setColor(PopupColors.BACKGROUND)
-        title.setTextColor(PopupColors.PRIMARY)
-        val ripple = ColorStateList.valueOf(0x38FFFFFF)
-        message?.setTextColor(PopupColors.SECONDARY)
-        for (field in fields) {
-            field.setTextColor(PopupColors.PRIMARY)
-            field.setHintTextColor(PopupColors.SECONDARY)
-            field.background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(0x1EFFFFFF)
-            }
-        }
-        rowViews.forEach { (name, path) ->
-            name.setTextColor(PopupColors.ACTION)
-            path.setTextColor(PopupColors.SECONDARY)
-            (name.parent as View).background = RippleDrawable(ripple, null, GradientDrawable().apply {
-                setColor(PopupColors.PRIMARY)
+        if (rowCount > 0) {
+            rows.addView(HalcyonModalStyle.hairlineDivider(context, horizontalMarginDp = 12).apply {
+                (layoutParams as LinearLayout.LayoutParams).apply {
+                    topMargin = dp(2)
+                    bottomMargin = dp(2)
+                }
             })
         }
-        popup.width = popup.width.coerceAtMost((host.width - dp(24)).coerceAtLeast(1))
-        popup.showAtLocation(host, Gravity.CENTER, 0, 0)
+        val row = HalcyonModalStyle.createChoiceRow(
+            context = context,
+            assets = assets,
+            label = label,
+            detail = detail,
+            selected = selected,
+            accent = accent,
+            danger = danger,
+            showChevron = showChevron
+        ) {
+            if (autoDismiss) dismiss()
+            onClick()
+        }
+        val lp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            if (accent || selected) {
+                topMargin = dp(3)
+                bottomMargin = dp(3)
+            }
+        }
+        rows.addView(row, lp)
+        rowCount++
     }
 
-    fun dismiss() = popup.dismiss()
+    fun addFooterAction(
+        label: String,
+        style: ModalButtonStyle = ModalButtonStyle.SUBTLE,
+        alignStart: Boolean = false,
+        autoDismiss: Boolean = true,
+        onClick: () -> Unit
+    ): TextView {
+        val footer = ensureFooter()
+        val button = HalcyonModalStyle.createButton(context, assets, label, style) {
+            if (autoDismiss) dismiss()
+            onClick()
+        }
+        if (alignStart) {
+            footer.addView(button, 0, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            })
+            if (footer.childCount == 1 || footer.getChildAt(1).tag != "modal_spacer") {
+                footer.addView(
+                    View(context).apply { tag = "modal_spacer" },
+                    1,
+                    LinearLayout.LayoutParams(0, 1, 1f)
+                )
+            }
+        } else {
+            val lp = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                if (footer.childCount > 0 && footer.getChildAt(footer.childCount - 1).tag != "modal_spacer") {
+                    marginStart = dp(6)
+                }
+            }
+            footer.addView(button, lp)
+        }
+        return button
+    }
+
+    private fun ensureFooter(): LinearLayout {
+        footerRow?.let { return it }
+        panel.addView(HalcyonModalStyle.hairlineDivider(context))
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(12))
+        }
+        footerRow = row
+        panel.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        return row
+    }
+
+    fun show() = overlay.show()
+
+    fun dismiss(animate: Boolean = true) = overlay.dismiss(animate)
 }

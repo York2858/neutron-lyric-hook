@@ -1,7 +1,6 @@
 ﻿package io.github.neutronlyrichook
 
 import android.app.Activity
-import android.graphics.drawable.GradientDrawable
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -20,11 +19,8 @@ internal class SettingsChoicePanel(
         orientation = VERTICAL
         setPadding(dp(16), dp(16), dp(16), dp(12))
         isClickable = true
-        background = GradientDrawable().apply {
-            cornerRadius = dp(18).toFloat()
-            setColor(PopupColors.BACKGROUND)
-            setStroke(dp(1), 0x24FFFFFF)
-        }
+        background = HalcyonModalStyle.cardBackground(activity)
+        elevation = HalcyonModalStyle.dpF(activity, 16f)
         addView(TextView(activity).apply {
             text = title
             typeface = assets.sfSemibold
@@ -58,10 +54,11 @@ internal class SettingsChoicePanel(
         }
         row.typeface = if (selected) assets.sfSemibold else assets.sfRegular
         row.setTextColor(if (selected) PopupColors.PRIMARY else PopupColors.ACTION)
-        row.background = GradientDrawable().apply {
-            cornerRadius = dp(10).toFloat()
-            setColor(if (selected) 0x24267FF3 else 0x00000000)
-        }
+        row.background = HalcyonModalStyle.roundedRipple(
+            activity,
+            radiusDp = 10f,
+            fillColor = if (selected) 0x24267FF3 else 0x00000000
+        )
     }
 
     fun addOptions(rows: List<View>) {
