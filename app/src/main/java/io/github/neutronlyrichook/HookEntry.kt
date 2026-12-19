@@ -198,6 +198,9 @@ class HookEntry : IXposedHookLoadPackage {
         private external fun nativeGainMode(): Int
 
         @JvmStatic
+        private external fun nativeSetPlaybackGainEnabled(enabled: Boolean)
+
+        @JvmStatic
         private external fun nativeReloadHostLibrary(): Boolean
 
         @JvmStatic
@@ -244,6 +247,11 @@ class HookEntry : IXposedHookLoadPackage {
 
         internal fun gainMode(): Int =
             if (!nativeHooked) -1 else runCatching { nativeGainMode() }.getOrDefault(-1)
+
+        internal fun setPlaybackGainEnabled(enabled: Boolean) {
+            if (nativeHooked) runCatching { nativeSetPlaybackGainEnabled(enabled) }
+                .onFailure { XposedBridge.log("$TAG: playback gain failed: $it") }
+        }
 
         internal fun takeAnalysis(guid: Long): DoubleArray? =
             if (!nativeHooked) null else runCatching { nativeTakeAnalysis(guid) }.getOrNull()
@@ -412,6 +420,9 @@ class HookEntry : IXposedHookLoadPackage {
                 } catch (t: Throwable) {
                     XposedBridge.log("$TAG: nativeInstall() exception: ${t.message}")
                 }
+            }
+            if (context != null && nativeHooked) {
+                setPlaybackGainEnabled(PlaybackGainSetting.isEnabled(context))
             }
         }
     }

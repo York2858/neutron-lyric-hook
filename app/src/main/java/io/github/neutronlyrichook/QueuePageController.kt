@@ -583,9 +583,11 @@ internal class QueuePageController(
         if (level?.path == PlaylistRoot.CHART && browseSortPreferences.selectedForScope(scope) == null) {
             return BrowseSortMode.NEUTRON_DEFAULT
         }
-        return browseSortPreferences.effectiveMode(
-            tab, scope, currentChartBinding(tab) != null, level?.hasTracks == true
+        val hasTracks = level?.hasTracks == true
+        val mode = browseSortPreferences.effectiveMode(
+            tab, scope, currentChartBinding(tab) != null, hasTracks || ChartBindingScope.isFolder(tab, level)
         )
+        return if (!hasTracks && mode.trackOnly && !mode.isChart) BrowseSortMode.NEUTRON_DEFAULT else mode
     }
 
     /** Tracks absent from the chart keep the last non-chart sort the user picked. */
@@ -805,7 +807,8 @@ internal class QueuePageController(
         val scopeLabel = level?.title?.takeIf { !level.path.isNullOrBlank() } ?: "全局"
         val resolved = currentChartBinding(tab)
         val activeSort = effectiveSortModeForLevel(tab, level)
-        val modes = BrowseSortMode.entries.filter { it.availableIn(tab) && (hasTracks || !it.trackOnly) }
+        val folder = ChartBindingScope.isFolder(tab, level) && level?.items?.any { it.isGroup } == true
+        val modes = BrowseSortMode.entries.filter { it.availableIn(tab) && (hasTracks || !it.trackOnly || (folder && it.isChart)) }
 
         val entries = buildList<BrowseSortPopup.Entry?> {
             if (tab == QueueTab.BPM && hasTracks) {
@@ -817,7 +820,8 @@ internal class QueuePageController(
                 add(null)
             }
             modes.forEachIndexed { idx, mode ->
-                add(BrowseSortPopup.Entry(mode.labelFor(hasTracks), selected = mode == activeSort, onClick = action@{
+                val modeLabel = if (folder && !hasTracks && mode.isChart) "歌手" + mode.label else mode.labelFor(tab, hasTracks)
+                add(BrowseSortPopup.Entry(modeLabel, selected = mode == activeSort, onClick = action@{
                     if (mode.isChart && resolved == null) {
                         dismissBrowseSortPopup()
                         Toast.makeText(activity, "请先为此歌单绑定榜单 TXT", Toast.LENGTH_SHORT).show()
@@ -838,13 +842,15 @@ internal class QueuePageController(
                 val r = resolved.record
                 val prefix = if (resolved.isInherited) "继承自「${resolved.inheritedFromTitle ?: "父目录"}」" else "当前歌单榜单"
                 add(BrowseSortPopup.Entry("$prefix：${r.name}（${r.entryCount} 项）", dim = true))
-                val fallbackLabel = fallbackSortModeFor(tab).labelFor(true)
-                add(BrowseSortPopup.Entry("未收录歌曲按「$fallbackLabel」排在末尾", dim = true))
+                val fallbackLabel = fallbackSortModeFor(tab).labelFor(tab, true)
+                val subject = if (folder && !hasTracks) "歌手" else "歌曲"
+                add(BrowseSortPopup.Entry("未收录${subject}按「$fallbackLabel」排在末尾", dim = true))
             }
             val label = if (resolved?.isInherited == true) "为此目录单独绑定榜单 TXT…" else "导入 / 绑定榜单 TXT…"
             add(BrowseSortPopup.Entry(label, onClick = {
                 dismissBrowseSortPopup()
-                openChartBindingChooser(scopeKey, scopeLabel, null)
+                val applyMode = if (folder && !activeSort.isChart) BrowseSortMode.CHART_ASC else null
+                openChartBindingChooser(scopeKey, scopeLabel, applyMode)
             }))
             if (resolved != null && !resolved.isInherited) {
                 add(BrowseSortPopup.Entry("解除当前歌单榜单绑定", onClick = {
@@ -1316,10 +1322,12 @@ internal class QueuePageController(
             val chartForSort = if (mode.isChart && resolvedBinding != null) {
                 chartStore.loadChartData(resolvedBinding.record.id)
             } else null
-            val sort = BrowseIndex.Sort(mode, chartForSort, fallback)
+            val sort = BrowseIndex.Sort(mode, chartForSort, fallback, ChartBindingScope.isFolder(tab, level))
             val pinned = if (tab == QueueTab.PLAYLISTS && level.path == null) PlaylistRoot.PINNED else 0
             val index = browseIndex?.takeIf { it.items === level.items }
-                ?: BrowseIndex(level.items, pinned).also { browseIndex = it }
+                ?: BrowseIndex(level.items, pinned) {
+                    NeutronLibraryBrowser.loadJoinOrder(activity, tab, level.items)
+                }.also { browseIndex = it }
             val favArtists = if (tab == QueueTab.ARTISTS && level.path == null) {
                 FavoriteArtistStore.getFavoriteKeys(activity)
             } else {

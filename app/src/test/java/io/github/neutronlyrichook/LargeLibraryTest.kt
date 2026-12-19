@@ -8,6 +8,26 @@ import kotlin.random.Random
 
 class LargeLibraryTest {
     @Test
+    fun joinOrderIsIndependentOfFileTimeAndKeepsMissingTracksLast() {
+        val items = (1L..5L).map { LibraryBrowseItem(false, "Track $it", guid = it, fileTime = it) }
+        var reads = 0
+        val index = BrowseIndex(items) {
+            reads++
+            mapOf(1L to 20L, 2L to 10L, 3L to 20L, 4L to 0L)
+        }
+        fun order(mode: BrowseSortMode) = index.ordered(BrowseIndex.Sort(mode)).map { it.guid }
+        assertEquals(listOf(5L, 4L, 3L, 2L, 1L), order(BrowseSortMode.DATE_DESC))
+        assertEquals(0, reads)
+        assertEquals(listOf(1L, 3L, 2L, 4L, 5L), order(BrowseSortMode.JOINED_DESC))
+        assertEquals(listOf(2L, 1L, 3L, 4L, 5L), order(BrowseSortMode.JOINED_ASC))
+        assertEquals(1, reads)
+        for (tab in QueueTab.entries) {
+            assertEquals(tab == QueueTab.PLAYLISTS || tab == QueueTab.RATINGS,
+                BrowseSortMode.JOINED_DESC.availableIn(tab))
+        }
+    }
+
+    @Test
     fun sortsAndSearchesTenThousandSongsWithoutLosingThePlaybackOrder() {
         val items = (1L..10_000L).map { guid ->
             LibraryBrowseItem(

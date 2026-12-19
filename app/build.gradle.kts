@@ -5,12 +5,20 @@ plugins {
 }
 
 configure<ApplicationExtension> {
+    ndkVersion = "28.2.13676358"
+    sourceSets.getByName("main").jniLibs.setSrcDirs(emptyList<String>())
+    externalNativeBuild.cmake {
+        path = file("src/main/cpp/CMakeLists.txt")
+        version = "3.22.1"
+    }
     namespace = "io.github.neutronlyrichook"
     compileSdk {
         version = release(36)
     }
 
     defaultConfig {
+        ndk.abiFilters.add("arm64-v8a")
+        externalNativeBuild.cmake.arguments.add("-DANDROID_STL=c++_static")
         applicationId = "io.github.neutronlyrichook"
         minSdk = 26
         targetSdk = 36

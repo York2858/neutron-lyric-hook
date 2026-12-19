@@ -6,8 +6,13 @@ import java.util.IdentityHashMap
 import java.util.Locale
 
 /** Owned by the browse worker. Searches reuse the complete order used for playback. */
-internal class BrowseIndex(val items: List<LibraryBrowseItem>, private val pinnedCount: Int = 0) {
-    private val sortable = if (pinnedCount > 0) BrowseIndex(items.drop(pinnedCount)) else null
+internal class BrowseIndex(
+    val items: List<LibraryBrowseItem>,
+    private val pinnedCount: Int = 0,
+    loadJoinOrder: () -> Map<Long, Long> = { emptyMap() }
+) {
+    private val sortable = if (pinnedCount > 0) BrowseIndex(items.drop(pinnedCount), 0, loadJoinOrder) else null
+    private val joinOrder by lazy(LazyThreadSafetyMode.NONE, loadJoinOrder)
 
     private val searchEntries by lazy(LazyThreadSafetyMode.NONE) {
         IdentityHashMap<LibraryBrowseItem, SearchEntry>(items.size).apply {
@@ -40,7 +45,8 @@ internal class BrowseIndex(val items: List<LibraryBrowseItem>, private val pinne
     data class Sort(
         val mode: BrowseSortMode,
         val chart: ChartSortData? = null,
-        val fallback: BrowseSortMode = BrowseSortMode.NEUTRON_DEFAULT
+        val fallback: BrowseSortMode = BrowseSortMode.NEUTRON_DEFAULT,
+        val chartByArtist: Boolean = false
     )
 
     fun ordered(sort: Sort): List<LibraryBrowseItem> = recentOrders.getOrPut(sort) { sortItems(sort) }
@@ -184,12 +190,21 @@ internal class BrowseIndex(val items: List<LibraryBrowseItem>, private val pinne
         return when (sort.mode) {
             BrowseSortMode.NEUTRON_DEFAULT -> items
             BrowseSortMode.NEUTRON_REVERSE -> items.asReversed()
+            BrowseSortMode.JOINED_ASC, BrowseSortMode.JOINED_DESC -> {
+                val order = joinOrder
+                val newest = sort.mode == BrowseSortMode.JOINED_DESC
+                // Stable ties preserve Neutron's order for batches and missing records.
+                items.sortedWith(compareBy<LibraryBrowseItem> { !it.isGroup }.thenBy { item ->
+                    val key = if (item.isGroup) null else order[item.guid]
+                    if (key == null || key <= 0L) Long.MAX_VALUE else if (newest) -key else key
+                })
+            }
             BrowseSortMode.CHART_ASC, BrowseSortMode.CHART_DESC -> {
                 val fallback = sort.fallback.takeUnless { it.isChart } ?: BrowseSortMode.NEUTRON_DEFAULT
                 val fallbackOrder = ordered(Sort(fallback))
                 val chart = sort.chart
                 if (chart == null || chart.isEmpty) fallbackOrder else sortBrowseItemsByChart(
-                    items, chart, sort.mode == BrowseSortMode.CHART_DESC, fallbackOrder
+                    items, chart, sort.mode == BrowseSortMode.CHART_DESC, fallbackOrder, sort.chartByArtist
                 )
             }
             else -> sortByMetadata(sort.mode)

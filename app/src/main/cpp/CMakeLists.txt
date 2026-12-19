@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(neutronlyrichook LANGUAGES CXX)
+add_library(neutronlyrichook SHARED neutron_lyric_hook.cpp)
+target_compile_features(neutronlyrichook PRIVATE cxx_std_17)
+target_compile_options(neutronlyrichook PRIVATE -fvisibility=hidden)
+target_link_libraries(neutronlyrichook PRIVATE log dl)

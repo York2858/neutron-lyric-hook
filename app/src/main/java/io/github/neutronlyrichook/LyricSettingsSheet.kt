@@ -502,6 +502,13 @@ class LyricSettingsSheet(
     }
 
     private fun buildAudioAnalysisPage() {
+        val playback = createCard()
+        addToggle(
+            playback, "播放增益", PlaybackGainSetting.isEnabled(activity),
+            "开启后播放应用已计算的增益，关闭则按原音量播放"
+        ) { enabled -> PlaybackGainSetting.setEnabled(activity, enabled) }
+        addCard(playback, "播放")
+
         val card = createCard()
         addAnalysisAction(card, "全库 BPM 节拍分析", "批量检测歌曲节拍速度", gain = false)
         addAnalysisAction(card, "全库响度增益计算", "批量计算音频响度增益，均衡切歌音量", gain = true)

@@ -5,6 +5,37 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChartSortTest {
+    @Test
+    fun folderChartsRankOnlyFoldersByArtistAndKeepSongMatches() {
+        val chart = ChartSortData.parse("chart", "3. A - Hit\n1. The B - Other\n2. A - Another\n4. B - Last")
+        val a = LibraryBrowseItem(false, "Hit", "A")
+        val b = LibraryBrowseItem(false, "Unlisted", "B")
+        val b2 = LibraryBrowseItem(false, "Second", "B")
+        val other = LibraryBrowseItem(false, "Other", "Unknown")
+        val folderA = LibraryBrowseItem(true, "A")
+        val folderB = LibraryBrowseItem(true, "B")
+        val index = BrowseIndex(listOf(folderA, other, a, b, folderB, b2))
+        val sort = BrowseIndex.Sort(BrowseSortMode.CHART_ASC, chart, chartByArtist = true)
+        assertEquals(listOf(folderB, folderA, other, a, b, b2), index.ordered(sort))
+        assertEquals(listOf(folderA, folderB, a, other, b, b2), index.ordered(sort.copy(mode = BrowseSortMode.CHART_DESC)))
+        val songs = BrowseIndex(listOf(a, b, other, b2))
+        assertEquals(songs.ordered(sort.copy(chartByArtist = false)), songs.ordered(sort))
+        assertEquals(songs.items, songs.ordered(sort.copy(chart = ChartSortData.parse("artists", "1. B\n2. A"))))
+    }
+
+    @Test
+    fun numberedArtistListRanksSubfoldersOnlyInFolderScope() {
+        val a = LibraryBrowseItem(true, "甲")
+        val b = LibraryBrowseItem(true, "乙")
+        val level = BrowseLevel("目录", "TOP:8,ITR:0,POS:0|TYPE:9,GUID:5", listOf(a,b))
+        assertTrue(ChartBindingScope.isFolder(QueueTab.PLAYLISTS, level))
+        assertTrue(!ChartBindingScope.isFolder(QueueTab.RATINGS, level))
+        assertTrue(!ChartBindingScope.isFolder(QueueTab.PLAYLISTS, BrowseLevel("歌单", "TYPE:2,GUID:5")))
+        val chart = ChartSortData.parse("artists", "1. 乙\n2、甲")
+        assertEquals(listOf(b, a), BrowseIndex(level.items).ordered(
+            BrowseIndex.Sort(BrowseSortMode.CHART_ASC, chart, chartByArtist = true)))
+    }
+
 
     private val sampleChart = """
         1. Talking Heads – Remain in Light (1980) ★4.25 73000 人评分

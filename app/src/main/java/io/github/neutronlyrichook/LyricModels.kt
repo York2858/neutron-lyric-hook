@@ -97,6 +97,8 @@ enum class BrowseSortMode(
     ALBUM_ASC("专辑 A → Z", null, true),
     DATE_DESC("最近添加", null, true),
     DATE_ASC("最早添加", null, true),
+    JOINED_DESC("加入歌单时间（新 → 旧）", null, true),
+    JOINED_ASC("加入歌单时间（旧 → 新）", null, true),
     TRACK_ASC("曲目编号", null, true),
     DURATION_ASC("时长（短 → 长）", null, true),
     DURATION_DESC("时长（长 → 短）", null, true),
@@ -108,8 +110,16 @@ enum class BrowseSortMode(
     val isChart: Boolean
         get() = this == CHART_ASC || this == CHART_DESC
 
-    fun availableIn(tab: QueueTab): Boolean =
-        tab == QueueTab.BPM || (this != BPM_ASC && this != BPM_DESC)
+    fun availableIn(tab: QueueTab): Boolean = when (this) {
+        BPM_ASC, BPM_DESC -> tab == QueueTab.BPM
+        JOINED_ASC, JOINED_DESC -> tab == QueueTab.PLAYLISTS || tab == QueueTab.RATINGS
+        else -> true
+    }
+
+    fun labelFor(tab: QueueTab, hasTracks: Boolean): String =
+        if (tab == QueueTab.RATINGS && (this == JOINED_ASC || this == JOINED_DESC))
+            label.replace("加入歌单时间", "评分时间")
+        else labelFor(hasTracks)
 
     fun labelFor(hasTracks: Boolean): String = if (!hasTracks && groupLabel != null) groupLabel else label
 }

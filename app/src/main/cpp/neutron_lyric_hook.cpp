@@ -325,6 +325,36 @@ bool hook_save_bpm(void* db, int64_t guid, int bpm) {
 
 bool supportsBpm(uintptr_t base, const OffsetSet* offsets);
 
+// Playback gain switch: when off, report 0 dB so Neutron applies no gain.
+std::atomic<bool> g_playback_gain_enabled asm("nlh_gain_enabled"){true};
+#if defined(__aarch64__)
+// The cached DSP path bypasses the resolver. Its next four instructions
+// copy v8 to v0 and load the setter. Leave DC correction and the DB intact.
+void* cachedGainTrampoline asm("nlh_cached_gain_trampoline") = nullptr;
+static_assert(sizeof(g_playback_gain_enabled) == 1);
+__attribute__((naked)) void hookCachedGain() {
+    asm volatile(
+        "adrp x16, nlh_gain_enabled\n"
+        "add x16, x16, :lo12:nlh_gain_enabled\n"
+        "ldarb w16, [x16]\n"
+        "cbnz w16, 1f\n"
+        "fmov s8, wzr\n"
+        "1: adrp x16, nlh_cached_gain_trampoline\n"
+        "ldr x16, [x16, :lo12:nlh_cached_gain_trampoline]\n"
+        "br x16\n");
+}
+#endif
+using ResolvePlaybackGainFn = float (*)(void*, void*, void*, void*);
+ResolvePlaybackGainFn g_orig_resolve_playback_gain = nullptr;
+
+float hook_resolve_playback_gain(void* engine, void* track, void* arg2, void* arg3) {
+    if (!g_orig_resolve_playback_gain) return 0.0f;
+    const float gain = g_orig_resolve_playback_gain(engine, track, arg2, arg3);
+    const float output = g_playback_gain_enabled.load(std::memory_order_acquire) ? gain : 0.0f;
+    LOGI("Playback gain: %.2f -> %.2f dB", gain, output);
+    return output;
+}
+
 void installAnalysisObservers(uintptr_t base, const OffsetSet* offsets) {
     if (!supportsBpm(base, offsets)) return;
     static constexpr uint32_t bpmCode[] = {0xd10103ff, 0xf9000bf5, 0xa9024ff4, 0xa9037bfd};
@@ -355,6 +385,20 @@ void installAnalysisObservers(uintptr_t base, const OffsetSet* offsets) {
                        reinterpret_cast<void**>(&g_finish64), 0xf81d0ff5)) return;
     installHook16(base + 0x1ab640, reinterpret_cast<void*>(hook_save_dsp),
                   reinterpret_cast<void**>(&g_orig_save_dsp), 0xd10183ff);
+    static constexpr uint32_t playbackGainCode[] = {0xa9bd57f6u, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu};
+    const uintptr_t playbackGain = base + 0x334df8;
+    if (std::memcmp(reinterpret_cast<const void*>(playbackGain), playbackGainCode, sizeof(playbackGainCode)) == 0) {
+        installHook16(playbackGain, reinterpret_cast<void*>(hook_resolve_playback_gain),
+                      reinterpret_cast<void**>(&g_orig_resolve_playback_gain), playbackGainCode[0]);
+#if defined(__aarch64__)
+        constexpr uint32_t cached[] = {0xf94002e0, 0x4ea81d00, 0xf9400008, 0xf940ed08, 0xd63f0100};
+        const uintptr_t site = base + 0x2f8cbc;
+        if (g_orig_resolve_playback_gain && !std::memcmp(reinterpret_cast<void*>(site), cached, sizeof(cached))) {
+            installHook16(site, reinterpret_cast<void*>(hookCachedGain), &cachedGainTrampoline, cached[0]);
+        }
+        LOGI("Playback gain hooks: resolver=%d cached=%d", !!g_orig_resolve_playback_gain, !!cachedGainTrampoline);
+#endif
+    }
 }
 
 using RunSourceScanFn = void (*)(uint32_t, const void*, uint32_t);
@@ -2448,6 +2492,25 @@ Java_io_github_neutronlyrichook_HookEntry_nativeGainMode(JNIEnv*, jclass) {
     if (!lock.locked()) return -1;
     auto engine = *reinterpret_cast<uint8_t* const*>(base + offsets->engine_ptr_off);
     return engine ? gainMode(engine) : -1;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_neutronlyrichook_HookEntry_nativeSetPlaybackGainEnabled(JNIEnv*, jclass, jboolean enabled) {
+    const bool value = enabled == JNI_TRUE;
+    if (g_playback_gain_enabled.exchange(value, std::memory_order_acq_rel) == value) return;
+    LOGI("Playback gain enabled=%d", value);
+    const uintptr_t base = g_lib_base.load(std::memory_order_acquire);
+    const OffsetSet* offsets = g_matched_offsets;
+    if (!base || !offsets || !g_orig_resolve_playback_gain) return;
+    static constexpr uint32_t applyCode[] = {0x12000028u, 0x39229008u};
+    const uintptr_t apply = base + 0x30ff28;
+    if (std::memcmp(reinterpret_cast<const void*>(apply), applyCode, sizeof(applyCode)) != 0) return;
+    NeutronMutexGuard lock(base, offsets);
+    if (!lock.locked()) return;
+    auto engine = *reinterpret_cast<uint8_t* const*>(base + offsets->engine_ptr_off);
+    if (!engine) return;
+    using ApplyReplayGainFn = void (*)(uint8_t*, int);
+    reinterpret_cast<ApplyReplayGainFn>(apply)(engine, engine[0x8a4] ? 1 : 0);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

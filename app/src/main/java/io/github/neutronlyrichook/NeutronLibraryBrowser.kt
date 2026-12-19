@@ -81,6 +81,30 @@ internal object NeutronLibraryBrowser {
     internal fun parseTaggedInt(input: String, keyWithColon: String, requireWordBoundary: Boolean = false): Int? =
         parseTaggedLong(input, keyWithColon, requireWordBoundary)?.toInt()
 
+    fun loadJoinOrder(context: Context, tab: QueueTab, items: List<LibraryBrowseItem>): Map<Long, Long> {
+        val first = items.firstOrNull { !it.isGroup } ?: return emptyMap()
+        val file = resolveDbFile(context) ?: return emptyMap()
+        // plist_music has no timestamp. Its rowid follows insertion, unlike editable plorder.
+        val query = when {
+            tab == QueueTab.RATINGS -> "SELECT guid, auto FROM rating_music WHERE auto > 0"
+            first.containerType == 19 -> "SELECT guid, timestamp FROM plist_recently_added"
+            first.containerType in listOf(2, 10) ->
+                "SELECT guid, rowid FROM plist_music WHERE plist = ?"
+            // Folders and virtual lists have no membership of their own. Use first library insertion.
+            else -> "SELECT guid, MIN(rowid) FROM plist_music GROUP BY guid"
+        }
+        val args = if ('?' in query) arrayOf(first.containerGuid.toString()) else null
+        return runCatching {
+            LibrarySnapshot.open(file).use { db ->
+                db.rawQuery(query, args).use { cursor ->
+                    buildMap<Long, Long> {
+                        while (cursor.moveToNext()) put(cursor.getLong(0), cursor.getLong(1))
+                    }
+                }
+            }
+        }.onFailure { XposedBridge.log("$TAG: join order unavailable: $it") }.getOrDefault(emptyMap())
+    }
+
     fun browseTabRoot(
         mpCls: Class<*>,
         context: Context?,

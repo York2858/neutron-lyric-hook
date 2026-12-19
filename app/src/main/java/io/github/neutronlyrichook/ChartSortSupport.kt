@@ -55,6 +55,13 @@ internal object ChartBindingScope {
         if (level == null) GLOBAL_KEY
         else canonicalScopeKey(tab, level.path, level.containerType, level.containerGuid)
 
+    fun isFolder(tab: QueueTab, level: BrowseLevel?): Boolean {
+        if (tab != QueueTab.PLAYLISTS || level?.path == null) return false
+        return level.containerType == 9 || level.containerType == 18 ||
+            level.path.startsWith("TOP:8,") || parseTypeGuidFromPath(level.path)?.first == 9 ||
+            (level.containerType == 0 && level.items.firstOrNull { !it.isGroup }?.containerType == 9)
+    }
+
     fun forGroup(tab: QueueTab, group: LibraryBrowseItem): String =
         canonicalScopeKey(tab, group.browsePath, group.containerType, group.containerGuid)
 }
@@ -152,6 +159,9 @@ class ChartSortData private constructor(
     private val exactTracks = HashMap<String, Int>()
     private val strippedTracks = HashMap<String, Int>()
     private val uniqueTitles = HashMap<String, Int?>()
+    private val artistRanks = HashMap<String, Int>()
+
+    fun rankForArtist(artist: String): Int? = artistRanks[normalizeChartArtist(artist)]
 
     init {
         // Entries are sorted by rank. Keep the best rank for duplicate pairs.
@@ -170,7 +180,11 @@ class ChartSortData private constructor(
         // Forward matches take precedence over reversed rows, regardless of rank.
         // Only the right-hand title column feeds uniqueTitles so an artist name (e.g. "1. Uru - Kamihitoe")
         // never false-matches an unrelated song titled "Uru".
-        for (entry in entries) index(entry.artist, entry.album, entry.rank, indexUniqueTitle = true)
+        for (entry in entries) {
+            val artist = normalizeChartArtist(entry.artist)
+            if (artist.isNotEmpty()) artistRanks.putIfAbsent(artist, entry.rank)
+            index(entry.artist, entry.album, entry.rank, indexUniqueTitle = true)
+        }
         for (entry in entries) index(entry.album, entry.artist, entry.rank, indexUniqueTitle = false)
     }
 
@@ -204,6 +218,7 @@ class ChartSortData private constructor(
 
         fun parse(name: String, text: String): ChartSortData {
             val parsed = ArrayList<ChartAlbumRank>(64)
+            val artists = ArrayList<ChartAlbumRank>()
             for (raw in text.removePrefix("\uFEFF").lineSequence()) {
                 val line = raw.trim()
                 if (line.isEmpty() || line.startsWith("http", ignoreCase = true)) continue
@@ -219,13 +234,18 @@ class ChartSortData private constructor(
                     val columns = TRACK_SEPARATOR.split(body, limit = 2)
                     if (columns.size == 2) columns else HYPHEN.split(body, limit = 2)
                 }.map { it.trim() }
-                if (parts.size != 2) continue
+                if (parts.size != 2) {
+                    if (dated == null && normalizeChartArtist(parts[0]).isNotEmpty())
+                        artists.add(ChartAlbumRank(rank, parts[0], "", rawLine = line))
+                    continue
+                }
                 val artist = parts[0]
                 val album = parts[1]
                 if (artist.isEmpty() || album.isEmpty()) continue
                 parsed.add(ChartAlbumRank(rank, artist, album, year, line))
             }
-            if (parsed.isEmpty()) return ChartSortData(name, emptyList(), emptyMap(), emptyMap())
+            // A numbered artist list has no title column. Ignore stray headings in two-column charts.
+            if (parsed.isEmpty()) return ChartSortData(name, artists.sortedBy { it.rank }, emptyMap(), emptyMap())
 
             val sorted = parsed.sortedBy { it.rank }
             val keyRanks = LinkedHashMap<String, Int>(sorted.size)
@@ -259,7 +279,8 @@ internal fun sortBrowseItemsByChart(
     items: List<LibraryBrowseItem>,
     chart: ChartSortData,
     descending: Boolean,
-    fallbackSorted: List<LibraryBrowseItem>
+    fallbackSorted: List<LibraryBrowseItem>,
+    rankFoldersByArtist: Boolean = false
 ): List<LibraryBrowseItem> {
     if (items.size <= 1) return items
     if (chart.isEmpty) return fallbackSorted
@@ -287,6 +308,12 @@ internal fun sortBrowseItemsByChart(
     if (!trackMode && chart.hasYearlessEntries) {
         tracks.forEach { (item, rank) -> albums.putIfAbsent(item, rank) }
     }
+    // Folder ranks must not influence the track vs album match count.
+    if (rankFoldersByArtist) {
+        for (item in items) {
+            if (item.isGroup) chart.rankForArtist(item.title)?.let { ranks[item] = it }
+        }
+    }
 
     return items.sortedWith { a, b ->
         if (a.isGroup != b.isGroup) {
@@ -297,7 +324,7 @@ internal fun sortBrowseItemsByChart(
         val cmp = when {
             ra != null && rb != null -> {
                 var c = if (descending) rb.compareTo(ra) else ra.compareTo(rb)
-                if (!trackMode && c == 0) c = compareDiscTrack(a, b)
+                if (!a.isGroup && !trackMode && c == 0) c = compareDiscTrack(a, b)
                 if (c == 0) c = fallbackOf(a).compareTo(fallbackOf(b))
                 c
             }
